@@ -1802,6 +1802,239 @@ fn kernel_test() -> Result<()> {
             }
         }
     }
+    // The grouped MoE against the per-pair one on the same random routing: sort, gather, the two grouped expert
+    // GEMMs and the weighted sum must reproduce what moe_gate_up + moe_act + moe_down produce pair by pair.
+    if k.has("moe_gemm_expert") {
+        let (e, h, i, t, topk) = (8usize, 256usize, 128usize, 16usize, 2usize);
+        let slots = topk + 1;
+        let p = t * slots;
+        let e1 = e + 1;
+        let (g, gi) = (h / 128, i / 128);
+        let mut guq_h = vec![0u8; e1 * 2 * i * h / 2];
+        let mut gus_h = vec![0u16; e1 * 2 * i * g];
+        let mut dnq_h = vec![0u8; e1 * h * i / 2];
+        let mut dns_h = vec![0u16; e1 * h * gi];
+        for v in guq_h.iter_mut() {
+            *v = ((rnd() + 1.0) * 127.9) as u8;
+        }
+        for v in gus_h.iter_mut() {
+            *v = half::f16::from_f32(0.01 + 0.01 * rnd().abs()).to_bits();
+        }
+        for v in dnq_h.iter_mut() {
+            *v = ((rnd() + 1.0) * 127.9) as u8;
+        }
+        for v in dns_h.iter_mut() {
+            *v = half::f16::from_f32(0.01 + 0.01 * rnd().abs()).to_bits();
+        }
+        let (guq, gus, dnq, dns) = (
+            DeviceBuffer::from_slice(&guq_h)?,
+            DeviceBuffer::from_slice(&gus_h)?,
+            DeviceBuffer::from_slice(&dnq_h)?,
+            DeviceBuffer::from_slice(&dns_h)?,
+        );
+        let ids: Vec<i32> = (0..p)
+            .map(|q| {
+                if q % slots == topk {
+                    e as i32
+                } else {
+                    (rnd().abs() * e as f32) as i32 % e as i32
+                }
+            })
+            .collect();
+        let w: Vec<f32> = (0..p)
+            .map(|q| if q % slots == topk { 1.0 } else { rnd().abs() })
+            .collect();
+        let x: Vec<f32> = (0..t * h).map(|_| rnd() * 3.0).collect();
+        let (idsd, wd, xd) = (
+            DeviceBuffer::from_slice(&ids)?,
+            DeviceBuffer::from_slice(&w)?,
+            DeviceBuffer::from_slice(&x)?,
+        );
+        // Reference: the per-pair path.
+        let (gu_r, act_r, out_r) = (
+            DeviceBuffer::zeroed(p * 2 * i * 4)?,
+            DeviceBuffer::zeroed(p * i * 4)?,
+            DeviceBuffer::zeroed(t * h * 4)?,
+        );
+        k.get("moe_gate_up").launch(
+            (((2 * i).div_ceil(32)) as u32, p as u32, 1),
+            (256, 1, 1),
+            0,
+            &s,
+            &[
+                (&gu_r).into(),
+                (&xd).into(),
+                (&guq).into(),
+                (&gus).into(),
+                (&idsd).into(),
+                slots.into(),
+                (2 * i).into(),
+                h.into(),
+                Arg::U64(0),
+            ],
+        )?;
+        k.get("moe_act").launch(
+            ((p * i / 128) as u32, 1, 1),
+            (128, 1, 1),
+            0,
+            &s,
+            &[(&act_r).into(), (&gu_r).into(), (&signs).into(), i.into(), 0f32.into()],
+        )?;
+        k.get("moe_down").launch(
+            (h.div_ceil(32) as u32, t as u32, 1),
+            (256, 1, 1),
+            0,
+            &s,
+            &[
+                (&out_r).into(),
+                (&act_r).into(),
+                (&dnq).into(),
+                (&dns).into(),
+                (&idsd).into(),
+                (&wd).into(),
+                slots.into(),
+                h.into(),
+                i.into(),
+                0i32.into(),
+            ],
+        )?;
+        // Candidate: sort, gather, grouped GEMVs, weighted sum.
+        let (offs, perm, pos) = (
+            DeviceBuffer::zeroed(e1 * 4 + 4)?,
+            DeviceBuffer::zeroed(p * 4)?,
+            DeviceBuffer::zeroed(p * 4)?,
+        );
+        let tiles = DeviceBuffer::zeroed((p.div_ceil(1) + 3 * e1 + 1) * 8)?;
+        let ntiles = DeviceBuffer::zeroed(8)?;
+        k.get("moe_sort").launch(
+            (1, 1, 1),
+            (1024, 1, 1),
+            0,
+            &s,
+            &[
+                (&offs).into(),
+                (&perm).into(),
+                (&pos).into(),
+                (&tiles).into(),
+                (&ntiles).into(),
+                (&idsd).into(),
+                p.into(),
+                e1.into(),
+                8usize.into(),
+                0usize.into(),
+                0usize.into(),
+            ],
+        )?;
+        let (xg, gu_c, act_c, y_c, out_c) = (
+            DeviceBuffer::zeroed(p * h * 4)?,
+            DeviceBuffer::zeroed(p * 2 * i * 4)?,
+            DeviceBuffer::zeroed(p * i * 4)?,
+            DeviceBuffer::zeroed(p * h * 4)?,
+            DeviceBuffer::zeroed(t * h * 4)?,
+        );
+        k.get("moe_gather_f32").launch(
+            (p as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &s,
+            &[
+                (&xg).into(),
+                (&xd).into(),
+                (&perm).into(),
+                slots.into(),
+                p.into(),
+                h.into(),
+            ],
+        )?;
+        let grouped =
+            |out: &DeviceBuffer, x: &DeviceBuffer, q: &DeviceBuffer, sc: &DeviceBuffer, n: usize, kk: usize| {
+                k.get("moe_gemm_expert").launch(
+                    ((p.div_ceil(8) + e1) as u32, n.div_ceil(512) as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    &s,
+                    &[
+                        out.into(),
+                        x.into(),
+                        q.into(),
+                        sc.into(),
+                        (&offs).into(),
+                        (&tiles).into(),
+                        (&ntiles).into(),
+                        n.into(),
+                        kk.into(),
+                    ],
+                )
+            };
+        grouped(&gu_c, &xg, &guq, &gus, 2 * i, h)?;
+        k.get("moe_act").launch(
+            ((p * i / 128) as u32, 1, 1),
+            (128, 1, 1),
+            0,
+            &s,
+            &[(&act_c).into(), (&gu_c).into(), (&signs).into(), i.into(), 0f32.into()],
+        )?;
+        grouped(&y_c, &act_c, &dnq, &dns, h, i)?;
+        k.get("moe_combine").launch(
+            (t as u32, h.div_ceil(1024) as u32, 1),
+            (256, 1, 1),
+            0,
+            &s,
+            &[
+                (&out_c).into(),
+                (&y_c).into(),
+                (&wd).into(),
+                (&pos).into(),
+                slots.into(),
+                h.into(),
+                0i32.into(),
+            ],
+        )?;
+        s.synchronize()?;
+        // Where the two pipelines diverge: the gate|up product of sorted row r must be the per-pair product of pair
+        // perm[r], and the same for the down output.
+        let pm: Vec<i32> = perm.download(p)?;
+        let (xg_h, x_h) = (xg.download::<f32>(p * h)?, xd.download::<f32>(t * h)?);
+        let mut xs = vec![0f32; p * h];
+        for r in 0..p {
+            let src = pm[r] as usize / slots;
+            xs[r * h..(r + 1) * h].copy_from_slice(&x_h[src * h..(src + 1) * h]);
+        }
+        println!("  gather vs perm: rel err {:.2e}", rel_err(&xg_h, &xs));
+        let (gr, gc) = (gu_r.download::<f32>(p * 2 * i)?, gu_c.download::<f32>(p * 2 * i)?);
+        let mut gs = vec![0f32; p * 2 * i];
+        for r in 0..p {
+            let src = pm[r] as usize;
+            gs[r * 2 * i..(r + 1) * 2 * i].copy_from_slice(&gr[src * 2 * i..(src + 1) * 2 * i]);
+        }
+        println!("  gate|up sorted vs per-pair: rel err {:.2e}", rel_err(&gc, &gs));
+        // The same rows through the plain GEMV, one launch per sorted row: if the grouped kernel matches this and not
+        // moe_gate_up, the difference is in the per-pair kernel, not in the grouping.
+        let gu_g = DeviceBuffer::zeroed(p * 2 * i * 4)?;
+        for r in 0..p {
+            let e = ids[pm[r] as usize] as usize;
+            k.get("gemv_mls4").launch(
+                ((2 * i).div_ceil(32) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                &s,
+                &[
+                    Arg::U64(gu_g.addr() + (r * 2 * i * 4) as u64),
+                    Arg::U64(xg.addr() + (r * h * 4) as u64),
+                    Arg::U64(guq.addr() + (e * 2 * i * h / 2) as u64),
+                    Arg::U64(gus.addr() + (e * 2 * i * g * 2) as u64),
+                    1usize.into(),
+                    (2 * i).into(),
+                    h.into(),
+                    0i32.into(),
+                ],
+            )?;
+        }
+        let gg = gu_g.download::<f32>(p * 2 * i)?;
+        println!("  gate|up grouped vs plain GEMV: rel err {:.2e}", rel_err(&gc, &gg));
+        let (yr, yc) = (out_r.download::<f32>(t * h)?, out_c.download::<f32>(t * h)?);
+        println!("grouped MoE vs per-pair: rel err {:.2e}", rel_err(&yc, &yr));
+    }
     // The one-wave rotation + quantizer must produce the same bytes as the 128-thread shared-memory one, which is
     // the reference the converter's host rotation agrees with: same arithmetic, same order, so the bytes are equal
     // rather than close. The 32-thread twins live in the matrix-core module, so this is skipped where it is absent.
