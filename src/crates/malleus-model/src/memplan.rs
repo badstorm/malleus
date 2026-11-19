@@ -116,13 +116,15 @@ pub fn tables_on_disk(src: &dyn TensorSource) -> u64 {
 
 /// Prompt tokens per forward call: `MALLEUS_PREFILL_CHUNK`, default 16384 with hyper-connections and 2048
 /// otherwise. Larger chunks read the MoE expert weights fewer times per token, at the cost of the working set.
+/// The floor is one token: a target without matrix cores (gfx90c) stays below WMMA_MIN_TOKENS when it wants to,
+/// and asking for a small chunk must not be silently raised to 64.
 pub fn prefill_chunk(cfg: &Config) -> usize {
     let default = if cfg.hc.is_some() { 16384 } else { 2048 };
     std::env::var("MALLEUS_PREFILL_CHUNK")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default)
-        .max(64)
+        .max(1)
 }
 
 /// Bytes of the activations and scratch of one forward call of `chunk` tokens.

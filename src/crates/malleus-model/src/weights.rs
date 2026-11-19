@@ -62,9 +62,29 @@ pub struct Linear {
 }
 
 /// Requantizes an MLS8 matrix (same rotation) to MLS4 with round-to-nearest group scales.
+/// Copies a device buffer to the host in bounded slices, 64 MB like the uploader's H2D chunks.
+///
+/// On gfx90c a single ~500 MB D2H from a 19 GB GTT allocation wedged the compute ring once, during a model load on
+/// kernel 7.0.0-30 (`qcm fence wait loop timeout`, and the MODE2 reset did not restore the compute pipes; issue #13
+/// stage 0). It does not reproduce on kernel 7.0.0-43: neither a standalone 19 GiB + 508 MB D2H test nor the same
+/// model load with the un-sliced copy fails. The bounded form stays because it is what the uploader already does and
+/// costs nothing, not because it is proven necessary.
+fn download_sliced<T: Copy + Default>(b: &DeviceBuffer, n: usize) -> Result<Vec<T>> {
+    const SLICE: usize = 64 << 20;
+    let per = (SLICE / std::mem::size_of::<T>()).max(1);
+    let mut out = Vec::with_capacity(n);
+    let mut off = 0;
+    while off < n {
+        let k = per.min(n - off);
+        out.extend_from_slice(&b.download_at(off, k)?);
+        off += k;
+    }
+    Ok(out)
+}
+
 pub(crate) fn mls8_to_mls4(q8: &DeviceBuffer, s8: &DeviceBuffer, n: usize, k: usize) -> Result<Linear> {
-    let q: Vec<i8> = q8.download(n * k)?;
-    let s: Vec<f32> = s8.download(n)?;
+    let q: Vec<i8> = download_sliced(q8, n * k)?;
+    let s: Vec<f32> = download_sliced(s8, n)?;
     let g = k / malleus_gguf::quant::BLOCK;
     let mut q4 = vec![0u8; n * k / 2];
     let mut s4 = vec![half::f16::ZERO; n * g];
@@ -111,8 +131,8 @@ pub(crate) fn mls8_to_mls4(q8: &DeviceBuffer, s8: &DeviceBuffer, n: usize, k: us
 /// lm_head itself is already MLS4, or there would be no draft head at all.
 pub(crate) fn mls4_rows(q4: &DeviceBuffer, s4: &DeviceBuffer, ids: &[u32], n_src: usize, k: usize) -> Result<Linear> {
     let g = k / malleus_gguf::quant::BLOCK;
-    let qb: Vec<u8> = q4.download(n_src * k / 2)?;
-    let sb: Vec<u16> = s4.download(n_src * g)?;
+    let qb: Vec<u8> = download_sliced(q4, n_src * k / 2)?;
+    let sb: Vec<u16> = download_sliced(s4, n_src * g)?;
     let mut q = Vec::with_capacity(ids.len() * k / 2);
     let mut s = Vec::with_capacity(ids.len() * g);
     for &i in ids {

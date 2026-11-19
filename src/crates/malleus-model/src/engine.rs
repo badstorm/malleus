@@ -13,6 +13,13 @@ use crate::session::*;
 use crate::upload::Uploader;
 use crate::weights::*;
 
+/// Largest prefill chunk the split attention is asked to cover, whatever the context.
+const SPLIT_ATTN_MAX_T: usize = 256;
+/// Bytes the split attention's partials may take: `t * heads * splits * (head_dim + 2)` floats. The chunk is capped
+/// by this instead of by a fixed token count, so a short context gets the whole 256 and a 128k one falls back to
+/// what fits (the partials grow with the context, the chunk does not have to).
+const SPLIT_ATTN_BUDGET: usize = 256 << 20;
+
 pub struct Model {
     pub cfg: Config,
     pub k: Kernels,
@@ -44,6 +51,8 @@ pub struct Model {
     pub(crate) quant_mode: std::sync::atomic::AtomicU8,
     /// Prefill GEMMs on int8 activations (W4A8 / W8A8) instead of fp16 activations.
     pub prefill_a8: bool,
+    /// Largest forward this model has sized its per-session buffers for (see `prefill_chunk_for`).
+    prefill_chunk: usize,
     /// Inputs up to this many tokens use the 4-bit weights (W4A8): half the bytes of the int8 copy.
     pub w4_max_t: usize,
     /// Prefill MoE with int4 activations (W4A4): the int4 WMMA is double rate on gfx11 and the expert nibbles
@@ -354,6 +363,16 @@ impl Model {
             }
             None => None,
         };
+        // The chunk the session buffers are sized for: the configured one, capped where the masked WMMA attention
+        // is missing and the split kernel covers every length.
+        let prefill_chunk = {
+            let c0 = crate::memplan::prefill_chunk(c);
+            if kernels.has("attention_wmma") {
+                c0
+            } else {
+                c0.min(SPLIT_ATTN_MAX_T)
+            }
+        };
         Ok(Model {
             weight_bytes: up.bytes + cache_bytes,
             expert_stage,
@@ -378,6 +397,7 @@ impl Model {
             stream: Stream::new()?,
             quant_mode: std::sync::atomic::AtomicU8::new(0),
             prefill_a8: std::env::var("MALLEUS_PREFILL_GEMM").map_or(true, |v| v != "f16"),
+            prefill_chunk,
             w4_max_t: std::env::var("MALLEUS_W4_MAX_T")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -400,6 +420,22 @@ impl Model {
         })
     }
 
+    /// Prompt tokens per forward call for a session of `ctx` tokens: the configured chunk, capped so the split
+    /// attention's partials (`t * heads * splits`) stay inside the budget. A target with the masked WMMA attention
+    /// never takes that path above ATTN_WMMA_MIN tokens, so there the configured chunk stands.
+    pub fn prefill_chunk_for(&self, ctx: usize) -> usize {
+        if self.k.has("attention_wmma") {
+            return self.prefill_chunk;
+        }
+        let c = &self.cfg;
+        let per_token = c.n_heads * kv_ctx(ctx).div_ceil(ATTN_SPLIT) * (c.head_dim + 2) * 4;
+        (SPLIT_ATTN_BUDGET / per_token.max(1)).clamp(1, self.prefill_chunk)
+    }
+
+    pub fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+    }
+
     pub fn new_session(&self, max_ctx: usize) -> Result<Session> {
         let c = &self.cfg;
         let mut s = Session {
@@ -409,7 +445,18 @@ impl Model {
             kv: vec![],
             conv: vec![],
             rec: vec![],
-            attn_part: f32s((ATTN_WMMA_MIN - 1) * c.n_heads * kv_ctx(max_ctx).div_ceil(ATTN_SPLIT) * (c.head_dim + 2))?,
+            // One partial per (token, head, key split). A target without the WMMA attention keeps the split kernel for
+            // every length, so the buffer has to hold a whole prefill chunk there, not the ATTN_WMMA_MIN-1 tokens
+            // the masked kernel covers.
+            attn_part: f32s(
+                if self.k.has("attention_wmma") {
+                    ATTN_WMMA_MIN - 1
+                } else {
+                    self.prefill_chunk_for(max_ctx).max(ATTN_WMMA_MIN - 1)
+                } * c.n_heads
+                    * kv_ctx(max_ctx).div_ceil(ATTN_SPLIT)
+                    * (c.head_dim + 2),
+            )?,
             mla_part: match &c.mla {
                 Some(m) => Some(f32s(
                     GEMV_MAX_T * c.n_heads * kv_ctx(max_ctx).div_ceil(ATTN_SPLIT) * (m.kv_lora + 2),
@@ -876,8 +923,10 @@ impl Model {
         self.fused_ok(t) && (w.prefill.is_some() || matches!(w.w, Weights::Mls8 { .. }))
     }
 
+    /// Whether the int8-activation prefill GEMMs run for `t` tokens. They live in the module built on the matrix
+    /// cores, so a target without them (gfx90c) never takes this path: every user falls back to the SIMD kernels.
     pub(crate) fn fused_ok(&self, t: usize) -> bool {
-        t >= WMMA_MIN_TOKENS && self.prefill_a8 && t > self.w4_max_t
+        t >= WMMA_MIN_TOKENS && self.prefill_a8 && t > self.w4_max_t && self.k.has("gemm_i8")
     }
 
     /// One int8 GEMM for projections sharing an input: outputs split by segment, or silu(gate) * up for `glu`.
@@ -925,7 +974,8 @@ impl Model {
         acc: bool,
     ) -> Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
-        let a8 = t >= WMMA_MIN_TOKENS && self.prefill_a8 && !matches!(w.w, Weights::Bf16(_));
+        let a8 =
+            t >= WMMA_MIN_TOKENS && self.prefill_a8 && !matches!(w.w, Weights::Bf16(_)) && self.k.has("rot_quant_i8_w");
         // int4 activations. The plain inputs go through the per-chunk quantizer (`rot_quant_i4_w`); an input that needs
         // a transform folds it in `rot_quant_i4_row`, the int4 twin of the int8 row path, so o_proj and out_proj no
         // longer have to stay on int8 and on the MLS8 copy of their weights.
@@ -1063,7 +1113,8 @@ impl Model {
             self.k.get(name).launch(grid, (256, 1, 1), 0, s, &args)?;
             return Ok(());
         }
-        if t >= WMMA_MIN_TOKENS {
+        // The fp16 WMMA prefill GEMM: a target without matrix cores falls through to the SIMD kernels below.
+        if t >= WMMA_MIN_TOKENS && self.k.has("gemm_wmma") {
             let (q, sc, int8) = match (&w.w, &w.prefill) {
                 (_, Some((q, sc))) => (q, sc, 1i32),
                 (Weights::Mls4 { q, sc }, None) => (q, sc, 0),
@@ -1097,6 +1148,40 @@ impl Model {
             ];
             self.k.get(name).launch(grid, (256, 1, 1), 0, s, &args)?;
             return Ok(());
+        }
+        // Above a tile the tiled SIMD GEMM takes over wherever the matrix-core family is missing: a block of 64
+        // tokens shares one read of each weight tile, and four N tiles share one staging of the activations.
+        if t > 32 && w.k.is_multiple_of(64) && self.k.has("gemm_simd_mls4") {
+            // MLS3 and MLS2 have no tiled form yet (they keep the GEMV/GEMM below); the bf16 weights returned above.
+            let simd = match (&w.w, &w.prefill) {
+                (_, Some((q, sc))) => Some(("gemm_simd_mls8", q, sc)),
+                (Weights::Mls4 { q, sc }, None) => Some(("gemm_simd_mls4", q, sc)),
+                (Weights::Mls8 { q, sc }, None) => Some(("gemm_simd_mls8", q, sc)),
+                _ => None,
+            };
+            if let Some((name, q, sc)) = simd {
+                let rot = [xr.into(), x.into(), (&self.signs).into(), w.k.into()];
+                self.k
+                    .get("hadamard128")
+                    .launch((chunks, 1, 1), (128, 1, 1), 0, s, &rot)?;
+                // Must match SGEMM_BN * SGEMM_NB / the token tile in kernels/simd.hip.
+                const SIMD_BN: usize = 48;
+                const SIMD_NB: usize = 4;
+                const SIMD_BT: usize = 64;
+                let grid = (w.n.div_ceil(SIMD_BN * SIMD_NB) as u32, t.div_ceil(SIMD_BT) as u32, 1);
+                let args = [
+                    out.into(),
+                    xr.into(),
+                    q.into(),
+                    sc.into(),
+                    t.into(),
+                    w.n.into(),
+                    w.k.into(),
+                    (acc as i32).into(),
+                ];
+                self.k.get(name).launch(grid, (256, 1, 1), 0, s, &args)?;
+                return Ok(());
+            }
         }
         // MLS4 GEMVs of a few tokens rotate their input while staging it.
         let fused_rot =
@@ -1266,6 +1351,13 @@ impl Model {
         n_logits: usize,
         inserts: &[(usize, &DeviceBuffer)],
     ) -> Result<Vec<f32>> {
+        ensure!(
+            tokens.len() <= self.prefill_chunk_for(sess.max_ctx),
+            "forward of {} tokens but the chunk is {} (the session buffers are sized for it, and the masked WMMA \
+             attention may be missing on this target): pass at most `MALLEUS_PREFILL_CHUNK` or fewer tokens",
+            tokens.len(),
+            self.prefill_chunk_for(sess.max_ctx)
+        );
         self.forward_impl(sess, tokens, positions, n_logits, inserts, false, false)
     }
 
@@ -1993,7 +2085,7 @@ impl Model {
         if let Some(norm) = norm {
             self.rmsnorm(st, &sc.hn, &sc.x, norm, t, h)?;
         }
-        if t >= 16 && h.is_multiple_of(32) {
+        if t >= 16 && h.is_multiple_of(32) && self.k.has("gemm_bf16_wmma") {
             self.k.get("gemm_bf16_wmma").launch(
                 (e1.div_ceil(64) as u32, t.div_ceil(64) as u32, 1),
                 (256, 1, 1),
@@ -2429,13 +2521,26 @@ impl Model {
                 )?;
             }
             _ => {
-                // MLS3 experts want their input rotated once, in a buffer of their own: `gemv4_hl` folds the
-                // rotation into its staging and `mls3_core` does not, and `sc.hn` is still needed unrotated by
-                // the shared expert of the same layer.
-                // MLS2 and MLS3 take already-rotated activations; MLS4 folds the rotation into its staging and
-                // takes the signs instead. `sc.xr` is free here: `sc.hn` is still needed unrotated by the shared
-                // expert of the same layer.
-                let gate_in = if m.gu_mls3 || m.gu_mls2 {
+                // Grouped MoE: one pass over each expert per chunk instead of one per (token, slot). The routed
+                // experts are three quarters of the prefill time and 31 of the 36 GB a 64-token chunk reads; with
+                // the chunk at 256 tokens an expert carries about nine pairs, so one block per expert reads its
+                // weights once and reuses them for all of them. `MALLEUS_MOE_GROUPED=0` goes back to the per-pair
+                // path below.
+                const TILE: usize = 8;
+                let grouped_simd = std::env::var("MALLEUS_MOE_GROUPED").map_or(true, |v| v != "0")
+                    && self.k.has("moe_gemm_expert")
+                    && t > GEMV_MAX_T
+                    && cache.is_none()
+                    && m.gu.is_some()
+                    && m.down.is_some()
+                    && !m.gu_mls3
+                    && !m.down_mls3
+                    && !m.gu_mls2
+                    && !m.down_mls2
+                    && !self.moe_y_half;
+                if grouped_simd {
+                    // Rotate once for the whole chunk: the per-pair path folds the same Hadamard into its staging
+                    // and pays for it t * slots times.
                     self.k.get("hadamard128").launch(
                         ((t * h / 128) as u32, 1, 1),
                         (128, 1, 1),
@@ -2443,75 +2548,176 @@ impl Model {
                         st,
                         &[(&sc.xr).into(), (&sc.hn).into(), (&self.signs).into(), h.into()],
                     )?;
-                    &sc.xr
+                    self.k.get("moe_sort").launch(
+                        (1, 1, 1),
+                        (1024, 1, 1),
+                        0,
+                        st,
+                        &[
+                            (&ms.offs).into(),
+                            (&ms.perm).into(),
+                            (&ms.pos).into(),
+                            (&ms.tiles).into(),
+                            (&ms.ntiles).into(),
+                            (&ms.ids).into(),
+                            p.into(),
+                            e1.into(),
+                            TILE.into(),
+                            0usize.into(),
+                            0usize.into(),
+                        ],
+                    )?;
+                    // `ms.y` holds the gathered activations here and the expert outputs two steps later: the
+                    // gate|up product lands in `ms.gu` and only the down GEMM writes `ms.y`.
+                    self.k.get("moe_gather_f32").launch(
+                        (p as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        st,
+                        &[
+                            (&ms.y).into(),
+                            (&sc.xr).into(),
+                            (&ms.perm).into(),
+                            slots.into(),
+                            p.into(),
+                            h.into(),
+                        ],
+                    )?;
+                    let max_tiles = p.div_ceil(TILE) + e1;
+                    let gemm = |out: &DeviceBuffer, x: &DeviceBuffer, w: (Arg, Arg), n: usize, k: usize| {
+                        self.k.get("moe_gemm_expert").launch(
+                            (max_tiles as u32, n.div_ceil(512) as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            st,
+                            &[
+                                out.into(),
+                                x.into(),
+                                w.0,
+                                w.1,
+                                (&ms.offs).into(),
+                                (&ms.tiles).into(),
+                                (&ms.ntiles).into(),
+                                n.into(),
+                                k.into(),
+                            ],
+                        )
+                    };
+                    gemm(&ms.gu, &ms.y, (gu_q, gu_s), 2 * i, h)?;
+                    self.k.get("moe_act").launch(
+                        ((p * i / 128) as u32, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        st,
+                        &[
+                            (&ms.act).into(),
+                            (&ms.gu).into(),
+                            (&self.signs).into(),
+                            i.into(),
+                            m.swiglu.0.into(),
+                        ],
+                    )?;
+                    gemm(&ms.y, &ms.act, (dn_q, dn_s), h, i)?;
+                    self.k.get("moe_combine").launch(
+                        (t as u32, h.div_ceil(1024) as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        st,
+                        &[
+                            out.into(),
+                            (&ms.y).into(),
+                            (&ms.w).into(),
+                            (&ms.pos).into(),
+                            slots.into(),
+                            h.into(),
+                            (accumulate as i32).into(),
+                        ],
+                    )?;
                 } else {
-                    &sc.hn
-                };
-                let mut args = vec![
-                    (&ms.gu).into(),
-                    (gate_in).into(),
-                    gu_q,
-                    gu_s,
-                    ids,
-                    slots.into(),
-                    (2 * i).into(),
-                    h.into(),
-                ];
-                if !m.gu_mls3 && !m.gu_mls2 {
-                    args.push((&self.signs).into());
-                }
-                let gate_kernel = if m.gu_mls2 {
-                    "moe_gate_up2"
-                } else if m.gu_mls3 {
-                    "moe_gate_up3"
-                } else {
-                    "moe_gate_up"
-                };
-                self.k.get(gate_kernel).launch(
-                    ((2 * i).div_ceil(32) as u32, p as u32, 1),
-                    (256, 1, 1),
-                    0,
-                    st,
-                    &args,
-                )?;
-                self.k.get("moe_act").launch(
-                    ((p * i / 128) as u32, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    st,
-                    &[
-                        (&ms.act).into(),
+                    // MLS3 experts want their input rotated once, in a buffer of their own: `gemv4_hl` folds the
+                    // rotation into its staging and `mls3_core` does not, and `sc.hn` is still needed unrotated by
+                    // the shared expert of the same layer.
+                    // MLS2 and MLS3 take already-rotated activations; MLS4 folds the rotation into its staging and
+                    // takes the signs instead. `sc.xr` is free here: `sc.hn` is still needed unrotated by the shared
+                    // expert of the same layer.
+                    let gate_in = if m.gu_mls3 || m.gu_mls2 {
+                        self.k.get("hadamard128").launch(
+                            ((t * h / 128) as u32, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            st,
+                            &[(&sc.xr).into(), (&sc.hn).into(), (&self.signs).into(), h.into()],
+                        )?;
+                        &sc.xr
+                    } else {
+                        &sc.hn
+                    };
+                    let mut args = vec![
                         (&ms.gu).into(),
-                        (&self.signs).into(),
-                        i.into(),
-                        m.swiglu.0.into(),
-                    ],
-                )?;
-                let down_kernel = if m.down_mls2 {
-                    "moe_down2"
-                } else if m.down_mls3 {
-                    "moe_down3"
-                } else {
-                    "moe_down"
-                };
-                self.k.get(down_kernel).launch(
-                    (h.div_ceil(32) as u32, t as u32, 1),
-                    (256, 1, 1),
-                    0,
-                    st,
-                    &[
-                        out.into(),
-                        (&ms.act).into(),
-                        dn_q,
-                        dn_s,
+                        (gate_in).into(),
+                        gu_q,
+                        gu_s,
                         ids,
-                        (&ms.w).into(),
                         slots.into(),
+                        (2 * i).into(),
                         h.into(),
-                        i.into(),
-                        (accumulate as i32).into(),
-                    ],
-                )?;
+                    ];
+                    if !m.gu_mls3 && !m.gu_mls2 {
+                        args.push((&self.signs).into());
+                    }
+                    let gate_kernel = if m.gu_mls2 {
+                        "moe_gate_up2"
+                    } else if m.gu_mls3 {
+                        "moe_gate_up3"
+                    } else {
+                        "moe_gate_up"
+                    };
+                    self.k.get(gate_kernel).launch(
+                        ((2 * i).div_ceil(32) as u32, p as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        st,
+                        &args,
+                    )?;
+                    self.k.get("moe_act").launch(
+                        ((p * i / 128) as u32, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        st,
+                        &[
+                            (&ms.act).into(),
+                            (&ms.gu).into(),
+                            (&self.signs).into(),
+                            i.into(),
+                            m.swiglu.0.into(),
+                        ],
+                    )?;
+                    let down_kernel = if m.down_mls2 {
+                        "moe_down2"
+                    } else if m.down_mls3 {
+                        "moe_down3"
+                    } else {
+                        "moe_down"
+                    };
+                    self.k.get(down_kernel).launch(
+                        (h.div_ceil(32) as u32, t as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        st,
+                        &[
+                            out.into(),
+                            (&ms.act).into(),
+                            dn_q,
+                            dn_s,
+                            ids,
+                            (&ms.w).into(),
+                            slots.into(),
+                            h.into(),
+                            i.into(),
+                            (accumulate as i32).into(),
+                        ],
+                    )?;
+                }
             }
         }
         // Ling's shared expert: a dense FFN on the same normalized input, added with weight 1 and its own clamp

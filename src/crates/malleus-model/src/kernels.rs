@@ -1,10 +1,20 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use malleus_hip::{Kernel, Module};
 use std::collections::HashMap;
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 
-pub const SUPPORTED_ARCHS: &[&str] = &["gfx1150", "gfx1151"];
+pub const SUPPORTED_ARCHS: &[&str] = &["gfx90c", "gfx1150", "gfx1151"];
+
+/// Kernels built only on gfx11 matrix cores: not emitted for gfx90c (build.rs), and the arch profile never selects
+/// them. Listed here so `Kernels::load` knows their absence is expected.
+const WMMA_ONLY: &[&str] = &[
+    "attention_wmma",
+    "attention_gather",
+    "attention_gather_q1",
+    "attention_gather_u",
+    "gemm_bf16_wmma",
+];
 
 const KERNEL_NAMES: &[(&str, &[&str])] = &[
     ("bench", &["bw_read", "bw_copy"]),
@@ -189,6 +199,10 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
         ],
     ),
     ("mls2", &["gemv_mls2", "gemm_mls2", "moe_gate_up2", "moe_down2"]),
+    (
+        "simd",
+        &["gemm_simd_mls4", "gemm_simd_mls8", "moe_gather_f32", "moe_gemm_expert"],
+    ),
     ("mls3", &["gemv_mls3", "gemm_mls3", "moe_gate_up3", "moe_down3"]),
     ("kda", &["kda_scan", "kda_conv_norm"]),
     (
@@ -217,12 +231,17 @@ impl Kernels {
     pub fn load(arch: &str) -> Result<Self> {
         let mut map = HashMap::new();
         for (module, names) in KERNEL_NAMES {
-            let obj = KERNEL_OBJECTS
-                .iter()
-                .find(|(a, m, _)| *a == arch && m == module)
-                .with_context(|| format!("no code object '{module}' built for {arch}"))?;
+            let Some(obj) = KERNEL_OBJECTS.iter().find(|(a, m, _)| *a == arch && m == module) else {
+                // gfx90c is built without the WMMA modules (build.rs); its profile never selects their kernels.
+                // Any other target missing a module is a build bug and stays an error.
+                ensure!(arch == "gfx90c", "no code object '{module}' built for {arch}");
+                continue;
+            };
             let m = Module::load(obj.2)?;
             for n in *names {
+                if arch == "gfx90c" && WMMA_ONLY.contains(n) {
+                    continue;
+                }
                 map.insert(*n, m.function(n)?);
             }
         }
@@ -230,6 +249,12 @@ impl Kernels {
             arch: arch.to_string(),
             map,
         })
+    }
+
+    /// Whether this target was built with `name`. Selectors use it instead of the arch name where a path depends on
+    /// a kernel family that only some targets get (the matrix-core modules).
+    pub fn has(&self, name: &str) -> bool {
+        self.map.contains_key(name)
     }
 
     pub fn get(&self, name: &str) -> &Kernel {
@@ -250,7 +275,8 @@ pub fn select_device() -> Result<String> {
             Ok(d.arch.clone())
         }
         [] => bail!(
-            "no supported GPU (gfx1150/gfx1151) found among {:?}; check /dev/kfd and the render node passed to the container",
+            "no supported GPU ({}) found among {:?}; check /dev/kfd and the render node passed to the container",
+            SUPPORTED_ARCHS.join("/"),
             devs.iter().map(|d| d.arch.as_str()).collect::<Vec<_>>()
         ),
         _ => bail!("more than one supported GPU visible; restrict with HIP_VISIBLE_DEVICES"),

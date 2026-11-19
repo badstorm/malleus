@@ -27,12 +27,14 @@ extern "C" __global__ void __launch_bounds__(128) hadamard128(float* out, const 
 
 // MLS4 GEMV/GEMM. q: [N, K/2] bytes (low nibble = even k), int4 two's complement; sc: [N, K/128] fp16.
 // xr: rotated activations [T, K]. Each warp handles R rows; lanes cover 32 consecutive weights per step.
+// Rows [row0, row0 + rows) of `out` and of `xr` (the same row space), up to TT of them. The dense kernels pass the
+// tile the grid gives them; the grouped MoE passes the rows of one expert's tile, which is why the base is a
+// parameter and not blockIdx.y * TT.
 template <int R, int TT>
-__device__ __forceinline__ void mls4_core(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N,
-                                          int K, int accumulate) {
+__device__ __forceinline__ void mls4_core(float* out, const float* xr, const uint8_t* q, const __half* sc, int row0,
+                                          int rows, int nchunk, int N, int K, int accumulate) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int n0 = (blockIdx.x * 8 + warp) * R;
-    const int t0 = blockIdx.y * TT;
+    const int n0 = (nchunk * 8 + warp) * R;
     if (n0 >= N) return;
     const int G = K / 128;
     float acc[TT][R];
@@ -41,29 +43,81 @@ __device__ __forceinline__ void mls4_core(float* out, const float* xr, const uin
 #pragma unroll
         for (int r = 0; r < R; ++r) acc[a][r] = 0.f;
     for (int k = lane * 32; k < K; k += 1024) {
-        float wf[R][32];
+        // The thirty-two weights of a step are consumed one word (eight of them, two groups of four products) at a
+        // time: same lane, same 1024 stride, and the products still reach `acc` in the order c = 0..7, so every row
+        // is bit for bit what the thirty-two-at-once body produced. Holding all thirty-two (R * 32 floats) spilled
+        // 1260 bytes per lane in `gemm_mls4`, which is why the prefill of a target without matrix cores ran at a
+        // quarter of the per-token GEMV.
+        // Two tokens or fewer keep the wide load: sixteen bytes per lane per row is one instruction where the
+        // narrow body needs four, and with nothing live across many tokens the registers fit (the grouped MoE is
+        // bandwidth bound, so the load width is what decides). Above that the narrow body is the one that does not
+        // spill.
+        if constexpr (TT <= 2) {
+            float wf[R][32];
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const int n = n0 + r < N ? n0 + r : N - 1;
-            const uint4 v = *(const uint4*)(q + (size_t)n * (K / 2) + k / 2);
-            const float s = __half2float(sc[(size_t)n * G + k / 128]);
-            const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
+            for (int r = 0; r < R; ++r) {
+                const int n = n0 + r < N ? n0 + r : N - 1;
+                const uint32_t* wq = (const uint32_t*)(q + (size_t)n * (K / 2) + k / 2);
+                const float s = __half2float(sc[(size_t)n * G + k / 128]);
+                // Four explicit word loads, not a uint4: the vector load produced a body that did not match the
+                // narrow one (the same row came out different), and this is the same access the narrow body makes.
+                const uint32_t w0 = wq[0], w1 = wq[1], w2 = wq[2], w3 = wq[3];
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
-#pragma unroll
-                for (int j = 0; j < 8; ++j) wf[r][i * 8 + j] = (float)(((int32_t)(w4[i] << (28 - 4 * j))) >> 28) * s;
-        }
-#pragma unroll
-        for (int a = 0; a < TT; ++a) {
-            if (t0 + a >= T) break;
-            const float4* xp = (const float4*)(xr + (size_t)(t0 + a) * K + k);
-#pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const float4 xv = xp[c];
-#pragma unroll
-                for (int r = 0; r < R; ++r)
-                    acc[a][r] += xv.x * wf[r][c * 4] + xv.y * wf[r][c * 4 + 1] + xv.z * wf[r][c * 4 + 2] + xv.w * wf[r][c * 4 + 3];
+                for (int j = 0; j < 8; ++j) {
+                    wf[r][j] = (float)(((int32_t)(w0 << (28 - 4 * j))) >> 28) * s;
+                    wf[r][8 + j] = (float)(((int32_t)(w1 << (28 - 4 * j))) >> 28) * s;
+                    wf[r][16 + j] = (float)(((int32_t)(w2 << (28 - 4 * j))) >> 28) * s;
+                    wf[r][24 + j] = (float)(((int32_t)(w3 << (28 - 4 * j))) >> 28) * s;
+                }
             }
+#pragma unroll
+            for (int a = 0; a < TT; ++a) {
+                const float4* xp = (const float4*)(xr + (size_t)(row0 + min(a, rows - 1)) * K + k);
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const float4 xv = xp[c];
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        acc[a][r] += xv.x * wf[r][c * 4] + xv.y * wf[r][c * 4 + 1] + xv.z * wf[r][c * 4 + 2] +
+                                     xv.w * wf[r][c * 4 + 3];
+                }
+            }
+        } else {
+            // One sixteen-byte load per row per step, then the four words are consumed one at a time so only eight
+            // weights per row stay live. Loading a word at a time instead (four bytes at a sixteen-byte stride) uses
+            // a quarter of every sector a warp touches: that is what kept the grouped MoE at 5 GB/s while the
+            // per-pair kernel, which loads sixteen bytes, streams at 26.
+            uint4 v[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int n = n0 + r < N ? n0 + r : N - 1;
+                v[r] = *(const uint4*)(q + (size_t)n * (K / 2) + k / 2);
+            }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float wf[R][8];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int n = n0 + r < N ? n0 + r : N - 1;
+                const uint32_t w = ((const uint32_t*)&v[r])[i];
+                const float s = __half2float(sc[(size_t)n * G + k / 128]);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) wf[r][j] = (float)(((int32_t)(w << (28 - 4 * j))) >> 28) * s;
+            }
+#pragma unroll
+            for (int a = 0; a < TT; ++a) {
+                if (a >= rows) break;
+                const float4* xp = (const float4*)(xr + (size_t)(row0 + a) * K + k + i * 8);
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const float4 xv = xp[c];
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        acc[a][r] +=
+                            xv.x * wf[r][c * 4] + xv.y * wf[r][c * 4 + 1] + xv.z * wf[r][c * 4 + 2] + xv.w * wf[r][c * 4 + 3];
+                }
+            }
+        }
         }
     }
 #pragma unroll
@@ -71,8 +125,8 @@ __device__ __forceinline__ void mls4_core(float* out, const float* xr, const uin
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const float s = warp_sum(acc[a][r]);
-            if (lane == 0 && t0 + a < T && n0 + r < N) {
-                float* o = out + (size_t)(t0 + a) * N + n0 + r;
+            if (lane == 0 && a < rows && n0 + r < N) {
+                float* o = out + (size_t)(row0 + a) * N + n0 + r;
                 *o = accumulate ? *o + s : s;
             }
         }
@@ -80,12 +134,44 @@ __device__ __forceinline__ void mls4_core(float* out, const float* xr, const uin
 
 extern "C" __global__ void gemv_mls4(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N, int K,
                                      int accumulate) {
-    mls4_core<4, 1>(out, xr, q, sc, T, N, K, accumulate);
+    mls4_core<4, 1>(out, xr, q, sc, 0, T, blockIdx.x, N, K, accumulate);
 }
 
-extern "C" __global__ void gemm_mls4(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N, int K,
-                                     int accumulate) {
-    mls4_core<2, 8>(out, xr, q, sc, T, N, K, accumulate);
+// Two waves per EU: the eight-token body needs more registers than the four the single-token GEMV lives on, and
+// spilling the token accumulators to scratch costs more than the occupancy (396 bytes per lane at four waves).
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_mls4(float* out, const float* xr, const uint8_t* q,
+                                                              const __half* sc, int T, int N, int K, int accumulate) {
+    const int row0 = blockIdx.y * 8;
+    mls4_core<2, 8>(out, xr, q, sc, row0, min(8, T - row0), blockIdx.x, N, K, accumulate);
+}
+
+// Grouped MoE GEMV: every expert of the chunk is read once, for all the (token, slot) pairs that chose it. Rows
+// [offs[e], offs[e + 1]) of xg are those pairs (rotated activations, sorted by `moe_sort`), and `tiles` lists
+// (expert, first row) of every 4-row tile. Four rows, because in a 64-token chunk an expert carries two to eight
+// pairs: nine tenths of the traffic is the expert itself, so the kernel is a pure stream of the weights with a
+// handful of FMAs each, and a tile wide enough to be worth a launch without wasting registers.
+#define MOE_GROUP_T 8
+
+// Persistent grouped MoE: the grid is sized to the machine (a few blocks per CU) and every block strides over the
+// (tile, N chunk) work items, so the dispatch is paid once and the load stays even. A grid per tile spends its time
+// in block dispatch (thousands of 32 KB blocks per layer) and a grid per N chunk leaves too few blocks to fill the
+// CUs; this is the shape that keeps both.
+extern "C" __global__ void __launch_bounds__(256, 2) moe_gemv_persistent(float* out, const float* xg, const uint8_t* q,
+                                                                    const __half* sc, const int* offs,
+                                                                    const int2* tiles, const int* ntiles, int N,
+                                                                    int K) {
+    // One block per tile, walking the N chunks: the expert's weights are read once for the whole tile, and the
+    // tile's activations are re-read once per N chunk (they are a few rows, the weights are a megabyte). Four rows
+    // per warp keeps the accumulators of eight tokens at 32 registers, so the kernel stays at two waves per SIMD.
+    const int tile = blockIdx.x;
+    if (tile >= *ntiles) return;
+    const int2 td = tiles[tile];
+    const int e = td.x, r0 = offs[e] + td.y, rows = min(MOE_GROUP_T, offs[e + 1] - r0);
+    if (rows <= 0) return;
+    const int nn = N / 32;
+    for (int nb = 0; nb < nn; ++nb)
+        mls4_core<4, MOE_GROUP_T>(out + (size_t)r0 * N, xg + (size_t)r0 * K, q + (size_t)e * N * (K / 2),
+                                  sc + (size_t)e * N * (K / 128), 0, rows, nb, N, K, 0);
 }
 
 // MLS8: q [N, K] int8 on rotated input, sc [N] fp32 per row.
@@ -95,12 +181,11 @@ extern "C" __global__ void gemm_mls4(float* out, const float* xr, const uint8_t*
 // tokens the block held, and a speculative verify did not reproduce the serial step. With the contraction off every
 // instance does the same multiplications and additions in the order written.
 template <int R, int TT>
-__device__ __forceinline__ void mls8_core(float* out, const float* xr, const int8_t* q, const float* sc, int T, int N,
-                                          int K, int accumulate) {
+__device__ __forceinline__ void mls8_core(float* out, const float* xr, const int8_t* q, const float* sc, int row0,
+                                          int rows, int N, int K, int accumulate) {
 #pragma clang fp contract(off)
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int n0 = (blockIdx.x * 8 + warp) * R;
-    const int t0 = blockIdx.y * TT;
     if (n0 >= N) return;
     float acc[TT][R];
 #pragma unroll
@@ -108,27 +193,55 @@ __device__ __forceinline__ void mls8_core(float* out, const float* xr, const int
 #pragma unroll
         for (int r = 0; r < R; ++r) acc[a][r] = 0.f;
     for (int k = lane * 16; k < K; k += 512) {
-        float wf[R][16];
+        // The sixteen weights of a step are consumed four at a time: same lane, same 512 stride, same four groups of
+        // four products added to `acc` in the same order, so every row comes out bit for bit as before. What changes
+        // is how many of them stay live across the token loop: holding all sixteen (R * 16 floats) spilled to
+        // scratch as soon as a block held more than one token (284 bytes per lane at TT = 2, 620 at TT = 6, nothing
+        // at TT = 1), and the spilled kernel ran about four times slower per token than the single-token one.
+        //
+        // One token keeps the wide load: with nothing live across tokens the compiler holds the sixteen weights in
+        // registers anyway, and reading them in one uint4 is cheaper than four uint32 (the decode path lost ~9 %
+        // with the narrow body). Both bodies do the same four groups of four products in the same order.
+        if constexpr (TT == 1) {
+            float wf[R][16];
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const int n = n0 + r < N ? n0 + r : N - 1;
-            const uint4 v = *(const uint4*)(q + (size_t)n * K + k);
-            const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
+            for (int r = 0; r < R; ++r) {
+                const int n = n0 + r < N ? n0 + r : N - 1;
+                const uint4 v = *(const uint4*)(q + (size_t)n * K + k);
+                const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
+                for (int i = 0; i < 4; ++i)
 #pragma unroll
-                for (int j = 0; j < 4; ++j) wf[r][i * 4 + j] = (float)(((int32_t)(w4[i] << (24 - 8 * j))) >> 24);
-        }
-#pragma unroll
-        for (int a = 0; a < TT; ++a) {
-            if (t0 + a >= T) break;
-            const float4* xp = (const float4*)(xr + (size_t)(t0 + a) * K + k);
+                    for (int j = 0; j < 4; ++j) wf[r][i * 4 + j] = (float)(((int32_t)(w4[i] << (24 - 8 * j))) >> 24);
+            }
+            const float4* xp = (const float4*)(xr + (size_t)row0 * K + k);
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 const float4 xv = xp[c];
 #pragma unroll
                 for (int r = 0; r < R; ++r)
-                    acc[a][r] += xv.x * wf[r][c * 4] + xv.y * wf[r][c * 4 + 1] + xv.z * wf[r][c * 4 + 2] + xv.w * wf[r][c * 4 + 3];
+                    acc[0][r] += xv.x * wf[r][c * 4] + xv.y * wf[r][c * 4 + 1] + xv.z * wf[r][c * 4 + 2] +
+                                 xv.w * wf[r][c * 4 + 3];
+            }
+        } else {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float wf[R][4];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const int n = n0 + r < N ? n0 + r : N - 1;
+                    const uint32_t w4 = *(const uint32_t*)(q + (size_t)n * K + k + c * 4);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) wf[r][j] = (float)(((int32_t)(w4 << (24 - 8 * j))) >> 24);
+                }
+#pragma unroll
+                for (int a = 0; a < TT; ++a) {
+                    if (a >= rows) break;
+                    const float4 xv = *(const float4*)(xr + (size_t)(row0 + a) * K + k + c * 4);
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        acc[a][r] += xv.x * wf[r][0] + xv.y * wf[r][1] + xv.z * wf[r][2] + xv.w * wf[r][3];
+                }
             }
         }
     }
@@ -137,8 +250,8 @@ __device__ __forceinline__ void mls8_core(float* out, const float* xr, const int
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const float s = warp_sum(acc[a][r]);
-            if (lane == 0 && t0 + a < T && n0 + r < N) {
-                float* o = out + (size_t)(t0 + a) * N + n0 + r;
+            if (lane == 0 && a < rows && n0 + r < N) {
+                float* o = out + (size_t)(row0 + a) * N + n0 + r;
                 const float v = s * sc[n0 + r];
                 *o = accumulate ? *o + v : v;
             }
@@ -147,12 +260,12 @@ __device__ __forceinline__ void mls8_core(float* out, const float* xr, const int
 
 extern "C" __global__ void gemv_mls8(float* out, const float* xr, const int8_t* q, const float* sc, int T, int N, int K,
                                      int accumulate) {
-    mls8_core<4, 1>(out, xr, q, sc, T, N, K, accumulate);
+    mls8_core<4, 1>(out, xr, q, sc, 0, T, N, K, accumulate);
 }
 
-extern "C" __global__ void gemm_mls8(float* out, const float* xr, const int8_t* q, const float* sc, int T, int N, int K,
-                                     int accumulate) {
-    mls8_core<2, 8>(out, xr, q, sc, T, N, K, accumulate);
+extern "C" __global__ void __launch_bounds__(256, 2) gemm_mls8(float* out, const float* xr, const int8_t* q,
+                                                              const float* sc, int T, int N, int K, int accumulate) {
+    mls8_core<2, 8>(out, xr, q, sc, blockIdx.y * 8, min(8, T - blockIdx.y * 8), N, K, accumulate);
 }
 
 typedef unsigned int q_u2 __attribute__((ext_vector_type(2)));
@@ -167,9 +280,9 @@ typedef float q_f4 __attribute__((ext_vector_type(4)));
 // rounding was enough for the generated text to change with the drafts (and writing the same expression in a
 // second kernel was not enough: the compiler contracted it differently).
 #define GEMV8_TN(TT)                                                                                                  \
-    extern "C" __global__ void gemv_mls8_t##TT(float* out, const float* xr, const int8_t* q, const float* sc, int T,  \
+    extern "C" __global__ void __launch_bounds__(256, 2) gemv_mls8_t##TT(float* out, const float* xr, const int8_t* q, const float* sc, int T,  \
                                                int N, int K, int accumulate) {                                        \
-        mls8_core<4, TT>(out, xr, q, sc, T, N, K, accumulate);                                                        \
+        mls8_core<4, TT>(out, xr, q, sc, blockIdx.y * TT, min(TT, T - blockIdx.y * TT), N, K, accumulate);              \
     }
 GEMV8_TN(2)
 GEMV8_TN(3)
@@ -178,6 +291,17 @@ GEMV8_TN(5)
 GEMV8_TN(6)
 
 typedef _Float16 q_h2 __attribute__((ext_vector_type(2)));
+
+// Packed fp16 pair into fp32 accumulation. `fdot2` is gfx11-only (`dot10-insts`); on a target without it (gfx90c)
+// the same two products run as two FFMAs. __has_builtin keeps the fast path exactly where it exists.
+__device__ __forceinline__ float dot2_acc(q_h2 a, q_h2 b, float c) {
+#if __has_builtin(__builtin_amdgcn_fdot2)
+    return __builtin_amdgcn_fdot2(a, b, c, false);
+#else
+    return __builtin_fmaf(__half2float(a.x), __half2float(b.x),
+                          __builtin_fmaf(__half2float(a.y), __half2float(b.y), c));
+#endif
+}
 
 // MLS4 for up to TT tokens (decode, speculative verify), each weight read once: warp = 4 rows, lane = 32 weights per
 // 1024-wide K chunk (K a multiple of 32: lanes past K idle in the last chunk). The chunk of every token is converted
@@ -289,8 +413,7 @@ __device__ __forceinline__ void gemv4_hl(float* out, const float* xr, const uint
                     for (int p = 0; p < 4; ++p) {
                         // bit_cast of a vector element reads element 0: go through a scalar.
                         const unsigned xp = xw[p];
-                        part[a][r] =
-                            __builtin_amdgcn_fdot2(wh[r][p], __builtin_bit_cast(q_h2, xp), part[a][r], false);
+                        part[a][r] = dot2_acc(wh[r][p], __builtin_bit_cast(q_h2, xp), part[a][r]);
                     }
             }
         }

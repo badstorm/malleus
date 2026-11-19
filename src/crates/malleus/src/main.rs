@@ -835,21 +835,32 @@ fn golden(
             .collect();
         let mut sess = m.new_session(ctx)?;
         let t0 = Instant::now();
-        let logits = if decode {
+        // `first` is the position of the first row in `logits`: the token-by-token path covers the whole prompt, the
+        // prefill covers the last chunk of it (the earlier rows' logits are not kept), and a prompt that fits one
+        // chunk covers everything.
+        let (logits, first) = if decode {
             let mut l = Vec::with_capacity(ids.len() * vocab);
             for &id in &ids {
                 l.extend(m.forward(&mut sess, &[id], None, 1)?);
             }
-            l
+            (l, 0)
         } else {
-            m.forward(&mut sess, &ids, None, ids.len())?
+            let chunk = m.prefill_chunk_for(ctx).max(1);
+            let (mut l, mut first) = (Vec::new(), 0);
+            for (i, part) in ids.chunks(chunk).enumerate() {
+                first = i * chunk;
+                l = m.forward(&mut sess, part, None, part.len())?;
+            }
+            (l, first)
         };
         let dt = t0.elapsed().as_secs_f64();
+        let rows = logits.len() / vocab;
+        assert_eq!(rows + first, ids.len(), "logit rows vs positions");
         let ours: Vec<usize> = logits.chunks_exact(vocab).map(argmax).collect();
-        let agree = ours.iter().zip(&ref_argmax).filter(|(a, b)| a == b).count();
+        let agree = ours.iter().zip(&ref_argmax[first..]).filter(|(a, b)| a == b).count();
         pos_ok += agree;
-        pos_n += ids.len();
-        let last = &logits[(ids.len() - 1) * vocab..];
+        pos_n += rows;
+        let last = &logits[(rows - 1) * vocab..];
         let rl = read_f32(&blobs.join("text").join(id).join("logits_last.f32"))?;
         let (lp_ref, lp_our) = (log_softmax(&rl), log_softmax(last));
         let kl: f64 = lp_ref.iter().zip(&lp_our).map(|(r, o)| r.exp() * (r - o)).sum();
@@ -862,7 +873,7 @@ fn golden(
             ids.len(),
             dt,
             ids.len() as f64 / dt,
-            ids.len(),
+            rows,
             if t1 { "ok" } else { "MISMATCH" }
         );
         if greedy && let Some(refg) = e["greedy"].as_array() {
@@ -1020,11 +1031,7 @@ fn run(
             .map(|x| x.parse::<u32>())
             .collect::<std::result::Result<_, _>>()?;
         let mut sess = m.new_session(ctx)?;
-        let chunk = std::env::var("MALLEUS_PREFILL_CHUNK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(32768)
-            .max(64);
+        let chunk = m.prefill_chunk_for(ctx);
         let t0 = Instant::now();
         let mut last = Vec::new();
         for part in ids.chunks(chunk) {
@@ -1517,264 +1524,288 @@ fn kernel_test() -> Result<()> {
             &s,
             &[(&xr).into(), (&xd).into(), (&signs).into(), kd.into()],
         )?;
+        let gargs: [Arg; 8] = [
+            (&o1).into(),
+            (&xr).into(),
+            (&qd).into(),
+            (&scd).into(),
+            t.into(),
+            n.into(),
+            kd.into(),
+            0i32.into(),
+        ];
         k.get("gemm_mls4").launch(
             (n.div_ceil(16) as u32, t.div_ceil(8) as u32, 1),
             (256, 1, 1),
             0,
             &s,
-            &[
-                (&o1).into(),
-                (&xr).into(),
-                (&qd).into(),
-                (&scd).into(),
-                t.into(),
-                n.into(),
-                kd.into(),
-                0i32.into(),
-            ],
+            &gargs,
         )?;
-        k.get("hadamard128_h").launch(
-            (chunks, 1, 1),
-            (128, 1, 1),
-            0,
-            &s,
-            &[(&xh).into(), (&xd).into(), (&signs).into(), kd.into()],
-        )?;
-        for (name, bm) in [("gemm_wmma_m32", 32usize), ("gemm_wmma_m64", 64), ("gemm_wmma", 128)] {
+        // The tiled SIMD GEMM the no-matrix-core profile prefills on, against the same reference. Its reduction tree
+        // is not the reference's (four N tiles of 48 rows, 64 tokens, K in chunks of 16), so it is a relative-error
+        // comparison like the WMMA ones, not a bit-for-bit one.
+        if k.has("gemm_simd_mls4") && t > 32 {
             o2.memset(0, &s)?;
-            let args: [Arg; 9] = [
-                (&o2).into(),
-                (&xh).into(),
-                (&qd).into(),
-                (&scd).into(),
-                t.into(),
-                n.into(),
-                kd.into(),
-                0i32.into(),
-                0i32.into(),
-            ];
-            k.get(name).launch(
-                (n.div_ceil(128) as u32, t.div_ceil(bm) as u32, 1),
+            let mut sargs: [Arg; 8] = gargs;
+            sargs[0] = (&o2).into();
+            k.get("gemm_simd_mls4").launch(
+                (n.div_ceil(48 * 4) as u32, t.div_ceil(64) as u32, 1),
                 (256, 1, 1),
                 0,
                 &s,
-                &args,
+                &sargs,
             )?;
             s.synchronize()?;
             let (a, b) = (o1.download::<f32>(t * n)?, o2.download::<f32>(t * n)?);
-            println!("T={t:4} {name:14} rel err {:.2e}", rel_err(&b, &a));
+            println!("T={t:4} gemm_simd_mls4  rel err {:.2e}", rel_err(&b, &a));
         }
-        let xq = DeviceBuffer::alloc(t * kd)?;
-        let xsc = DeviceBuffer::alloc(t * kd / 128 * 4)?;
-        k.get("rot_quant_i8").launch(
-            (chunks, 1, 1),
-            (128, 1, 1),
-            0,
-            &s,
-            &[(&xq).into(), (&xsc).into(), (&xd).into(), (&signs).into(), kd.into()],
-        )?;
-        // The same MLS4 weights with int4 activations: gemm_a8_impl shares one body with gemm_w4a8, so both
-        // operand widths are checked against the same reference. W4A4 quantizes the activations to 4 bits, so its
-        // error is expected to sit about an order above W4A8 rather than near it.
-        let xq4 = DeviceBuffer::alloc(t * kd / 2)?;
-        let xsc4 = DeviceBuffer::alloc(t * kd / 128 * 4)?;
-        k.get("rot_quant_i4").launch(
-            (chunks, 1, 1),
-            (128, 1, 1),
-            0,
-            &s,
-            &[(&xq4).into(), (&xsc4).into(), (&xd).into(), (&signs).into(), kd.into()],
-        )?;
-        for (name, x, xs, bm) in [
-            ("gemm_w4a8_m32", &xq, &xsc, 32usize),
-            ("gemm_w4a8_m64", &xq, &xsc, 64),
-            ("gemm_w4a8", &xq, &xsc, 128),
-            ("gemm_w4a4_m32", &xq4, &xsc4, 32),
-            ("gemm_w4a4_m64", &xq4, &xsc4, 64),
-            ("gemm_w4a4", &xq4, &xsc4, 128),
-        ] {
-            o2.memset(0, &s)?;
-            let args: [Arg; 9] = [
-                (&o2).into(),
-                x.into(),
-                xs.into(),
-                (&qd).into(),
-                (&scd).into(),
-                t.into(),
-                n.into(),
-                kd.into(),
-                0i32.into(),
-            ];
-            k.get(name).launch(
-                ((n.div_ceil(128) * t.div_ceil(bm)) as u32, 1, 1),
-                (256, 1, 1),
-                0,
-                &s,
-                &args,
-            )?;
-            s.synchronize()?;
-            let (a, b) = (o1.download::<f32>(t * n)?, o2.download::<f32>(t * n)?);
-            println!("T={t:4} {name:16} rel err {:.2e}", rel_err(&b, &a));
-        }
-        // The grouped MoE GEMMs on one expert that holds every row: offs [0, t], one tile per BM rows. Both operand
-        // widths share moe_a4_impl, so this covers the W4A8 path and the W4A4 one; the GLU epilogue is the same code
-        // with a different tail.
-        let offs = DeviceBuffer::from_slice(&[0i32, t as i32])?;
-        for (name, x, xs, bm) in [
-            ("moe_w4a8_m32", &xq, &xsc, 32usize),
-            ("moe_w4a8", &xq, &xsc, 64),
-            ("moe_w4a8_m128", &xq, &xsc, 128),
-            ("moe_w4a4_m32", &xq4, &xsc4, 32),
-            ("moe_w4a4", &xq4, &xsc4, 64),
-            ("moe_w4a4_m128", &xq4, &xsc4, 128),
-        ] {
-            let nt = t.div_ceil(bm);
-            let tv: Vec<i32> = (0..nt).flat_map(|i| [0i32, (i * bm) as i32]).collect();
-            let (tiles, ntl) = (DeviceBuffer::from_slice(&tv)?, DeviceBuffer::from_slice(&[nt as i32])?);
-            o2.memset(0, &s)?;
-            let args: [Arg; 10] = [
-                (&o2).into(),
-                x.into(),
-                xs.into(),
-                (&qd).into(),
-                (&scd).into(),
-                (&offs).into(),
-                (&tiles).into(),
-                (&ntl).into(),
-                n.into(),
-                kd.into(),
-            ];
-            k.get(name)
-                .launch(((nt * n.div_ceil(128)) as u32, 1, 1), (256, 1, 1), 0, &s, &args)?;
-            s.synchronize()?;
-            let (a, b) = (o1.download::<f32>(t * n)?, o2.download::<f32>(t * n)?);
-            println!("T={t:4} {name:16} rel err {:.2e}", rel_err(&b, &a));
-        }
-    }
-    // MLS2 (2-bit) GEMV/GEMM against a host reference built from the same quantizer: the kernel's own rounding is
-    // the only thing under test, so the weights are generated, rotated and quantized here, then dequantized back.
-    {
-        use malleus_gguf::quant::{self, BLOCK, INT2_GROUP_BYTES, Int2Grid};
-        let (n2, kd2) = (256usize, 1024usize);
-        let signs2 = quant::hadamard_signs(malleus_gguf::quant::HADAMARD_SEED);
-        let (mut q2, mut sc2, mut wdeq) = (
-            vec![0u8; n2 * kd2 / 4],
-            vec![0u16; n2 * kd2 / BLOCK],
-            vec![0f32; n2 * kd2],
-        );
-        for r in 0..n2 {
-            let mut row: Vec<f32> = (0..kd2).map(|_| rnd()).collect();
-            quant::rotate_row(&mut row, &signs2);
-            for (g, grp) in row.as_chunks::<BLOCK>().0.iter().enumerate() {
-                let (bits, sc) = quant::quantize_group_int2(grp, Int2Grid::E2m1);
-                let at = r * (kd2 / 4) + g * INT2_GROUP_BYTES;
-                q2[at..at + INT2_GROUP_BYTES].copy_from_slice(&bits);
-                sc2[r * (kd2 / BLOCK) + g] = half::f16::from_f32(sc).to_bits();
-                let mut dq = [0f32; BLOCK];
-                quant::dequant_int2(&bits, sc, Int2Grid::E2m1, &mut dq);
-                wdeq[r * kd2 + g * BLOCK..r * kd2 + (g + 1) * BLOCK].copy_from_slice(&dq);
-            }
-        }
-        let (qd2, scd2) = (DeviceBuffer::from_slice(&q2)?, DeviceBuffer::from_slice(&sc2)?);
-        for (t, name) in [(1usize, "gemv_mls2"), (5, "gemm_mls2"), (24, "gemm_mls2")] {
-            let x: Vec<f32> = (0..t * kd2).map(|_| rnd() * 3.0).collect();
-            let mut xr = x.clone();
-            for row in xr.chunks_mut(kd2) {
-                quant::rotate_row(row, &signs2);
-            }
-            let xd = DeviceBuffer::from_slice(&xr)?;
-            let out = DeviceBuffer::zeroed(t * n2 * 4)?;
-            let grid = if t == 1 {
-                (n2.div_ceil(32) as u32, 1, 1)
-            } else {
-                (n2.div_ceil(16) as u32, t.div_ceil(8) as u32, 1)
-            };
-            k.get(name).launch(
-                grid,
-                (256, 1, 1),
-                0,
-                &s,
-                &[
-                    (&out).into(),
-                    (&xd).into(),
-                    (&qd2).into(),
-                    (&scd2).into(),
-                    t.into(),
-                    n2.into(),
-                    kd2.into(),
-                    0i32.into(),
-                ],
-            )?;
-            let mut reference = vec![0f32; t * n2];
-            for a in 0..t {
-                for r in 0..n2 {
-                    reference[a * n2 + r] = (0..kd2).map(|kk| xr[a * kd2 + kk] * wdeq[r * kd2 + kk]).sum();
-                }
-            }
-            let got = out.download::<f32>(t * n2)?;
-            println!("T={t:4} {name:16} rel err {:.2e}", rel_err(&got, &reference));
-            assert!(
-                rel_err(&got, &reference) < 1e-3,
-                "{name} disagree with the host reference"
-            );
-        }
-        // The grouped W2A8 prefill kernel on one expert that owns every row, against the same host reference with
-        // the activation quantized exactly as the kernel sees it.
-        for (t, bm) in [(5usize, 64usize), (24, 64), (130, 64), (130, 128)] {
-            let x: Vec<f32> = (0..t * kd2).map(|_| rnd() * 3.0).collect();
-            let xd = DeviceBuffer::from_slice(&x)?;
-            let (xq, xsc) = (DeviceBuffer::zeroed(t * kd2)?, DeviceBuffer::zeroed(t * kd2 / 128 * 4)?);
-            k.get("rot_quant_i8").launch(
-                ((t * kd2 / 128) as u32, 1, 1),
+        // The matrix-core kernels: nothing to compare on a target built without them.
+        if k.has("hadamard128_h") {
+            k.get("hadamard128_h").launch(
+                (chunks, 1, 1),
                 (128, 1, 1),
                 0,
                 &s,
-                &[(&xq).into(), (&xsc).into(), (&xd).into(), (&signs).into(), kd2.into()],
+                &[(&xh).into(), (&xd).into(), (&signs).into(), kd.into()],
             )?;
-            let nt = t.div_ceil(bm);
-            let tv: Vec<i32> = (0..nt).flat_map(|i| [0i32, (i * bm) as i32]).collect();
-            let (tiles, ntl) = (DeviceBuffer::from_slice(&tv)?, DeviceBuffer::from_slice(&[nt as i32])?);
-            let offs = DeviceBuffer::from_slice(&[0i32, t as i32])?;
-            let out = DeviceBuffer::zeroed(t * n2 * 4)?;
-            let args: [Arg; 10] = [
-                (&out).into(),
-                (&xq).into(),
-                (&xsc).into(),
-                (&qd2).into(),
-                (&scd2).into(),
-                (&offs).into(),
-                (&tiles).into(),
-                (&ntl).into(),
-                n2.into(),
-                kd2.into(),
-            ];
-            k.get(if bm == 128 { "moe_w2a8_m128" } else { "moe_w2a8" }).launch(
-                ((nt * n2.div_ceil(128)) as u32, 1, 1),
-                (256, 1, 1),
+            for (name, bm) in [("gemm_wmma_m32", 32usize), ("gemm_wmma_m64", 64), ("gemm_wmma", 128)] {
+                o2.memset(0, &s)?;
+                let args: [Arg; 9] = [
+                    (&o2).into(),
+                    (&xh).into(),
+                    (&qd).into(),
+                    (&scd).into(),
+                    t.into(),
+                    n.into(),
+                    kd.into(),
+                    0i32.into(),
+                    0i32.into(),
+                ];
+                k.get(name).launch(
+                    (n.div_ceil(128) as u32, t.div_ceil(bm) as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    &s,
+                    &args,
+                )?;
+                s.synchronize()?;
+                let (a, b) = (o1.download::<f32>(t * n)?, o2.download::<f32>(t * n)?);
+                println!("T={t:4} {name:14} rel err {:.2e}", rel_err(&b, &a));
+            }
+            let xq = DeviceBuffer::alloc(t * kd)?;
+            let xsc = DeviceBuffer::alloc(t * kd / 128 * 4)?;
+            k.get("rot_quant_i8").launch(
+                (chunks, 1, 1),
+                (128, 1, 1),
                 0,
                 &s,
-                &args,
+                &[(&xq).into(), (&xsc).into(), (&xd).into(), (&signs).into(), kd.into()],
             )?;
-            let xi: Vec<i8> = xq.download(t * kd2)?;
-            let xs: Vec<f32> = xsc.download(t * kd2 / 128)?;
-            let mut reference = vec![0f32; t * n2];
-            for a in 0..t {
-                for r in 0..n2 {
-                    reference[a * n2 + r] = (0..kd2)
-                        .map(|kk| xi[a * kd2 + kk] as f32 * xs[a * (kd2 / 128) + kk / 128] * wdeq[r * kd2 + kk])
-                        .sum();
+            // The same MLS4 weights with int4 activations: gemm_a8_impl shares one body with gemm_w4a8, so both
+            // operand widths are checked against the same reference. W4A4 quantizes the activations to 4 bits, so its
+            // error is expected to sit about an order above W4A8 rather than near it.
+            let xq4 = DeviceBuffer::alloc(t * kd / 2)?;
+            let xsc4 = DeviceBuffer::alloc(t * kd / 128 * 4)?;
+            k.get("rot_quant_i4").launch(
+                (chunks, 1, 1),
+                (128, 1, 1),
+                0,
+                &s,
+                &[(&xq4).into(), (&xsc4).into(), (&xd).into(), (&signs).into(), kd.into()],
+            )?;
+            for (name, x, xs, bm) in [
+                ("gemm_w4a8_m32", &xq, &xsc, 32usize),
+                ("gemm_w4a8_m64", &xq, &xsc, 64),
+                ("gemm_w4a8", &xq, &xsc, 128),
+                ("gemm_w4a4_m32", &xq4, &xsc4, 32),
+                ("gemm_w4a4_m64", &xq4, &xsc4, 64),
+                ("gemm_w4a4", &xq4, &xsc4, 128),
+            ] {
+                o2.memset(0, &s)?;
+                let args: [Arg; 9] = [
+                    (&o2).into(),
+                    x.into(),
+                    xs.into(),
+                    (&qd).into(),
+                    (&scd).into(),
+                    t.into(),
+                    n.into(),
+                    kd.into(),
+                    0i32.into(),
+                ];
+                k.get(name).launch(
+                    ((n.div_ceil(128) * t.div_ceil(bm)) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &s,
+                    &args,
+                )?;
+                s.synchronize()?;
+                let (a, b) = (o1.download::<f32>(t * n)?, o2.download::<f32>(t * n)?);
+                println!("T={t:4} {name:16} rel err {:.2e}", rel_err(&b, &a));
+            }
+            // The grouped MoE GEMMs on one expert that holds every row: offs [0, t], one tile per BM rows. Both operand
+            // widths share moe_a4_impl, so this covers the W4A8 path and the W4A4 one; the GLU epilogue is the same code
+            // with a different tail.
+            let offs = DeviceBuffer::from_slice(&[0i32, t as i32])?;
+            for (name, x, xs, bm) in [
+                ("moe_w4a8_m32", &xq, &xsc, 32usize),
+                ("moe_w4a8", &xq, &xsc, 64),
+                ("moe_w4a8_m128", &xq, &xsc, 128),
+                ("moe_w4a4_m32", &xq4, &xsc4, 32),
+                ("moe_w4a4", &xq4, &xsc4, 64),
+                ("moe_w4a4_m128", &xq4, &xsc4, 128),
+            ] {
+                let nt = t.div_ceil(bm);
+                let tv: Vec<i32> = (0..nt).flat_map(|i| [0i32, (i * bm) as i32]).collect();
+                let (tiles, ntl) = (DeviceBuffer::from_slice(&tv)?, DeviceBuffer::from_slice(&[nt as i32])?);
+                o2.memset(0, &s)?;
+                let args: [Arg; 10] = [
+                    (&o2).into(),
+                    x.into(),
+                    xs.into(),
+                    (&qd).into(),
+                    (&scd).into(),
+                    (&offs).into(),
+                    (&tiles).into(),
+                    (&ntl).into(),
+                    n.into(),
+                    kd.into(),
+                ];
+                k.get(name)
+                    .launch(((nt * n.div_ceil(128)) as u32, 1, 1), (256, 1, 1), 0, &s, &args)?;
+                s.synchronize()?;
+                let (a, b) = (o1.download::<f32>(t * n)?, o2.download::<f32>(t * n)?);
+                println!("T={t:4} {name:16} rel err {:.2e}", rel_err(&b, &a));
+            }
+        }
+        // MLS2 (2-bit) GEMV/GEMM against a host reference built from the same quantizer: the kernel's own rounding is
+        // the only thing under test, so the weights are generated, rotated and quantized here, then dequantized back.
+        {
+            use malleus_gguf::quant::{self, BLOCK, INT2_GROUP_BYTES, Int2Grid};
+            let (n2, kd2) = (256usize, 1024usize);
+            let signs2 = quant::hadamard_signs(malleus_gguf::quant::HADAMARD_SEED);
+            let (mut q2, mut sc2, mut wdeq) = (
+                vec![0u8; n2 * kd2 / 4],
+                vec![0u16; n2 * kd2 / BLOCK],
+                vec![0f32; n2 * kd2],
+            );
+            for r in 0..n2 {
+                let mut row: Vec<f32> = (0..kd2).map(|_| rnd()).collect();
+                quant::rotate_row(&mut row, &signs2);
+                for (g, grp) in row.as_chunks::<BLOCK>().0.iter().enumerate() {
+                    let (bits, sc) = quant::quantize_group_int2(grp, Int2Grid::E2m1);
+                    let at = r * (kd2 / 4) + g * INT2_GROUP_BYTES;
+                    q2[at..at + INT2_GROUP_BYTES].copy_from_slice(&bits);
+                    sc2[r * (kd2 / BLOCK) + g] = half::f16::from_f32(sc).to_bits();
+                    let mut dq = [0f32; BLOCK];
+                    quant::dequant_int2(&bits, sc, Int2Grid::E2m1, &mut dq);
+                    wdeq[r * kd2 + g * BLOCK..r * kd2 + (g + 1) * BLOCK].copy_from_slice(&dq);
                 }
             }
-            let got = out.download::<f32>(t * n2)?;
-            let err = rel_err(&got, &reference);
-            println!("T={t:4} moe_w2a8(bm={bm:3}) rel err {err:.2e}");
-            assert!(err < 1e-3, "moe_w2a8 disagrees with the host reference");
+            let (qd2, scd2) = (DeviceBuffer::from_slice(&q2)?, DeviceBuffer::from_slice(&sc2)?);
+            for (t, name) in [(1usize, "gemv_mls2"), (5, "gemm_mls2"), (24, "gemm_mls2")] {
+                let x: Vec<f32> = (0..t * kd2).map(|_| rnd() * 3.0).collect();
+                let mut xr = x.clone();
+                for row in xr.chunks_mut(kd2) {
+                    quant::rotate_row(row, &signs2);
+                }
+                let xd = DeviceBuffer::from_slice(&xr)?;
+                let out = DeviceBuffer::zeroed(t * n2 * 4)?;
+                let grid = if t == 1 {
+                    (n2.div_ceil(32) as u32, 1, 1)
+                } else {
+                    (n2.div_ceil(16) as u32, t.div_ceil(8) as u32, 1)
+                };
+                k.get(name).launch(
+                    grid,
+                    (256, 1, 1),
+                    0,
+                    &s,
+                    &[
+                        (&out).into(),
+                        (&xd).into(),
+                        (&qd2).into(),
+                        (&scd2).into(),
+                        t.into(),
+                        n2.into(),
+                        kd2.into(),
+                        0i32.into(),
+                    ],
+                )?;
+                let mut reference = vec![0f32; t * n2];
+                for a in 0..t {
+                    for r in 0..n2 {
+                        reference[a * n2 + r] = (0..kd2).map(|kk| xr[a * kd2 + kk] * wdeq[r * kd2 + kk]).sum();
+                    }
+                }
+                let got = out.download::<f32>(t * n2)?;
+                println!("T={t:4} {name:16} rel err {:.2e}", rel_err(&got, &reference));
+                assert!(
+                    rel_err(&got, &reference) < 1e-3,
+                    "{name} disagree with the host reference"
+                );
+            }
+            // The grouped W2A8 prefill kernel on one expert that owns every row, against the same host reference with
+            // the activation quantized exactly as the kernel sees it.
+            if k.has("moe_w2a8") {
+                for (t, bm) in [(5usize, 64usize), (24, 64), (130, 64), (130, 128)] {
+                    let x: Vec<f32> = (0..t * kd2).map(|_| rnd() * 3.0).collect();
+                    let xd = DeviceBuffer::from_slice(&x)?;
+                    let (xq, xsc) = (DeviceBuffer::zeroed(t * kd2)?, DeviceBuffer::zeroed(t * kd2 / 128 * 4)?);
+                    k.get("rot_quant_i8").launch(
+                        ((t * kd2 / 128) as u32, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &s,
+                        &[(&xq).into(), (&xsc).into(), (&xd).into(), (&signs).into(), kd2.into()],
+                    )?;
+                    let nt = t.div_ceil(bm);
+                    let tv: Vec<i32> = (0..nt).flat_map(|i| [0i32, (i * bm) as i32]).collect();
+                    let (tiles, ntl) = (DeviceBuffer::from_slice(&tv)?, DeviceBuffer::from_slice(&[nt as i32])?);
+                    let offs = DeviceBuffer::from_slice(&[0i32, t as i32])?;
+                    let out = DeviceBuffer::zeroed(t * n2 * 4)?;
+                    let args: [Arg; 10] = [
+                        (&out).into(),
+                        (&xq).into(),
+                        (&xsc).into(),
+                        (&qd2).into(),
+                        (&scd2).into(),
+                        (&offs).into(),
+                        (&tiles).into(),
+                        (&ntl).into(),
+                        n2.into(),
+                        kd2.into(),
+                    ];
+                    k.get(if bm == 128 { "moe_w2a8_m128" } else { "moe_w2a8" }).launch(
+                        ((nt * n2.div_ceil(128)) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &s,
+                        &args,
+                    )?;
+                    let xi: Vec<i8> = xq.download(t * kd2)?;
+                    let xs: Vec<f32> = xsc.download(t * kd2 / 128)?;
+                    let mut reference = vec![0f32; t * n2];
+                    for a in 0..t {
+                        for r in 0..n2 {
+                            reference[a * n2 + r] = (0..kd2)
+                                .map(|kk| xi[a * kd2 + kk] as f32 * xs[a * (kd2 / 128) + kk / 128] * wdeq[r * kd2 + kk])
+                                .sum();
+                        }
+                    }
+                    let got = out.download::<f32>(t * n2)?;
+                    let err = rel_err(&got, &reference);
+                    println!("T={t:4} moe_w2a8(bm={bm:3}) rel err {err:.2e}");
+                    assert!(err < 1e-3, "moe_w2a8 disagrees with the host reference");
+                }
+            }
         }
     }
     // The one-wave rotation + quantizer must produce the same bytes as the 128-thread shared-memory one, which is
     // the reference the converter's host rotation agrees with: same arithmetic, same order, so the bytes are equal
-    // rather than close.
-    {
+    // rather than close. The 32-thread twins live in the matrix-core module, so this is skipped where it is absent.
+    if k.has("rot_quant_i8_w") {
         let (rows, kw) = (8usize, 1024usize);
         let x: Vec<f32> = (0..rows * kw).map(|_| rnd() * 3.0).collect();
         let xd = DeviceBuffer::from_slice(&x)?;

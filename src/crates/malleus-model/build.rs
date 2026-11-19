@@ -1,6 +1,15 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+// A target without gfx11 matrix cores does not get the modules whose every kernel is built on them: the prefill they
+// serve is reached only from WMMA_MIN_TOKENS up, and that profile stays below it (the per-token GEMV path).
+fn skip_for(arch: &str, stem: &str) -> bool {
+    match arch {
+        "gfx90c" => matches!(stem, "wmma" | "deltanet"),
+        _ => false,
+    }
+}
+
 fn main() {
     let rocm = std::env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
     let targets = std::env::var("MALLEUS_GPU_TARGETS").unwrap_or_else(|_| "gfx1150;gfx1151".into());
@@ -19,6 +28,9 @@ fn main() {
         for src in &srcs {
             println!("cargo:rerun-if-changed={}", src.display());
             let stem = src.file_stem().unwrap().to_str().unwrap();
+            if skip_for(arch, stem) {
+                continue;
+            }
             let obj = out.join(format!("{stem}-{arch}.hsaco"));
             let st = Command::new(format!("{rocm}/bin/hipcc"))
                 .args(["--genco", "-O3"])

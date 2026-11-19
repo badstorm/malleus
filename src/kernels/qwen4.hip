@@ -892,6 +892,9 @@ __device__ __forceinline__ uint16_t f2bf(float f) {
     return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
+// gfx11 matrix cores only: on a target without them (gfx90c) the same product is `gemm_bf16` in ref.hip, which the
+// selector already uses below WMMA_MIN_TOKENS.
+#if __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32)
 extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma(float* out, const float* x, const bf16_t* W, int T,
                                                                 int N, int K) {
     __shared__ __attribute__((aligned(16))) uint16_t xs[64][40];
@@ -926,6 +929,7 @@ extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma(float* out, con
             if (t < T && n < N) out[(size_t)t * N + n] = acc[f][i];
         }
 }
+#endif
 
 // Sorted list of the blocks set in each query's selection bitset (list [T, L], cnt [T]); one 256-thread block per
 // query, each thread owns a contiguous range of words.

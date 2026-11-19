@@ -224,7 +224,7 @@ impl Model {
         let scale = 1.0 / (c.head_dim as f32).sqrt() * yarn_mscale();
         let gather = match (ls.idx.as_ref(), &c.indexer) {
             (Some(is), Some(ic))
-                if t >= ATTN_WMMA_MIN
+                if t >= ATTN_WMMA_MIN && self.k.has("attention_wmma")
                     // Below ~5x the budget the masked WMMA kernel is as fast. `MALLEUS_GATHER_MIN` is
                     // that factor, in units of the indexer budget, so the crossover can be measured
                     // instead of assumed.
@@ -334,7 +334,7 @@ impl Model {
                         ],
                     )?;
             }
-        } else if t >= ATTN_WMMA_MIN {
+        } else if t >= ATTN_WMMA_MIN && self.k.has("attention_wmma") {
             self.k.get("attention_wmma").launch(
                 ((t.div_ceil(64) * c.n_heads) as u32, 1, 1),
                 (256, 1, 1),
@@ -557,7 +557,9 @@ impl Model {
             )?;
             Ok(())
         };
-        if t >= DN_CHUNK && std::env::var_os("MALLEUS_DN_SCAN").is_none() {
+        // The chunked delta rule is built on the matrix cores and is not emitted for gfx90c: without it the
+        // token-by-token scan is the only form there, whatever the chunk.
+        if t >= DN_CHUNK && self.k.has("deltanet_chunk_prep") && std::env::var_os("MALLEUS_DN_SCAN").is_none() {
             if np > 0 {
                 scan(0, Arg::U64(0))?;
             }

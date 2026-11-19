@@ -523,8 +523,8 @@ pub fn sample_spec(logits: &[f32], s: &Sampling, draft: u32, rng: &mut impl FnMu
 
 /// Prompt tokens per forward (MALLEUS_PREFILL_CHUNK overrides): larger chunks read the MoE expert weights fewer
 /// times per token, at the cost of scratch memory.
-fn prefill_chunk(model: &Model) -> usize {
-    malleus_model::memplan::prefill_chunk(&model.cfg)
+fn prefill_chunk(model: &Model, ctx: usize) -> usize {
+    model.prefill_chunk_for(ctx)
 }
 
 /// The `(start, end)` blocks an image occupies in the expanded prompt.
@@ -1222,7 +1222,7 @@ fn build_worker(spec: &Arc<ModelSpec>, load: &mut impl FnMut(&ModelSpec) -> Resu
     if slots > 1 {
         eprintln!("slots: {slots} sessions of {per_slot} tokens ({ctx} in all)");
     }
-    let chunk = prefill_chunk(&model).min(per_slot.saturating_sub(1)).max(1);
+    let chunk = prefill_chunk(&model, per_slot).min(per_slot.saturating_sub(1)).max(1);
     if std::env::var("MALLEUS_WARMUP").map_or(true, |v| v != "0") {
         let n = chunk;
         let toks: Vec<u32> = (0..n as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
