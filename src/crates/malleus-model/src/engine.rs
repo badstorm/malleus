@@ -18,7 +18,15 @@ const SPLIT_ATTN_MAX_T: usize = 256;
 /// Bytes the split attention's partials may take: `t * heads * splits * (head_dim + 2)` floats. The chunk is capped
 /// by this instead of by a fixed token count, so a short context gets the whole 256 and a 128k one falls back to
 /// what fits (the partials grow with the context, the chunk does not have to).
-const SPLIT_ATTN_BUDGET: usize = 256 << 20;
+/// `MALLEUS_ATTN_SPLIT_MIB` overrides it, for a measurement that wants the chunk to stay wide at a depth the
+/// default budget would shrink it for (the partials are `t * heads * splits` and grow with the context).
+fn split_attn_budget() -> usize {
+    std::env::var("MALLEUS_ATTN_SPLIT_MIB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256)
+        << 20
+}
 
 pub struct Model {
     pub cfg: Config,
@@ -429,7 +437,7 @@ impl Model {
         }
         let c = &self.cfg;
         let per_token = c.n_heads * kv_ctx(ctx).div_ceil(ATTN_SPLIT) * (c.head_dim + 2) * 4;
-        (SPLIT_ATTN_BUDGET / per_token.max(1)).clamp(1, self.prefill_chunk)
+        (split_attn_budget() / per_token.max(1)).clamp(1, self.prefill_chunk)
     }
 
     pub fn prefill_chunk(&self) -> usize {

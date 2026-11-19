@@ -688,6 +688,124 @@ extern "C" __global__ void __launch_bounds__(256) attention_gather_u(float* out,
 }
 #endif
 
+// Prefill attention tiled over the queries: block = ATTN_TQ queries of one head and one 256-key split. Each warp
+// takes one 32-key chunk (lane = key, the same K layout the decode kernel reads) and computes, for every one of the
+// ATTN_TQ queries, the whole K row — so the K and V of a chunk reach the ALUs once for eight queries instead of once
+// per query. That is the whole difference at depth: the per-query shape reads the KV cache T times per chunk, and
+// the cost per token then grows linearly with the context.
+#define ATTN_TQ 8
+extern "C" __global__ void __launch_bounds__(256) attention_tiled(float* part, const float* q, const _Float16* kc,
+                                                                  const _Float16* vtc, const int* cache_pos0p, int nh,
+                                                                  int nkv, float scale, int ctx, int nsplit) {
+    const int cache_pos0 = *cache_pos0p;
+    // Scores of the eight queries over the 256 keys of the split, and the eight query rows (8 KB each).
+    __shared__ float ps[ATTN_TQ][256];
+    __shared__ float qs[ATTN_TQ][HD];
+    const int th = blockIdx.x, h = th % nh, qb = th / nh, split = blockIdx.y;
+    const int t0 = qb * ATTN_TQ, kh = h / (nh / nkv);
+    const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    // The eight queries, scaled, one 8-dim slice each per thread.
+    for (int e = threadIdx.x; e < ATTN_TQ * HD; e += 256) {
+        const int i = e / HD, d = e % HD;
+        qs[i][d] = q[((size_t)(t0 + i) * nh + h) * HD + d] * scale;
+    }
+    __syncthreads();
+
+    // Q K^T: warp w owns key chunk split * 8 + w, lane = key, eight dims per step.
+    const int kh_off = kh * ctx * HD;
+    const int chunk = split * 8 + wave;
+    float s[ATTN_TQ];
+#pragma unroll
+    for (int i = 0; i < ATTN_TQ; ++i) s[i] = 0.f;
+    // `jl` indexes the split's 256 keys (the score tile), `jg` is the key's position in the context.
+    const int jl = wave * 32 + lane, jg = split * 256 + jl;
+    // The last split can end inside this chunk; the mask below turns the keys past each query's end into -inf.
+    const int k_start = chunk * 32;
+    if (k_start < cache_pos0 + t0 + ATTN_TQ) {
+        const _Float16* kb = kc + kh_off + (size_t)chunk * HD * 32 + (size_t)lane * 8;
+#pragma unroll 4
+        for (int g = 0; g < HD / 8; ++g) {
+            const fa_u4 v = *(const fa_u4*)(kb + (size_t)g * 256);
+            const _Float16* hv = (const _Float16*)&v;
+            float x[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) x[e] = (float)hv[e];
+#pragma unroll
+            for (int i = 0; i < ATTN_TQ; ++i)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) s[i] += qs[i][g * 8 + e] * x[e];
+        }
+    }
+    // Causal mask per query: query t0 + i sees keys [0, cache_pos0 + t0 + i].
+#pragma unroll
+    for (int i = 0; i < ATTN_TQ; ++i)
+        ps[i][jl] = (jg <= cache_pos0 + t0 + i) ? s[i] : -INFINITY;
+    __syncthreads();
+
+    // Softmax per query: one warp per query (lane = key within the split), max and sum over the 256 keys.
+    const int qi = wave, kk = lane;
+    float m = -INFINITY, l = 0.f;
+    if (qi < ATTN_TQ) {
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float x = ps[qi][c * 32 + kk];
+            m = fmaxf(m, x);
+        }
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+        if (m != -INFINITY) {
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const float x = ps[qi][c * 32 + kk];
+                const float p = x == -INFINITY ? 0.f : __expf(x - m);
+                ps[qi][c * 32 + kk] = p;
+                l += p;
+            }
+        } else {
+#pragma unroll
+            for (int c = 0; c < 8; ++c) ps[qi][c * 32 + kk] = 0.f;
+        }
+        for (int o = 16; o > 0; o >>= 1) l += __shfl_xor(l, o, 32);
+        // The combine of the splits multiplies by exp(m_split - M) and divides by the total sum, so the split keeps
+        // its own (m, l) exactly as the decode kernel does.
+        float* dst = part + (((size_t)(t0 + qi) * nh + h) * nsplit + split) * (HD + 2);
+        if (kk == 0) dst[0] = m, dst[1] = l;
+    }
+    __syncthreads();
+
+    // P V: thread (query, 8 dims) reads the key-vector-major V^T: for one key group and one dim the eight keys sit
+    // together, so a warp covers 32 dims of the same key group with one coalesced run.
+    const int vi = threadIdx.x / 32, vd = (threadIdx.x % 32) * 8;
+    if (vi < ATTN_TQ) {
+        float acc[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] = 0.f;
+        // The eight 32-key chunks of the split, four 8-key groups each: the p tile is indexed by the split's own
+        // key number, and a chunk past the end of the context contributes nothing (its p is zero).
+#pragma unroll
+        for (int c8 = 0; c8 < 8; ++c8) {
+            const int ck = split * 8 + c8;
+            if (ck * 32 >= cache_pos0 + t0 + ATTN_TQ) break;
+            const _Float16* base = vtc + ((size_t)kh * (ctx / 32) + ck) * HD * 32;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const fa_u4* row = (const fa_u4*)(base + (size_t)c * HD * 8 + (size_t)vd * 8);
+                float pv[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) pv[e] = ps[vi][c8 * 32 + c * 8 + e];
+#pragma unroll
+                for (int d8 = 0; d8 < 8; ++d8) {
+                    const _Float16* hv = (const _Float16*)&row[d8];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[d8] += pv[e] * (float)hv[e];
+                }
+            }
+        }
+        float* dst = part + (((size_t)(t0 + vi) * nh + h) * nsplit + split) * (HD + 2);
+#pragma unroll
+        for (int d8 = 0; d8 < 8; ++d8) dst[2 + vd + d8] = acc[d8];
+    }
+}
+
 // --------------------------------------------------------------------------------------------- microbenchmark
 // The addressing of the old `attention_split` with no math, to tell a bandwidth problem from a compute problem
 // (docs/context-degradation.md). Both read the same unique bytes; `kv_pattern` launches one block per q head

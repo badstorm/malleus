@@ -408,27 +408,52 @@ impl Model {
             )?;
         } else {
             let nsplit = (ls.len + t).div_ceil(ATTN_SPLIT);
-            self.k.get("attention_split").launch(
-                ((t * c.n_heads) as u32, nsplit as u32, 1),
-                (256, 1, 1),
-                0,
-                st,
-                &[
-                    ls.attn_part.into(),
-                    rowof(&sc.small2, qw),
-                    kc.into(),
-                    vc.into(),
-                    len_dev,
-                    c.n_heads.into(),
-                    c.n_kv.into(),
-                    scale.into(),
-                    ctx.into(),
-                    nsplit.into(),
-                    sel_args[0],
-                    words.into(),
-                    ratio.into(),
-                ],
-            )?;
+            // A prefill of several queries goes through the query-tiled kernel: it reads the K and V of a key chunk
+            // once for eight queries, where the decode shape reads them once per query and the cost per token then
+            // grows with the context. The sparse selection keeps the per-query kernel (it masks per query).
+            let tiled = t >= 8 && matches!(sel_args[0], Arg::U64(0)) && self.k.has("attention_tiled");
+            if tiled {
+                self.k.get("attention_tiled").launch(
+                    ((t.div_ceil(8) * c.n_heads) as u32, nsplit as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        ls.attn_part.into(),
+                        rowof(&sc.small2, qw),
+                        kc.into(),
+                        vc.into(),
+                        len_dev,
+                        c.n_heads.into(),
+                        c.n_kv.into(),
+                        scale.into(),
+                        ctx.into(),
+                        nsplit.into(),
+                    ],
+                )?;
+            } else {
+                self.k.get("attention_split").launch(
+                    ((t * c.n_heads) as u32, nsplit as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        ls.attn_part.into(),
+                        rowof(&sc.small2, qw),
+                        kc.into(),
+                        vc.into(),
+                        len_dev,
+                        c.n_heads.into(),
+                        c.n_kv.into(),
+                        scale.into(),
+                        ctx.into(),
+                        nsplit.into(),
+                        sel_args[0],
+                        words.into(),
+                        ratio.into(),
+                    ],
+                )?;
+            }
             self.k.get("attention_combine").launch(
                 ((t * c.n_heads) as u32, 1, 1),
                 (256, 1, 1),
