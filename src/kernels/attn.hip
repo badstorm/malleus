@@ -696,7 +696,7 @@ extern "C" __global__ void __launch_bounds__(256) attention_gather_u(float* out,
 #define ATTN_TQ 8
 extern "C" __global__ void __launch_bounds__(256) attention_tiled(float* part, const float* q, const _Float16* kc,
                                                                   const _Float16* vtc, const int* cache_pos0p, int nh,
-                                                                  int nkv, float scale, int ctx, int nsplit) {
+                                                                  int nkv, float scale, int ctx, int nsplit, int nt) {
     const int cache_pos0 = *cache_pos0p;
     // Scores of the eight queries over the 256 keys of the split, and the eight query rows (8 KB each).
     __shared__ float ps[ATTN_TQ][256];
@@ -705,9 +705,11 @@ extern "C" __global__ void __launch_bounds__(256) attention_tiled(float* part, c
     const int t0 = qb * ATTN_TQ, kh = h / (nh / nkv);
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     // The eight queries, scaled, one 8-dim slice each per thread.
+    // The last block of a prompt that is not a multiple of ATTN_TQ repeats its last query: those rows are computed
+    // and never written back, but they must not read past the query buffer.
     for (int e = threadIdx.x; e < ATTN_TQ * HD; e += 256) {
         const int i = e / HD, d = e % HD;
-        qs[i][d] = q[((size_t)(t0 + i) * nh + h) * HD + d] * scale;
+        qs[i][d] = q[((size_t)min(t0 + i, nt - 1) * nh + h) * HD + d] * scale;
     }
     __syncthreads();
 
@@ -739,7 +741,7 @@ extern "C" __global__ void __launch_bounds__(256) attention_tiled(float* part, c
     // Causal mask per query: query t0 + i sees keys [0, cache_pos0 + t0 + i].
 #pragma unroll
     for (int i = 0; i < ATTN_TQ; ++i)
-        ps[i][jl] = (jg <= cache_pos0 + t0 + i) ? s[i] : -INFINITY;
+        ps[i][jl] = (jg <= cache_pos0 + min(t0 + i, nt - 1)) ? s[i] : -INFINITY;
     __syncthreads();
 
     // Softmax per query: one warp per query (lane = key within the split), max and sum over the 256 keys.
@@ -767,8 +769,10 @@ extern "C" __global__ void __launch_bounds__(256) attention_tiled(float* part, c
         for (int o = 16; o > 0; o >>= 1) l += __shfl_xor(l, o, 32);
         // The combine of the splits multiplies by exp(m_split - M) and divides by the total sum, so the split keeps
         // its own (m, l) exactly as the decode kernel does.
-        float* dst = part + (((size_t)(t0 + qi) * nh + h) * nsplit + split) * (HD + 2);
-        if (kk == 0) dst[0] = m, dst[1] = l;
+        if (t0 + qi < nt) {
+            float* dst = part + (((size_t)(t0 + qi) * nh + h) * nsplit + split) * (HD + 2);
+            if (kk == 0) dst[0] = m, dst[1] = l;
+        }
     }
     __syncthreads();
 

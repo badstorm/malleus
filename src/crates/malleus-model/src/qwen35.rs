@@ -429,6 +429,7 @@ impl Model {
                         scale.into(),
                         ctx.into(),
                         nsplit.into(),
+                        t.into(),
                     ],
                 )?;
             } else {
