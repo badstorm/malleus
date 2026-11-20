@@ -24,6 +24,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "attention_wmma",
             "attention_split",
             "attention_tiled",
+            "attention_fa",
             "attention_combine",
             "attention_gather",
             "attention_gather_q1",

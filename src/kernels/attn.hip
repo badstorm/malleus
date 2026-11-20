@@ -808,6 +808,143 @@ extern "C" __global__ void __launch_bounds__(256) attention_tiled(float* part, c
     }
 }
 
+// Flash-attention shape, kept behind MALLEUS_ATTN_FA=1: correct and the most accurate of the variants (golden
+// 359/693 against 354) but slower on this GPU, because 50 KB of LDS leave one block per CU and the traffic it saves
+// (the K and V of a key tile read once for 32 rows) is worth less than the occupancy. On a part with more LDS or a
+// larger CU count it is the shape to measure again.
+//
+// Prefill attention, flash-attention shape: block = one KV head's eight query heads x ATTN_TQ queries (32 rows),
+// one key split, K and V staged in LDS a key tile at a time, and a per-row online softmax.
+//
+// Each warp owns four rows for the whole split, so the softmax and the output accumulators never leave the warp: the
+// accumulators (4 rows x 8 dims per lane) live in registers and there is no cross-warp partial to combine. That is
+// what lets the block be 32 rows wide — and the K/V of a key tile is read once for all 32, where the per-query shape
+// read it once per (head, query block). Above 8k of context that traffic is what a prefill token costs.
+//
+// K is blocked as [kv head][32-key chunk][dim / 8][32 keys][8 dims] and V^T as [kv head][chunk][key / 8][dim][8
+// keys]; the tiles are staged transposed so the Q K^T (lane = key) and the P V (lane = dim) both read them
+// coalesced, with the row padded to an odd number of 32-bit words to keep the lanes on different banks.
+#define ATTN_TQ 4
+#define ATTN_HG 8
+#define ATTN_R (ATTN_TQ * ATTN_HG)
+#define ATTN_TK 32
+#define ATTN_STRIDE (HD + 2)
+
+extern "C" __global__ void __launch_bounds__(256) attention_fa(float* part, const float* q, const _Float16* kc,
+                                                                  const _Float16* vtc, const int* cache_pos0p, int nh,
+                                                                  int nkv, float scale, int ctx, int nsplit, int nt) {
+    const int cache_pos0 = *cache_pos0p;
+    __shared__ _Float16 qs[ATTN_R][ATTN_STRIDE];
+    __shared__ _Float16 kt[ATTN_TK][ATTN_STRIDE];
+    __shared__ _Float16 vt[ATTN_TK][ATTN_STRIDE];
+    __shared__ _Float16 pt[ATTN_R][ATTN_TK + 2];
+    const int hgrp = blockIdx.x % (nh / ATTN_HG), qb = blockIdx.x / (nh / ATTN_HG), split = blockIdx.y;
+    const int h0 = hgrp * ATTN_HG, t0 = qb * ATTN_TQ, kh = h0 / (nh / nkv);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int r0 = warp * (ATTN_R / 8);  // four rows per warp
+    // Row i is (head h0 + i / ATTN_TQ, query t0 + i % ATTN_TQ). The last block of a prompt that is not a multiple of
+    // ATTN_TQ repeats its last query; those rows are computed and never written back.
+    for (int e = threadIdx.x; e < ATTN_R * HD; e += 256) {
+        const int i = e / HD, d = e % HD;
+        const int ti = min(t0 + (i % ATTN_TQ), nt - 1), hh = h0 + i / ATTN_TQ;
+        qs[i][d] = (_Float16)(q[((size_t)ti * nh + hh) * HD + d] * scale);
+    }
+    float m[4], l[4], acc[4][8];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        m[r] = -INFINITY, l[r] = 0.f;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) acc[r][d] = 0.f;
+    }
+    __syncthreads();
+
+    const int kchunks = HD / 8;  // 32-key chunks per split, one per warp when staging
+    for (int kt0 = 0; kt0 < 256; kt0 += ATTN_TK) {
+        const int chunk = split * 8 + kt0 / ATTN_TK;
+        const int kbase = chunk * 32;
+        if (kbase >= cache_pos0 + t0 + ATTN_TQ) break;
+        // Stage the key tile (dim-major reads, key-major rows) and the V^T tile (key groups of eight).
+        for (int e = threadIdx.x; e < ATTN_TK * kchunks; e += 256) {
+            const int key = e / kchunks, g = e % kchunks;  // one 8-dim group of one key
+            const _Float16* src = kc + (size_t)kh * ctx * HD + (size_t)chunk * HD * 32 + (size_t)g * 256 + key * 8;
+            const fa_u4 v = *(const fa_u4*)src;
+            const _Float16* hv = (const _Float16*)&v;
+#pragma unroll
+            for (int d = 0; d < 8; ++d) kt[key][g * 8 + d] = hv[d];
+        }
+        for (int e = threadIdx.x; e < ATTN_TK * kchunks; e += 256) {
+            // V^T: [chunk][key / 8][dim][8 keys] — thread e covers (key group, dim)
+            const int kg = e / HD, d = e % HD;
+            const _Float16* src = vtc + ((size_t)kh * (ctx / 32) + chunk) * HD * 32 + (size_t)kg * HD * 8 + d * 8;
+            const fa_u4 v = *(const fa_u4*)src;
+            const _Float16* hv = (const _Float16*)&v;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) vt[kg * 8 + k][d] = hv[k];
+        }
+        __syncthreads();
+
+        // Q K^T: lane = key of the tile, four rows per warp, dims looped.
+        float sc[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) sc[r] = 0.f;
+#pragma unroll 4
+        for (int d = 0; d < HD; ++d) {
+            const float kv = (float)kt[lane][d];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) sc[r] += (float)qs[r0 + r][d] * kv;
+        }
+        // Per-row online softmax over the tile's 32 keys (mask the keys past each query's end).
+        const int key_j = kbase + lane;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int ti = min(t0 + ((r0 + r) % ATTN_TQ), nt - 1);
+            if (key_j > cache_pos0 + ti) sc[r] = -INFINITY;
+            float mx = sc[r];
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+            const float mn = fmaxf(m[r], mx);
+            const float corr = mn == -INFINITY ? 1.f : __expf(m[r] - mn);
+            // The probabilities are scaled by the running maximum, not by the tile's: `l` and the accumulators the
+            // previous tiles left are already on that scale.
+            const float p = mn == -INFINITY ? 0.f : __expf(sc[r] - mn);
+            pt[r0 + r][lane] = (_Float16)p;
+            // `l` is the softmax denominator: the running total is rescaled and the *tile's* probabilities are summed
+            // across the 32 lanes (summing after adding `l` would count it once per lane).
+            float pt_sum = p;
+            for (int o = 16; o > 0; o >>= 1) pt_sum += __shfl_xor(pt_sum, o, 32);
+            l[r] = l[r] * corr + pt_sum;
+            m[r] = mn;
+#pragma unroll
+            for (int d = 0; d < 8; ++d) acc[r][d] *= corr;
+        }
+        __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+
+        // P V: lane = dim, all 32 keys of the tile, four rows per warp.
+#pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+            const int d = pass * 32 + lane;
+#pragma unroll
+            for (int k = 0; k < ATTN_TK; ++k) {
+                const float vv = (float)vt[k][d];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) acc[r][pass] += (float)pt[r0 + r][k] * vv;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Write the split's (max, sum, unnormalized output): attention_combine rescales and normalizes the splits.
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int row = r0 + r, head = h0 + row / ATTN_TQ, ti = t0 + (row % ATTN_TQ);
+        if (ti >= nt) continue;
+        float* dst = part + (((size_t)ti * nh + head) * nsplit + split) * (HD + 2);
+        if (lane == 0) dst[0] = m[r], dst[1] = l[r];
+#pragma unroll
+        for (int pass = 0; pass < 8; ++pass) dst[2 + pass * 32 + lane] = acc[r][pass];
+    }
+}
+
 // --------------------------------------------------------------------------------------------- microbenchmark
 // The addressing of the old `attention_split` with no math, to tell a bandwidth problem from a compute problem
 // (docs/context-degradation.md). Both read the same unique bytes; `kv_pattern` launches one block per q head

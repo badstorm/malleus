@@ -414,8 +414,49 @@ impl Model {
             // ATTN_TQ queries per block (kernels/attn.hip). The threshold stays at 8 even with a smaller tile: the
             // speculative verify (`spec-exact`) requires t = 2..6 to be bit-identical to the serial step, and the
             // tiled kernel's reduction is not the per-query one's.
+            // The flash-attention shape: ATTN_TQ queries x ATTN_HG heads (one KV head's worth) per block.
+            // ATTN_TQ queries per block (kernels/attn.hip): below eight tokens the per-query kernel is cheaper, and
+            // the speculative verify (t = 2..6) requires bit-identical results to the serial step.
             const TQ: usize = 4;
-            let tiled = t >= 8 && matches!(sel_args[0], Arg::U64(0)) && self.k.has("attention_tiled");
+            let tiled = std::env::var_os("MALLEUS_ATTN_NO_TILED").is_none()
+                && t >= 8
+                && matches!(sel_args[0], Arg::U64(0))
+                && self.k.has("attention_tiled");
+            // The flash-attention shape (K and V staged per key tile, one block for 32 rows): correct and the most
+            // accurate of the variants, but one block per CU on this part, so it is not the default.
+            if std::env::var_os("MALLEUS_ATTN_FA").is_some() && self.k.has("attention_fa") && t >= 8 {
+                let fq = 4;
+                let fh = 8;
+                if c.n_heads.is_multiple_of(fh) && matches!(sel_args[0], Arg::U64(0)) {
+                    self.k.get("attention_fa").launch(
+                        ((t.div_ceil(fq) * (c.n_heads / fh)) as u32, nsplit as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        st,
+                        &[
+                            ls.attn_part.into(),
+                            rowof(&sc.small2, qw),
+                            kc.into(),
+                            vc.into(),
+                            len_dev,
+                            c.n_heads.into(),
+                            c.n_kv.into(),
+                            scale.into(),
+                            ctx.into(),
+                            nsplit.into(),
+                            t.into(),
+                        ],
+                    )?;
+                    self.k.get("attention_combine").launch(
+                        ((t * c.n_heads) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        st,
+                        &[rowof(&sc.small3, qw), ls.attn_part.into(), nsplit.into()],
+                    )?;
+                    return Ok(());
+                }
+            }
             if tiled {
                 self.k.get("attention_tiled").launch(
                     ((t.div_ceil(TQ) * c.n_heads) as u32, nsplit as u32, 1),
