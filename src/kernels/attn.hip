@@ -688,43 +688,45 @@ extern "C" __global__ void __launch_bounds__(256) attention_gather_u(float* out,
 }
 #endif
 
-// Prefill attention tiled over the queries: block = ATTN_TQ queries of one head and one 256-key split. Each warp
-// takes one 32-key chunk (lane = key, the same K layout the decode kernel reads) and computes, for every one of the
-// ATTN_TQ queries, the whole K row — so the K and V of a chunk reach the ALUs once for eight queries instead of once
-// per query. That is the whole difference at depth: the per-query shape reads the KV cache T times per chunk, and
-// the cost per token then grows linearly with the context.
-#define ATTN_TQ 8
+// Prefill attention tiled over the queries: block = ATTN_TQ queries of one head and one 256-key split, the same
+// eight-warp split over the keys the decode kernel uses, generalized so that the K *and* the V of a chunk reach the
+// ALUs once for ATTN_TQ queries instead of once per query. Above 8k of context the V is what the prefill spends its
+// time on: at 32k it is 266 MB per token, 3.4x the weights and 16x the K.
+//
+// Per warp (its 32-key chunk): the Q K^T of every query, the chunk's own softmax (written back as probabilities), and
+// the P V partial for every query and all 256 dims (lane = dim). The eight chunks are then combined with the
+// exp(m - M) rescaling `attention_split` uses, one (query, dim) per thread.
+//
+// The partials and the probabilities are fp16 on purpose: in fp32 the P V partials alone (TQ queries x 256 dims x 8
+// warps) would be 40 KB and the block would run at one block per CU, which measures slower than the unshared V at
+// four blocks. At fp16 the tile is 20 KB, three blocks per CU, and the V is shared four ways.
+#define ATTN_TQ 4
 extern "C" __global__ void __launch_bounds__(256) attention_tiled(float* part, const float* q, const _Float16* kc,
                                                                   const _Float16* vtc, const int* cache_pos0p, int nh,
                                                                   int nkv, float scale, int ctx, int nsplit, int nt) {
     const int cache_pos0 = *cache_pos0p;
-    // Scores of the eight queries over the 256 keys of the split, and the eight query rows (8 KB each).
-    __shared__ float ps[ATTN_TQ][256];
-    __shared__ float qs[ATTN_TQ][HD];
+    __shared__ _Float16 qs[ATTN_TQ][HD];
+    __shared__ _Float16 ps[ATTN_TQ][256];
+    __shared__ float wm[8][ATTN_TQ], wl[8][ATTN_TQ];
+    __shared__ _Float16 wacc[8][ATTN_TQ][HD];
     const int th = blockIdx.x, h = th % nh, qb = th / nh, split = blockIdx.y;
     const int t0 = qb * ATTN_TQ, kh = h / (nh / nkv);
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
-    // The eight queries, scaled, one 8-dim slice each per thread.
+    const int chunk = split * 8 + wave, jl = wave * 32 + lane, jg = split * 256 + jl;
     // The last block of a prompt that is not a multiple of ATTN_TQ repeats its last query: those rows are computed
     // and never written back, but they must not read past the query buffer.
     for (int e = threadIdx.x; e < ATTN_TQ * HD; e += 256) {
         const int i = e / HD, d = e % HD;
-        qs[i][d] = q[((size_t)min(t0 + i, nt - 1) * nh + h) * HD + d] * scale;
+        qs[i][d] = (_Float16)(q[((size_t)min(t0 + i, nt - 1) * nh + h) * HD + d] * scale);
     }
     __syncthreads();
 
-    // Q K^T: warp w owns key chunk split * 8 + w, lane = key, eight dims per step.
-    const int kh_off = kh * ctx * HD;
-    const int chunk = split * 8 + wave;
+    // Q K^T: lane = key, eight dims per step, ATTN_TQ queries per step.
     float s[ATTN_TQ];
 #pragma unroll
     for (int i = 0; i < ATTN_TQ; ++i) s[i] = 0.f;
-    // `jl` indexes the split's 256 keys (the score tile), `jg` is the key's position in the context.
-    const int jl = wave * 32 + lane, jg = split * 256 + jl;
-    // The last split can end inside this chunk; the mask below turns the keys past each query's end into -inf.
-    const int k_start = chunk * 32;
-    if (k_start < cache_pos0 + t0 + ATTN_TQ) {
-        const _Float16* kb = kc + kh_off + (size_t)chunk * HD * 32 + (size_t)lane * 8;
+    if (chunk * 32 < cache_pos0 + t0 + ATTN_TQ) {
+        const _Float16* kb = kc + (size_t)kh * ctx * HD + (size_t)chunk * HD * 32 + (size_t)lane * 8;
 #pragma unroll 4
         for (int g = 0; g < HD / 8; ++g) {
             const fa_u4 v = *(const fa_u4*)(kb + (size_t)g * 256);
@@ -735,78 +737,74 @@ extern "C" __global__ void __launch_bounds__(256) attention_tiled(float* part, c
 #pragma unroll
             for (int i = 0; i < ATTN_TQ; ++i)
 #pragma unroll
-                for (int e = 0; e < 8; ++e) s[i] += qs[i][g * 8 + e] * x[e];
+                for (int e = 0; e < 8; ++e) s[i] += (float)qs[i][g * 8 + e] * x[e];
         }
     }
-    // Causal mask per query: query t0 + i sees keys [0, cache_pos0 + t0 + i].
+    // The chunk's softmax per query, stored back as the probabilities the P V pass reads (the split's keys past each
+    // query's end are masked out).
 #pragma unroll
-    for (int i = 0; i < ATTN_TQ; ++i)
-        ps[i][jl] = (jg <= cache_pos0 + min(t0 + i, nt - 1)) ? s[i] : -INFINITY;
-    __syncthreads();
-
-    // Softmax per query: one warp per query (lane = key within the split), max and sum over the 256 keys.
-    const int qi = wave, kk = lane;
-    float m = -INFINITY, l = 0.f;
-    if (qi < ATTN_TQ) {
-#pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            const float x = ps[qi][c * 32 + kk];
-            m = fmaxf(m, x);
-        }
+    for (int i = 0; i < ATTN_TQ; ++i) {
+        if (jg > cache_pos0 + min(t0 + i, nt - 1)) s[i] = -INFINITY;
+        float m = s[i];
         for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
-        if (m != -INFINITY) {
-#pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const float x = ps[qi][c * 32 + kk];
-                const float p = x == -INFINITY ? 0.f : __expf(x - m);
-                ps[qi][c * 32 + kk] = p;
-                l += p;
-            }
-        } else {
-#pragma unroll
-            for (int c = 0; c < 8; ++c) ps[qi][c * 32 + kk] = 0.f;
-        }
+        const float p = m == -INFINITY ? 0.f : __expf(s[i] - m);
+        ps[i][jl] = (_Float16)p;
+        float l = p;
         for (int o = 16; o > 0; o >>= 1) l += __shfl_xor(l, o, 32);
-        // The combine of the splits multiplies by exp(m_split - M) and divides by the total sum, so the split keeps
-        // its own (m, l) exactly as the decode kernel does.
-        if (t0 + qi < nt) {
-            float* dst = part + (((size_t)(t0 + qi) * nh + h) * nsplit + split) * (HD + 2);
-            if (kk == 0) dst[0] = m, dst[1] = l;
-        }
+        if (lane == 0) wm[wave][i] = m, wl[wave][i] = l;
     }
-    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront");
+    __builtin_amdgcn_wave_barrier();
 
-    // P V: thread (query, 8 dims) reads the key-vector-major V^T: for one key group and one dim the eight keys sit
-    // together, so a warp covers 32 dims of the same key group with one coalesced run.
-    const int vi = threadIdx.x / 32, vd = (threadIdx.x % 32) * 8;
-    if (vi < ATTN_TQ) {
-        float acc[8];
+    // P V: lane = dim, the key-vector-major V^T gives the eight keys of one key group for a dim per load, and the
+    // partial of every query is kept so this chunk's V is read once for all of them.
+    const _Float16* base = vtc + ((size_t)kh * (ctx / 32) + chunk) * HD * 32;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) acc[e] = 0.f;
-        // The eight 32-key chunks of the split, four 8-key groups each: the p tile is indexed by the split's own
-        // key number, and a chunk past the end of the context contributes nothing (its p is zero).
+    for (int pass = 0; pass < 8; ++pass) {
+        const int d = pass * 32 + lane;
+        float acc[ATTN_TQ];
 #pragma unroll
-        for (int c8 = 0; c8 < 8; ++c8) {
-            const int ck = split * 8 + c8;
-            if (ck * 32 >= cache_pos0 + t0 + ATTN_TQ) break;
-            const _Float16* base = vtc + ((size_t)kh * (ctx / 32) + ck) * HD * 32;
+        for (int i = 0; i < ATTN_TQ; ++i) acc[i] = 0.f;
+        if (chunk * 32 < cache_pos0 + t0 + ATTN_TQ) {
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                const fa_u4* row = (const fa_u4*)(base + (size_t)c * HD * 8 + (size_t)vd * 8);
-                float pv[8];
+                const fa_u4 v = *(const fa_u4*)(base + c * HD * 8 + d * 8);
+                const _Float16* hv = (const _Float16*)&v;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) pv[e] = ps[vi][c8 * 32 + c * 8 + e];
+                for (int i = 0; i < ATTN_TQ; ++i) {
+                    float pv[8];
 #pragma unroll
-                for (int d8 = 0; d8 < 8; ++d8) {
-                    const _Float16* hv = (const _Float16*)&row[d8];
+                    for (int e = 0; e < 8; ++e) pv[e] = (float)ps[i][jl - lane + c * 8 + e];
 #pragma unroll
-                    for (int e = 0; e < 8; ++e) acc[d8] += pv[e] * (float)hv[e];
+                    for (int e = 0; e < 8; ++e) acc[i] += pv[e] * (float)hv[e];
                 }
             }
         }
-        float* dst = part + (((size_t)(t0 + vi) * nh + h) * nsplit + split) * (HD + 2);
 #pragma unroll
-        for (int d8 = 0; d8 < 8; ++d8) dst[2 + vd + d8] = acc[d8];
+        for (int i = 0; i < ATTN_TQ; ++i) wacc[wave][i][d] = (_Float16)acc[i];
+    }
+    __syncthreads();
+
+    // Combine the eight chunks, one (query, dim) per thread: the decode kernel's rescaling, for every query.
+    for (int e = threadIdx.x; e < ATTN_TQ * HD; e += 256) {
+        const int i = e / HD, d = e % HD;
+        float M = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) M = fmaxf(M, wm[w][i]);
+        float L = 0.f, o = 0.f;
+        if (M != -INFINITY) {
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (wm[w][i] == -INFINITY) continue;
+                const float f = __expf(wm[w][i] - M);
+                L += wl[w][i] * f;
+                o += (float)wacc[w][i][d] * f;
+            }
+        }
+        if (t0 + i >= nt) continue;
+        float* dst = part + (((size_t)(t0 + i) * nh + h) * nsplit + split) * (HD + 2);
+        if (d == 0) dst[0] = M, dst[1] = L;
+        dst[2 + d] = o;
     }
 }
 

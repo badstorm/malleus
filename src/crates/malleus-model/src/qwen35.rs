@@ -411,10 +411,14 @@ impl Model {
             // A prefill of several queries goes through the query-tiled kernel: it reads the K and V of a key chunk
             // once for eight queries, where the decode shape reads them once per query and the cost per token then
             // grows with the context. The sparse selection keeps the per-query kernel (it masks per query).
+            // ATTN_TQ queries per block (kernels/attn.hip). The threshold stays at 8 even with a smaller tile: the
+            // speculative verify (`spec-exact`) requires t = 2..6 to be bit-identical to the serial step, and the
+            // tiled kernel's reduction is not the per-query one's.
+            const TQ: usize = 4;
             let tiled = t >= 8 && matches!(sel_args[0], Arg::U64(0)) && self.k.has("attention_tiled");
             if tiled {
                 self.k.get("attention_tiled").launch(
-                    ((t.div_ceil(8) * c.n_heads) as u32, nsplit as u32, 1),
+                    ((t.div_ceil(TQ) * c.n_heads) as u32, nsplit as u32, 1),
                     (256, 1, 1),
                     0,
                     st,
