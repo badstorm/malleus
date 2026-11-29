@@ -1671,9 +1671,16 @@ impl Model {
     }
 
     /// Inkling-2's standalone generation: the prompt in one forward, then a token at a time against a cache of its
-    /// own. Returns the generated ids after `tokens`.
-    pub fn inkling2_generate(&self, tokens: &[u32], n: usize) -> Result<Vec<u32>> {
-        crate::inkling2::generate(self, tokens, n)
+    /// own. Returns the generated ids after `tokens`. `prefill` and `steps` are the diagnostics of
+    /// [`crate::inkling2::generate_dump`]: the logits of the prompt's last position and of every decode step.
+    pub fn inkling2_generate(
+        &self,
+        tokens: &[u32],
+        n: usize,
+        prefill: Option<&std::path::Path>,
+        steps: Option<&std::path::Path>,
+    ) -> Result<Vec<u32>> {
+        crate::inkling2::generate_dump(self, tokens, n, prefill, steps)
     }
 
     /// Whether the file is the DeepSeek-V4.1 graph (host or device), which serves without a `Session`.

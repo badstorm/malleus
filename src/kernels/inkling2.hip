@@ -717,13 +717,15 @@ extern "C" __global__ void __launch_bounds__(256) inkling2_sconv_dec(float* y, c
 // merged once at the end. The sink is the score of a virtual key whose value is zero, so it enters the denominator
 // only, and the output gate is applied after the merge.
 // A key sits at row `k0 + i`, wrapped when `ring` is not 0: a sliding layer only keeps its window, so its cache is a
-// ring and the first key of the window may be anywhere in it.
+// ring and the first key of the window may be anywhere in it. `k0` is therefore a *row*, not a position: the logical
+// position of a key in the slice is not `k0 + i`, and nothing here may compute one from it (the relative bias counts
+// back from the end of the slice instead, see `dpos`).
 extern "C" __global__ void __launch_bounds__(256) inkling2_attn_dec(float* out, const float* q, const signed char* k,
                                                                   const float* ksc, const signed char* v,
                                                                   const float* vsc, const float* bias,
                                                                   const float* sink, const float* gate, int k0, int nk,
-                                                                  int heads, int nkv, int dim, int ring, int qpos,
-                                                                  int extent, float scale) {
+                                                                  int heads, int nkv, int dim, int ring, int extent,
+                                                                  float scale) {
     __shared__ float sm[8], sl[8], sa[8][128];
     const int h = blockIdx.x, kh = h / (heads / nkv);
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -760,8 +762,13 @@ extern "C" __global__ void __launch_bounds__(256) inkling2_attn_dec(float* out, 
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
             const int at = i + u, row = ring > 0 ? (k0 + at >= ring ? k0 + at - ring : k0 + at) : k0 + at;
-            // The relative bias is zero beyond `extent` positions; the tile is `[heads, extent]` (issue #158).
-            const int dpos = bias ? qpos - (k0 + at) : -1;
+            // The distance of a key from the query, which is what the relative bias is indexed by. The last key of
+            // the slice is the query's own position (distance 0), so the distance is counted from the slice's end;
+            // `k0` cannot say it, being a row of the ring. Counting from `k0` instead was issue #175: once the
+            // window wrapped (`pos + 1 - window >= ring`, i.e. past `window + ring - 1` tokens) every distance came
+            // out above `extent` and the bias of all 20 sliding layers was silently zero.
+            // The tile is `[heads, extent]` and the bias is zero beyond it (issue #158).
+            const int dpos = bias ? nk - 1 - at : -1;
             const float sc = d[u] * scale + (dpos >= 0 && dpos < extent ? bias[(size_t)h * extent + dpos] : 0.f);
             const float mn = fmaxf(m, sc), corr = __expf(m - mn), p = __expf(sc - mn);
             const float vs = vsc[(size_t)row * nkv + kh];
@@ -786,7 +793,8 @@ extern "C" __global__ void __launch_bounds__(256) inkling2_attn_dec(float* out, 
         float d = qv.x * ka + qv.y * kb + qv.z * kc + qv.w * kd;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) d += __shfl_xor(d, o, 32);
-        const int dpos = bias ? qpos - (k0 + i) : -1;
+        // As in the four-key chain above: the distance counts back from the last key of the slice.
+        const int dpos = bias ? nk - 1 - i : -1;
         const float sc = d * scale + (dpos >= 0 && dpos < extent ? bias[(size_t)h * extent + dpos] : 0.f);
         const float mn = fmaxf(m, sc), corr = __expf(m - mn), p = __expf(sc - mn);
         const float vscale = vsc[(size_t)row * nkv + kh];

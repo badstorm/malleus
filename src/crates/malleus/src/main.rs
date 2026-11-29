@@ -1759,25 +1759,41 @@ fn run(
         .unwrap_or(malleus_sched::DEFAULT_DRAFT_PMIN);
     let chat = load_chat(model)?;
     let m = load_model(model)?;
-    // Inkling-2 has no KV cache yet: the graph re-runs the whole sequence for every token, so it takes the prompt
-    // here and generates on its own path.
+    // Inkling-2's looped graph keeps its own cache (one slot per physical layer and pass), so it takes the prompt
+    // here and generates on its own path instead of the generic one.
     if m.cfg.family == Family::Inkling2 {
-        let msgs = serde_json::json!([{ "role": "user", "content": prompt }]);
-        let opts = malleus_chat::RenderOptions {
-            enable_thinking: Some(think),
-            ..Default::default()
+        // `--prompt-ids` keeps the tokens the caller wrote: the depth diagnostics of issue #175 need the same ids
+        // with one token more or one less, which no text re-encodes to.
+        let ids: Vec<u32> = match prompt_ids {
+            Some(path) => std::fs::read_to_string(path)?
+                .split_whitespace()
+                .map(|x| x.parse::<u32>())
+                .collect::<std::result::Result<_, _>>()?,
+            None => {
+                let msgs = serde_json::json!([{ "role": "user", "content": prompt }]);
+                let opts = malleus_chat::RenderOptions {
+                    enable_thinking: Some(think),
+                    ..Default::default()
+                };
+                chat.encode(&chat.render(&msgs, &opts)?)?
+            }
         };
-        let ids = chat.encode(&chat.render(&msgs, &opts)?)?;
         eprintln!("inkling2: prompt {} tok", ids.len());
+        // `MALLEUS_STEP_LOGITS=<dir>`: the logits of every decode step, for the depth diagnostics (issue #175).
+        let steps = std::env::var_os("MALLEUS_STEP_LOGITS").map(PathBuf::from);
         let t0 = Instant::now();
-        let out = m.inkling2_generate(&ids, max_tokens)?;
+        let out = m.inkling2_generate(&ids, max_tokens, dump_logits, steps.as_deref())?;
         let dt = t0.elapsed().as_secs_f64();
+        eprintln!("{} tok in {dt:.2}s ({:.2} tok/s)", out.len(), out.len() as f64 / dt);
+        if prompt_ids.is_some() {
+            println!("ids: {out:?}");
+            return Ok(());
+        }
         let mut dec = malleus_chat::StreamDecoder::new();
         for tok in &out {
             print!("{}", dec.push(&chat, *tok)?);
         }
         println!();
-        eprintln!("{} tok in {dt:.2}s ({:.2} tok/s)", out.len(), out.len() as f64 / dt);
         return Ok(());
     }
     if let Some(path) = prompt_ids {
