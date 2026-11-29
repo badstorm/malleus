@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod models;
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use malleus_gguf::TensorSource;
@@ -29,12 +31,62 @@ const LONG_VERSION: &str = concat!(
 #[derive(Parser)]
 #[command(name = "malleus", version, long_version = LONG_VERSION, about = "Malleus inference engine")]
 struct Cli {
+    /// The directory the model files live in: `pull` writes into it, `list`/`show`/`verify`/`remove` read it, and
+    /// `serve`/`run` load from it. Default: `$MALLEUS_MODELS_DIR`, else `$XDG_DATA_HOME/malleus/models`.
+    #[arg(long, global = true, value_name = "DIR")]
+    dir: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// List the models of the duckpage channel and the ones in the models directory
+    List {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download a model from the duckpage channel into the models directory
+    Pull {
+        /// The model's name (`inkling-2-mini-mls4`), optionally `@revision` to pin one
+        model: String,
+        /// The revision to fetch (a commit id, a tag or a branch); default: the channel's
+        #[arg(long)]
+        revision: Option<String>,
+        /// Download again even when the file here is already the published one
+        #[arg(long)]
+        force: bool,
+    },
+    /// Delete a model from the models directory
+    Remove {
+        /// The model's name (`inkling-2-mini-mls4`) or the file itself
+        model: String,
+        /// Do not ask for confirmation
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Also delete a `.malleus` this CLI did not pull (one put there by hand)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print what a model file is: family, geometry, and where it came from
+    Show {
+        /// The model's name (`inkling-2-mini-mls4`) or the file itself
+        model: String,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hash the model files and compare them with what was recorded when they were pulled
+    Verify {
+        /// Only this model; default: every file in the models directory
+        model: Option<String>,
+        /// Also compare with the sha256 the channel publishes
+        #[arg(long)]
+        remote: bool,
+    },
+    /// Delete the partial downloads an interrupted `pull` left behind
+    Prune,
     /// List HIP devices
     Devices,
     /// Per-position perplexity, top-1 agreement and KL against scripts/eval_ref.py
@@ -170,9 +222,10 @@ enum Cmd {
     },
     /// Start the OpenAI / Anthropic compatible API server
     Serve {
-        /// Directory whose `*.malleus` files the server exposes by file stem
+        /// Directory whose `*.malleus` files the server exposes by file stem (default: --dir, else
+        /// `$MALLEUS_MODELS_DIR`, else `$XDG_DATA_HOME/malleus/models`)
         #[arg(long, env = "MALLEUS_MODELS_DIR")]
-        models_dir: PathBuf,
+        models_dir: Option<PathBuf>,
         /// Catalog id to preload and use when a request omits `model` (default: the only model, if there is one)
         #[arg(long, env = "MALLEUS_DEFAULT_MODEL")]
         default_model: Option<String>,
@@ -1741,7 +1794,28 @@ fn golden_image(m: &Model, e: &serde_json::Value, img_dir: &Path, blob: &Path, c
     Ok(())
 }
 
+/// The file a `--model` names: a path when the argument is one, else a model of the models directory, so a pulled
+/// `inkling-2-mini-mls4` runs without its path.
+fn model_path(layout: &models::Layout, said: &Path) -> Result<PathBuf> {
+    if said.is_file() {
+        return Ok(said.to_path_buf());
+    }
+    let name = said.to_string_lossy();
+    if let Ok(path) = layout.path(&name)
+        && path.is_file()
+    {
+        return Ok(path);
+    }
+    bail!(
+        "no model file {} and no model `{}` in the models directory {}",
+        said.display(),
+        said.display(),
+        layout.dir().display()
+    )
+}
+
 fn run(
+    layout: &models::Layout,
     model: &Path,
     prompt: &str,
     max_tokens: usize,
@@ -1751,6 +1825,11 @@ fn run(
     prompt_ids: Option<&Path>,
     dump_logits: Option<&Path>,
 ) -> Result<()> {
+    let model = model_path(layout, model)?;
+    // Held for the whole run, like `serve` holds it: a `remove` must not take the file out from under a process that
+    // is reading it.
+    let _in_use = models::lock_shared(&model).ok();
+    let model = model.as_path();
     preflight(model, ctx, None)?;
     let spec = max_drafts > 0;
     let pmin: f32 = std::env::var("MALLEUS_DRAFT_PMIN")
@@ -2128,7 +2207,7 @@ fn build_catalog(models_dir: &Path, ctx: usize, default_model: Option<String>) -
 }
 
 fn serve(
-    models_dir: PathBuf,
+    models_dir: Option<PathBuf>,
     default_model: Option<String>,
     host: String,
     port: u16,
@@ -2137,7 +2216,11 @@ fn serve(
     default_thinking: bool,
     max_tokens: usize,
 ) -> Result<()> {
-    let (catalog, chats) = build_catalog(&models_dir, ctx, default_model)?;
+    let models_dir = models::Layout::resolve(models_dir.as_deref())?;
+    let (catalog, chats) = build_catalog(models_dir.dir(), ctx, default_model)?;
+    // Shared locks on every model of the directory, held for as long as this process serves: `malleus remove` and a
+    // `pull` that would replace a file take the same lock exclusively and so refuse one that is loaded.
+    let _in_use = models::lock_all(&models_dir)?;
     // The catalog default is loaded before `Engine::start` returns, preserving the old startup pre-flight. Without
     // one the first request loads its model and pays that cost.
     let initial = catalog.default();
@@ -3767,7 +3850,16 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let dir = cli.dir.as_deref();
     match cli.cmd {
+        Cmd::List { json } => models::list(&models::Layout::resolve(dir)?, json)?,
+        Cmd::Pull { model, revision, force } => {
+            models::pull(&models::Layout::resolve(dir)?, &model, revision.as_deref(), force)?
+        }
+        Cmd::Remove { model, yes, force } => models::remove(&models::Layout::resolve(dir)?, &model, yes, force)?,
+        Cmd::Show { model, json } => models::show(&models::Layout::resolve(dir)?, &model, json)?,
+        Cmd::Verify { model, remote } => models::verify(&models::Layout::resolve(dir)?, model.as_deref(), remote)?,
+        Cmd::Prune => models::prune(&models::Layout::resolve(dir)?)?,
         Cmd::Devices => {
             for d in malleus_hip::devices()? {
                 println!("{} {} {}", d.index, d.arch, d.name);
@@ -3802,7 +3894,7 @@ fn main() -> Result<()> {
             default_thinking,
             max_tokens,
         } => serve(
-            models_dir,
+            models_dir.or_else(|| dir.map(Path::to_path_buf)),
             default_model,
             host,
             port,
@@ -4037,6 +4129,7 @@ fn main() -> Result<()> {
             prompt_ids,
             dump_logits,
         } => run(
+            &models::Layout::resolve(dir)?,
             &model,
             &prompt,
             max_tokens,

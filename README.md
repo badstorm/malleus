@@ -66,7 +66,8 @@ against 191.7 tok/s, tg128 5.02 against 4.74), and the MTP head breaks the ~5.8 
 - **Kernels**: hand-written HIP for gfx1150 and gfx1151 — GEMV for decode, fused W8A8 WMMA GEMMs for prefill, chunked
   Gated DeltaNet, flash-decoding attention, vision tower.
 - **Host**: a single Rust binary (`malleus`); `unsafe` confined to the HIP bindings; no Python at runtime.
-- **Security**: no outbound network connections; rootless, read-only container.
+- **Security**: `serve` and `run` never open a network connection; `list`, `pull` and `verify --remote` talk to
+  huggingface.co over HTTPS; rootless, read-only container.
 
 ## Quick start
 
@@ -95,6 +96,37 @@ With `--models-dir`, **one model stays resident at a time**: a request for anoth
 and loads the new one on the GPU thread, so its first request pays the load and starts with an empty prompt cache.
 The tokenizer and EOS ids follow the selected model; context length and tuning stay server-wide. Without
 `MALLEUS_DEFAULT_MODEL`, a request that omits `model` uses the only model, and is refused when there are several.
+
+### Models
+
+The model files live in **one directory**, used by every command: `--dir`, else `MALLEUS_MODELS_DIR`, else
+`$XDG_DATA_HOME/malleus/models` (`~/.local/share/malleus/models`). `serve` reads it, `pull` writes into it, and a
+`.malleus` copied into it by hand is a model like the others.
+
+```sh
+# what the duckpage channel publishes, and what is in the directory
+malleus list
+
+# fetch a model: resolved at a pinned revision, downloaded into <file>.part, checked against the
+# sha256 the channel publishes, and only then moved into place; an interrupted download resumes
+malleus pull inkling-2-mini-mls4
+
+# what is this file, and is it the one the channel published
+malleus show inkling-2-mini-mls4
+malleus verify --remote
+
+# delete it again
+malleus remove inkling-2-mini-mls4
+
+# drop the .part files an interrupted pull left behind
+malleus prune
+```
+
+A pulled file carries a sidecar `<file>.json` with the repo, the revision, the sha256 and the date; `list` calls it
+`managed`, and a file without one is `local`. `remove` deletes only inside the models directory, asks before it
+deletes a file it did not pull, and refuses a model a running `serve` or `run` has open (the lock is a `flock`, so
+it does not work across a network mount). Per [AGENTS.md](AGENTS.md) pull onto the big disk and let a release move
+the one model production needs onto the fast one: `pull` inside the production container is not the workflow.
 
 The same port serves two API surfaces. Under `/v1` it is OpenAI- and Anthropic-compatible (`/v1/models`,
 `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`). At the root it serves the
