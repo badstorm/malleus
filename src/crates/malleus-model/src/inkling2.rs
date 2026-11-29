@@ -2357,7 +2357,6 @@ impl Graph {
                         kv.into(),
                         hd.into(),
                         ring.into(),
-                        pos_j.into(),
                         i.rel_extent.into(),
                         scale.into(),
                     ],
@@ -3711,20 +3710,50 @@ fn softcap(model: &Model, st: &Stream, y: &DeviceBuffer, n: usize, cap: f32) -> 
     Ok(())
 }
 
-/// `n` greedy tokens after `tokens`, on a cache of its own: the prompt in one forward, then a token at a time.
-pub fn generate(model: &Model, tokens: &[u32], n: usize) -> Result<Vec<u32>> {
+/// One row of logits as raw f32, for the diagnostics below.
+fn write_logits(path: &std::path::Path, row: &[f32]) -> Result<()> {
+    let mut bytes = Vec::with_capacity(row.len() * 4);
+    for v in row {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, &bytes).with_context(|| format!("write {}", path.display()))
+}
+
+/// `n` greedy tokens after `tokens`, on a cache of its own: the prompt in one forward, then a token at a time, keeping
+/// the logits of every position it computes: `prefill` receives the last position of the prompt and `steps` (a
+/// directory) one file a decode step, `step-0000.f32` onwards.
+///
+/// Every gate this family has stops under 1 024 tokens, so a defect that only shows at depth has nothing to compare
+/// against. These rows are what tells "the prefill wrote the cache wrong" from "the decode reads it wrong": the
+/// logits of a position reached by a prefill and the logits of the same position reached by a step must be the same
+/// distribution, and the difference is the defect measured where it starts (issue #175).
+pub fn generate_dump(
+    model: &Model,
+    tokens: &[u32],
+    n: usize,
+    prefill: Option<&std::path::Path>,
+    steps: Option<&std::path::Path>,
+) -> Result<Vec<u32>> {
     let c = &model.cfg;
     let i = c.inkling2.as_ref().context("no inkling2 config")?;
     let mut cache = Cache::new(model, tokens.len() + n + 1)?;
     let mut out = Vec::with_capacity(n);
     let all = run(model, tokens, Some(&mut cache), 1)?;
-    let mut next = argmax(&all[all.len() - c.vocab..], i.unpadded_vocab);
-    for _ in 0..n {
+    let row = &all[all.len() - c.vocab..];
+    if let Some(path) = prefill {
+        write_logits(path, row)?;
+    }
+    let mut next = argmax(row, i.unpadded_vocab);
+    for step in 0..n {
         out.push(next);
         if c.eos.contains(&next) {
             break;
         }
-        next = argmax(&run(model, &[next], Some(&mut cache), 1)?, i.unpadded_vocab);
+        let l = run(model, &[next], Some(&mut cache), 1)?;
+        if let Some(dir) = steps {
+            write_logits(&dir.join(format!("step-{step:04}.f32")), &l)?;
+        }
+        next = argmax(&l, i.unpadded_vocab);
     }
     Ok(out)
 }
@@ -4095,7 +4124,6 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
                     heads.into(),
                     nkv.into(),
                     hd.into(),
-                    0i32.into(),
                     0i32.into(),
                     scale.into(),
                 ],
