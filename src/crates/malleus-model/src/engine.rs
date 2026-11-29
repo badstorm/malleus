@@ -331,20 +331,26 @@ impl Model {
         };
         let (draft_head, draft_map) = match (&mtp, &lm_head.w) {
             (Some(_), Weights::Mls8 { q, sc }) if std::env::var("MALLEUS_DRAFT_HEAD").map_or(true, |v| v != "int8") => {
-                match draft_list {
-                    Some(ids) => {
-                        let k = c.hidden;
-                        let (q8, s8): (Vec<i8>, Vec<f32>) = (q.download(c.vocab * k)?, sc.download(c.vocab)?);
-                        let mut qg = Vec::with_capacity(ids.len() * k);
-                        let mut sg = Vec::with_capacity(ids.len());
-                        for &i in &ids {
-                            qg.extend_from_slice(&q8[i as usize * k..(i as usize + 1) * k]);
-                            sg.push(s8[i as usize]);
+                // `MALLEUS_DRAFT_LMHEAD=mls2`: the drafts are scored on a 2-bit copy of the lm_head, half the bytes
+                // per draft pass. A coarser draft can only lower the acceptance: the verify still decides.
+                if std::env::var("MALLEUS_DRAFT_LMHEAD").is_ok_and(|v| v == "mls2") && draft_list.is_none() {
+                    (Some(mls8_to_mls2(q, sc, draft_vocab, c.hidden)?), None)
+                } else {
+                    match draft_list {
+                        Some(ids) => {
+                            let k = c.hidden;
+                            let (q8, s8): (Vec<i8>, Vec<f32>) = (q.download(c.vocab * k)?, sc.download(c.vocab)?);
+                            let mut qg = Vec::with_capacity(ids.len() * k);
+                            let mut sg = Vec::with_capacity(ids.len());
+                            for &i in &ids {
+                                qg.extend_from_slice(&q8[i as usize * k..(i as usize + 1) * k]);
+                                sg.push(s8[i as usize]);
+                            }
+                            let (qb, sb) = (DeviceBuffer::from_slice(&qg)?, DeviceBuffer::from_slice(&sg)?);
+                            (Some(mls8_to_mls4(&qb, &sb, ids.len(), k)?), Some(ids))
                         }
-                        let (qb, sb) = (DeviceBuffer::from_slice(&qg)?, DeviceBuffer::from_slice(&sg)?);
-                        (Some(mls8_to_mls4(&qb, &sb, ids.len(), k)?), Some(ids))
+                        None => (Some(mls8_to_mls4(q, sc, draft_vocab, c.hidden)?), None),
                     }
-                    None => (Some(mls8_to_mls4(q, sc, draft_vocab, c.hidden)?), None),
                 }
             }
             // lm_head is already MLS4 (MALLEUS_LMHEAD_W4): gather only the rows that would make the draft head
