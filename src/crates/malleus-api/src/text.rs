@@ -71,8 +71,19 @@ fn push_tool(p: &mut Parsed, name: &str, json_text: &str) -> bool {
 /// The output of a family whose template writes message tokens (Inkling-2): every segment of the assistant turn
 /// becomes reasoning, text or a tool call.
 pub fn parse_message_output(out: &str, tools: bool) -> Parsed {
+    parse_message_output_from(out, tools, Seg::None)
+}
+
+/// The same for a turn whose reasoning block was pre-filled closed by the request (`enable_thinking: false`, see
+/// `malleus_chat::Chat::render`): the model starts writing the text with no segment token of its own, so the parser
+/// starts inside the text segment instead of dropping what comes before the first marker.
+pub fn parse_message_output_prefilled(out: &str, tools: bool) -> Parsed {
+    parse_message_output_from(out, tools, Seg::Text)
+}
+
+fn parse_message_output_from(out: &str, tools: bool, start: Seg) -> Parsed {
     let mut p = Parsed::default();
-    let mut seg = Seg::None;
+    let mut seg = start;
     let mut name = String::new();
     let mut call = String::new();
     let mut rest = out;
@@ -142,6 +153,15 @@ impl MessageSplitter {
     pub fn new() -> Self {
         MessageSplitter {
             seg: Seg::None,
+            buf: String::new(),
+        }
+    }
+
+    /// A turn whose reasoning block was pre-filled closed by the request: the deltas that arrive before any marker are
+    /// content, not something to drop.
+    pub fn prefilled_text() -> Self {
+        MessageSplitter {
+            seg: Seg::Text,
             buf: String::new(),
         }
     }
