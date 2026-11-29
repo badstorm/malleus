@@ -742,9 +742,26 @@ struct Active {
     reason: FinishReason,
     max_tokens: usize,
     ctx: usize,
+    /// Speculative rounds run for this request, and how many drafts they took: the governor that stops drafting when
+    /// the head is not earning its verify (see `spec_enough`).
+    spec_rounds: usize,
+    spec_taken: usize,
 }
 
 impl Active {
+    /// Whether drafting still pays for this request.
+    ///
+    /// A round costs about one target step plus a fraction of a step for each row it verifies, so it only earns that
+    /// back when the drafts are taken often enough. Measured on this engine and this model (gfx1150, Inkling-2-Mini,
+    /// issue #159): a round is ~1.6 target steps, and the break-even is around 55 % of the first draft taken. A
+    /// workload the head drafts badly for — Italian prose measured 0-4 % — therefore stops drafting after the first
+    /// few rounds and finishes serially, no slower than with the head off, while code (60 % measured) keeps it.
+    fn spec_enough(&self) -> bool {
+        const ROUNDS_BEFORE_JUDGING: usize = 8;
+        const MIN_TAKEN: f64 = 0.55;
+        self.spec_rounds < ROUNDS_BEFORE_JUDGING || self.spec_taken as f64 / self.spec_rounds.max(1) as f64 >= MIN_TAKEN
+    }
+
     /// Emits one token with its log-probability data (None when logprobs were not asked); false when generation
     /// must stop.
     fn emit(&mut self, t: u32, top: Option<TokenProbs>) -> bool {
@@ -1119,6 +1136,8 @@ impl Worker {
             reason: FinishReason::Length,
             max_tokens,
             ctx,
+            spec_rounds: 0,
+            spec_taken: 0,
         })
     }
 
@@ -1269,6 +1288,7 @@ impl Worker {
         }
         let spec = drafts > 0
             && sess.len + 2 <= act.ctx
+            && act.spec_enough()
             && (model.has_block_draft() || model.mtp_pending(sess) == act.pend.len());
         // Greedy without penalties and without `logprobs`: the token is the argmax, computed on the device, and
         // the row never crosses the bus. Sampled or penalized requests keep the host fold.
@@ -1323,6 +1343,8 @@ impl Worker {
             }
             let y = a[acc];
             model.rollback(sess, nd - acc)?;
+            act.spec_rounds += 1;
+            act.spec_taken += acc;
             cached.push(tok);
             cached.extend_from_slice(&ds[..acc]);
             cached.push(y);
@@ -1362,6 +1384,8 @@ impl Worker {
             acc += 1;
         }
         model.rollback(sess, nd - acc)?;
+        act.spec_rounds += 1;
+        act.spec_taken += acc;
         cached.extend_from_slice(&ds[..acc]);
         // One event per accepted draft, from the verify row that produced each of them: row `i` of the verify
         // predicts `toks[i + 1]`, so draft `i` carries the log-probabilities of slice `i`.

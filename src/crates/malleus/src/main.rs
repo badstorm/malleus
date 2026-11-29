@@ -1256,6 +1256,62 @@ fn spec_exact(
     Ok(())
 }
 
+/// Greedy generation with the model's own draft head (`malleus run --spec N`), for the families whose generate path
+/// has no speculative loop of its own. The loop is the one the server runs: draft a block, verify it in one pass,
+/// keep the prefix that matches, roll back the rest. `wanted` is the token budget, and the accumulated counts come
+/// back with the tokens so the caller can print what the drafts bought.
+fn spec_generate(
+    m: &Model,
+    prompt: &[u32],
+    wanted: usize,
+    drafts: usize,
+    pmin: f32,
+) -> Result<(Vec<u32>, usize, usize, usize)> {
+    let vocab = m.cfg.vocab;
+    let ctx = prompt.len() + wanted + 1 + GEMV_MAX_T;
+    let mut sess = m.new_session(ctx)?;
+    let mut l = Vec::new();
+    for part in prompt.chunks(malleus_model::inkling2::PREFILL_CHUNK) {
+        l = m.forward(&mut sess, part, None, 1)?;
+    }
+    let mut next = argmax(&l) as u32;
+    let (mut out, mut proposed, mut accepted, mut rounds) = (Vec::new(), 0usize, 0usize, 0usize);
+    while out.len() < wanted {
+        out.push(next);
+        if m.cfg.eos.contains(&next) || out.len() == wanted {
+            break;
+        }
+        let ds = malleus_sched::draft_tokens(m, &mut sess, &[next], drafts, pmin, None)?;
+        let step: Vec<u32> = std::iter::once(next).chain(ds.iter().copied()).collect();
+        let v = if step.len() > 1 {
+            m.forward_verify(&mut sess, &step)?
+        } else {
+            m.forward(&mut sess, &step, None, 1)?
+        };
+        rounds += 1;
+        proposed += ds.len();
+        // Every row the verify computed is the serial step's logits, bit for bit (`spec-exact`), so the committed
+        // prefix is the rows whose argmax is the draft of the next row.
+        let mut acc = 0usize;
+        while acc < ds.len() && out.len() + acc + 1 < wanted {
+            // Row `acc` is the logits after committing `step[..=acc]`, so its argmax is the token the target would
+            // write next: the draft `ds[acc]` is taken when the two agree.
+            let row = &v[acc * vocab..(acc + 1) * vocab];
+            if argmax(row) as u32 != ds[acc] {
+                break;
+            }
+            acc += 1;
+        }
+        m.rollback(&mut sess, ds.len() - acc)?;
+        accepted += acc;
+        out.extend_from_slice(&ds[..acc]);
+        // The next token is the one the last committed row predicts: the bonus when every draft was taken.
+        let row = &v[acc * vocab..(acc + 1) * vocab];
+        next = argmax(row) as u32;
+    }
+    Ok((out, proposed, accepted, rounds))
+}
+
 /// Generates `n` tokens after `prompt` twice, one token at a time and through the scheduler's speculative loop
 /// (MTP drafts, verify, rollback of the rejected tail), and compares every committed row bit for bit: a single
 /// verify can be exact and the state it leaves behind still be wrong.
@@ -1288,14 +1344,20 @@ fn spec_replay(m: &Model, prompt: &[u32], n: usize, ctx: usize) -> Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(malleus_sched::DEFAULT_DRAFT_PMIN);
     let (mut i, mut pend, mut rounds, mut rejected) = (0usize, vec![toks[0]], 0usize, 0usize);
+    let (mut t_draft, mut t_verify, mut proposed) = (0f64, 0f64, 0usize);
     while i < n {
+        let t0 = Instant::now();
         let ds = malleus_sched::draft_tokens(m, &mut sess, &pend, max.min(n - i), pmin, None)?;
+        t_draft += t0.elapsed().as_secs_f64();
+        proposed += ds.len();
         let step: Vec<u32> = std::iter::once(toks[i]).chain(ds.iter().copied()).collect();
+        let t1 = Instant::now();
         let v = if step.len() > 1 {
             m.forward_verify(&mut sess, &step)?
         } else {
             m.forward(&mut sess, &step, None, 1)?
         };
+        t_verify += t1.elapsed().as_secs_f64();
         rounds += 1;
         let mut acc = 0;
         loop {
@@ -1322,6 +1384,20 @@ fn spec_replay(m: &Model, prompt: &[u32], n: usize, ctx: usize) -> Result<()> {
         i += acc + 1;
     }
     println!("replay: {n} tokens in {rounds} rounds ({rejected} drafts rejected), every committed row identical");
+    // The round's economics: what a draft costs, what the verify costs, and how much a round commits. A round costs
+    // less than the tokens it commits only when the draft is cheap next to a serial step (#159).
+    let per = |t: f64| t * 1e3 / rounds.max(1) as f64;
+    println!(
+        "rounds: draft {:.1} ms, verify {:.1} ms, {:.2} proposed a round, {:.2} committed a round ({:.0} % of the \
+         drafts accepted) — {:.1} ms a committed token against {:.1} ms a serial step",
+        per(t_draft),
+        per(t_verify),
+        proposed as f64 / rounds.max(1) as f64,
+        n as f64 / rounds.max(1) as f64,
+        100.0 * (proposed.saturating_sub(rejected)) as f64 / proposed.max(1) as f64,
+        (t_draft + t_verify) * 1e3 / n.max(1) as f64,
+        0.0,
+    );
     Ok(())
 }
 
@@ -1861,7 +1937,18 @@ fn run(
         // `MALLEUS_STEP_LOGITS=<dir>`: the logits of every decode step, for the depth diagnostics (issue #175).
         let steps = std::env::var_os("MALLEUS_STEP_LOGITS").map(PathBuf::from);
         let t0 = Instant::now();
-        let out = m.inkling2_generate(&ids, max_tokens, dump_logits, steps.as_deref())?;
+        let out = if max_drafts > 0 {
+            let pmin: f32 = std::env::var("MALLEUS_DRAFT_PMIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(malleus_sched::DEFAULT_DRAFT_PMIN);
+            let (out, proposed, accepted, rounds) = spec_generate(&m, &ids, max_tokens, max_drafts, pmin)?;
+            let taken = 100 * accepted / proposed.max(1);
+            eprintln!("spec: {rounds} rounds, {proposed} drafts proposed, {accepted} accepted ({taken} %)");
+            out
+        } else {
+            m.inkling2_generate(&ids, max_tokens, dump_logits, steps.as_deref())?
+        };
         let dt = t0.elapsed().as_secs_f64();
         eprintln!("{} tok in {dt:.2}s ({:.2} tok/s)", out.len(), out.len() as f64 / dt);
         if prompt_ids.is_some() {
