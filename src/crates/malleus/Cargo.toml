@@ -18,4 +18,6 @@ malleus-sched.workspace = true
 malleus-api.workspace = true
 tokio.workspace = true
 half.workspace = true
+sha2.workspace = true
+ureq.workspace = true
 axum.workspace = true
