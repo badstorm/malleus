@@ -7,6 +7,11 @@ use serde_json::json;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
+/// What a request that turns thinking off gets appended after the template's generation prompt, for a family whose
+/// template only exposes a reasoning *level* (Inkling-2's `effort_map`): an assistant turn whose reasoning block is
+/// already closed, so the first generated token is the text.
+const NO_THINK_PREFILL: &str = "<|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|>";
+
 pub struct Chat {
     tok: Tokenizer,
     env: Environment<'static>,
@@ -105,6 +110,7 @@ impl Chat {
 
     pub fn render(&self, messages: &serde_json::Value, o: &RenderOptions) -> Result<String> {
         let mut ctx = json!({ "messages": messages, "add_generation_prompt": o.add_generation_prompt });
+        let mut prefill_no_think = false;
         if let Some(t) = o.enable_thinking {
             ctx["enable_thinking"] = json!(t);
         }
@@ -115,14 +121,24 @@ impl Chat {
             // `enable_thinking`: the same request has to reach it as that effort.
             ctx["reasoning_effort"] = json!("no_think");
         } else if o.enable_thinking == Some(false) && self.template.contains("effort_map") {
+            // (see the end of this function: the level alone does not turn the block off)
             // A template that takes the reasoning flag as a level (`effort_map`, Inkling-2) ignores `enable_thinking`
             // too, and its lowest level is the one that turns the block off.
             ctx["reasoning_effort"] = json!("none");
+            // ... and the level is only a hint: measured on Inkling-2, level 0 still writes ~65 words of reasoning
+            // before the text, which for a translation bot is the whole budget (its `max_tokens` follows the chunk
+            // length) and comes back empty with `finish_reason=length`. A request that says `enable_thinking: false`
+            // means it, so the turn is pre-filled with an empty reasoning block: the model starts writing its text.
+            prefill_no_think = true;
         }
         if let Some(t) = o.tools {
             ctx["tools"] = t.clone();
         }
-        Ok(self.env.get_template("chat")?.render(Value::from_serialize(&ctx))?)
+        let mut out = self.env.get_template("chat")?.render(Value::from_serialize(&ctx))?;
+        if prefill_no_think && o.add_generation_prompt {
+            out.push_str(NO_THINK_PREFILL);
+        }
+        Ok(out)
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {

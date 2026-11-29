@@ -19,7 +19,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use text::{
-    Delta, MessageSplitter, THINK_END, TOOL_START, holdback, openai_tool_calls, parse_message_output, parse_output,
+    Delta, MessageSplitter, THINK_END, TOOL_START, holdback, openai_tool_calls, parse_message_output,
+    parse_message_output_prefilled, parse_output,
 };
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
@@ -697,6 +698,10 @@ struct Prepared {
     /// The output is written in message tokens (`<|content_thinking|>`, `<|content_text|>`,
     /// `<|content_invoke_tool_json|>`, Inkling-2) instead of the `thinking` block and the XML tool calls.
     msg: bool,
+    /// The prompt ends inside a text segment: the request asked thinking off and the template only offers a level, so
+    /// the renderer closed the reasoning block itself (`malleus_chat::Chat::render`). The output then starts with the
+    /// text, with no segment token, and the parser has to know it.
+    no_think_prefill: bool,
     max_tokens: usize,
     sampling: Sampling,
     stops: Vec<String>,
@@ -872,6 +877,12 @@ fn prepare(
     let max_tokens = (max_tokens.unwrap_or(st.cfg.max_tokens_default as u64) as usize).clamp(1, left);
     let sampling = sampling_from(body, thinking);
     let stops = stops_from(body);
+    // Exactly the condition `Chat::render` used to close the reasoning block: thinking off, no explicit effort, and a
+    // template that takes the flag as a level.
+    let no_think_prefill = !thinking
+        && effort.is_none()
+        && !chat.template().contains("'no_think'")
+        && chat.template().contains("effort_map");
     Ok(Prepared {
         ids,
         drafts,
@@ -880,6 +891,7 @@ fn prepare(
         thinking,
         tools: tools.is_some(),
         msg: chat.has_message_tokens(),
+        no_think_prefill,
         max_tokens,
         sampling,
         stops,
@@ -1092,7 +1104,11 @@ enum StreamSplitter {
 impl StreamSplitter {
     fn for_turn(p: &Prepared) -> Self {
         if p.msg {
-            StreamSplitter::Message(MessageSplitter::new())
+            StreamSplitter::Message(if p.no_think_prefill {
+                MessageSplitter::prefilled_text()
+            } else {
+                MessageSplitter::new()
+            })
         } else {
             StreamSplitter::Qwen(Splitter::new(p.thinking, p.tools))
         }
@@ -1179,7 +1195,11 @@ impl Splitter {
 /// The turn split in the format the model writes it (see `Prepared::msg`).
 fn parse_turn(p: &Prepared, text: &str) -> text::Parsed {
     if p.msg {
-        parse_message_output(text, p.tools)
+        if p.no_think_prefill {
+            parse_message_output_prefilled(text, p.tools)
+        } else {
+            parse_message_output(text, p.tools)
+        }
     } else {
         parse_output(text, p.thinking, p.tools)
     }
@@ -1357,6 +1377,7 @@ async fn completions(State(st): State<Shared>, h: HeaderMap, Json(body): Json<Va
         tools: false,
         // A raw completion returns the model's text as it is: no turn to split.
         msg: false,
+        no_think_prefill: false,
         max_tokens,
         sampling: sampling_from(&body, false),
         stops: stops_from(&body),
