@@ -699,9 +699,13 @@ struct Prepared {
     /// `<|content_invoke_tool_json|>`, Inkling-2) instead of the `thinking` block and the XML tool calls.
     msg: bool,
     /// The prompt ends inside a text segment: the request asked thinking off and the template only offers a level, so
-    /// the renderer closed the reasoning block itself (`malleus_chat::Chat::render`). The output then starts with the
-    /// text, with no segment token, and the parser has to know it.
+    /// the renderer closed the reasoning block itself (`malleus_chat::Chat::generation_suffix`). The output then
+    /// starts with the text, with no segment token, and the parser has to know it.
     no_think_prefill: bool,
+    /// Trailing prompt tokens that the next turn of the same conversation does not reproduce: the ones
+    /// `Chat::generation_suffix` appended. A prompt snapshot taken inside them can never be restored, so the
+    /// scheduler is asked for one in front of them instead.
+    tail: usize,
     max_tokens: usize,
     sampling: Sampling,
     stops: Vec<String>,
@@ -857,6 +861,21 @@ fn prepare(
         .render(messages, &opts)
         .map_err(|e| bad(format!("chat template: {e:#}")))?;
     let ids = chat.encode(&prompt).map_err(|e| bad(format!("{e:#}")))?;
+    // The renderer may have closed the reasoning block itself (see `Chat::generation_suffix`): those trailing tokens
+    // are not part of the conversation, so the next turn does not reproduce them and the prompt cache has to stop in
+    // front of them. The tokenizer splits on the added tokens the suffix is made of, so the ids of the prompt end
+    // with the ids of the suffix; should that ever stop holding, no snapshot is trimmed rather than a wrong one taken.
+    let suffix = chat.generation_suffix(&opts);
+    let tail = if suffix.is_empty() {
+        0
+    } else {
+        let ids_suffix = chat.encode(suffix).map_err(|e| bad(format!("{e:#}")))?;
+        if ids.ends_with(&ids_suffix) {
+            ids_suffix.len()
+        } else {
+            0
+        }
+    };
     // Opt-in: the normalization is correct and wired (a 5-token lookup chain comes out of it) but at the
     // round depth this engine verifies today it buys nothing, and tokenizing the recent messages costs a few ms on
     // every request. MALLEUS_LOOKUP_NORM=1 turns it on for a measurement.
@@ -877,12 +896,6 @@ fn prepare(
     let max_tokens = (max_tokens.unwrap_or(st.cfg.max_tokens_default as u64) as usize).clamp(1, left);
     let sampling = sampling_from(body, thinking);
     let stops = stops_from(body);
-    // Exactly the condition `Chat::render` used to close the reasoning block: thinking off, no explicit effort, and a
-    // template that takes the flag as a level.
-    let no_think_prefill = !thinking
-        && effort.is_none()
-        && !chat.template().contains("'no_think'")
-        && chat.template().contains("effort_map");
     Ok(Prepared {
         ids,
         drafts,
@@ -891,7 +904,8 @@ fn prepare(
         thinking,
         tools: tools.is_some(),
         msg: chat.has_message_tokens(),
-        no_think_prefill,
+        no_think_prefill: !suffix.is_empty(),
+        tail,
         max_tokens,
         sampling,
         stops,
@@ -999,11 +1013,18 @@ impl Gen {
                 stop_tokens: r.spec.eos.to_vec(),
                 logprobs: p.logprobs,
                 top_logprobs: p.top_logprobs,
-                snapshot_at: r
-                    .chat
-                    .token_id("<|im_start|>")
-                    .and_then(|b| p.ids.iter().rposition(|&t| t == b))
-                    .filter(|&i| i > 0),
+                // Where the next turn of this conversation can start over: the last `<|im_start|>` of a template that
+                // writes one (the qwen family), else the end of the conversation itself. Never past `tail`: the
+                // trailing tokens a no-think request is pre-filled with are not part of the conversation, so a state
+                // ending inside them is not a prefix of the next prompt and would only be restored never.
+                snapshot_at: {
+                    let conv_end = p.ids.len() - p.tail;
+                    r.chat
+                        .token_id("<|im_start|>")
+                        .and_then(|b| p.ids[..conv_end].iter().rposition(|&t| t == b))
+                        .filter(|&i| i > 0)
+                        .or((p.tail > 0 && conv_end > 0).then_some(conv_end))
+                },
                 cancel: cancel.clone(),
                 events: tx,
             })
@@ -1375,9 +1396,11 @@ async fn completions(State(st): State<Shared>, h: HeaderMap, Json(body): Json<Va
         image_token: None,
         thinking: false,
         tools: false,
-        // A raw completion returns the model's text as it is: no turn to split.
+        // A raw completion returns the model's text as it is: no turn to split, and nothing appended after the
+        // prompt itself.
         msg: false,
         no_think_prefill: false,
+        tail: 0,
         max_tokens,
         sampling: sampling_from(&body, false),
         stops: stops_from(&body),
