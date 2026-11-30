@@ -550,6 +550,33 @@ fn image_blocks(inserts: &[(usize, DeviceBuffer)], hidden: usize) -> Vec<(usize,
     inserts.iter().map(|(s, b)| (*s, *s + b.len() / (hidden * 4))).collect()
 }
 
+/// Whether `at` falls strictly inside one of the image `blocks`.
+fn inside_block(blocks: &[(usize, usize)], at: usize) -> bool {
+    blocks.iter().any(|&(s, e)| s < at && at < e)
+}
+
+/// FNV-1a over an image's encoded bytes: what tells two images apart in the prompt cache's key.
+fn image_hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The key the prompt cache holds for an image prompt: `prompt` with each image block's rows replaced by markers
+/// derived from the image's hash and the row. The markers are >= 2^31, never a vocabulary id, so a text token can
+/// never match one; the same image at the same place gives the same rows, a different image differs from its first
+/// row on (one chance in 2^31 per row of not doing so).
+fn image_key(prompt: &[u32], blocks: &[(usize, usize)], hashes: &[u64]) -> Vec<u32> {
+    let mut key = prompt.to_vec();
+    for (&(s, e), &h) in blocks.iter().zip(hashes) {
+        for (row, k) in key[s..e].iter_mut().enumerate() {
+            let x = (h ^ (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            *k = 0x8000_0000 | (x >> 33) as u32;
+        }
+    }
+    key
+}
+
 /// Ranges of one image prompt's prefill: at most `chunk` tokens each, and never cut across an image block.
 ///
 /// An image prompt used to be a single forward, with `positions` (T,3) and the embedding inserts indexed against
@@ -728,6 +755,8 @@ struct Active {
     image_req: bool,
     image_pos: Option<Vec<[i32; 3]>>,
     image_inserts: Vec<(usize, DeviceBuffer)>,
+    /// The prompt as the cache keys it, when it differs from `req.prompt` (an image request, see `image_key`).
+    key: Option<Vec<u32>>,
     t0: Instant,
     t1: Instant,
     /// Prefill time, fixed when the first token is sampled.
@@ -884,6 +913,9 @@ impl Worker {
         let image_req = !req.images.is_empty();
         let mut image_pos: Option<Vec<[i32; 3]>> = None;
         let mut image_inserts: Vec<(usize, DeviceBuffer)> = Vec::new();
+        // Each image's hash, for the key the prompt cache holds: `req.prompt` for a text request, the expanded prompt
+        // with every image's rows replaced by markers of its bytes for an image request (`image_key`).
+        let mut hashes = Vec::new();
         if image_req {
             let token = req.image_token.context("images without an <|image_pad|> token id")?;
             // Hy4 owns its tower in `hy4_vision` and its own preprocessing/positions; the carried Qwen models use
@@ -907,7 +939,14 @@ impl Worker {
             let mut starts = Vec::new();
             let mut merged = Vec::new();
             let mut images = req.images.iter();
-            for &tok in &req.prompt {
+            // `snapshot_at` counts the prompt the API tokenized, one placeholder per image; it is moved onto the
+            // expanded prompt here, or it would fall that many rows short of the turn boundary — inside an image, or
+            // on a prefix the next turn does not share.
+            let mut snapshot_at = None;
+            for (i, &tok) in req.prompt.iter().enumerate() {
+                if req.snapshot_at == Some(i) {
+                    snapshot_at = Some(expanded.len());
+                }
                 if tok != token {
                     expanded.push(tok);
                     continue;
@@ -918,6 +957,7 @@ impl Worker {
                 // instead of the 16.7 Mpx the processor would accept (~65 000 patches, hours of GPU).
                 let max_patches = env_or("MALLEUS_VISION_MAX_PATCHES", DEFAULT_VISION_MAX_PATCHES).max(1);
                 let start = expanded.len();
+                hashes.push(image_hash(bytes));
                 if let Some(vis) = self.model.inkling2_vision() {
                     // The processor pads to a multiple of 40 rather than resizing, so the budget is expressed in
                     // 20x20 patches — what the tower's quadratic attention actually costs — and bounds the padded
@@ -999,7 +1039,11 @@ impl Worker {
                 merged.push(m);
             }
             anyhow::ensure!(images.next().is_none(), "more images than image placeholders");
+            if req.snapshot_at == Some(req.prompt.len()) {
+                snapshot_at = Some(expanded.len());
+            }
             req.prompt = expanded;
+            req.snapshot_at = snapshot_at;
             // Inkling-2 has no RoPE on the text (its positions are relative), so there is nothing to derive from the
             // grid: the graph reads the rows it is given.
             let pos = if inkling2 {
@@ -1013,13 +1057,12 @@ impl Worker {
             image_pos = pos;
             image_inserts = starts.into_iter().zip(merged).collect();
         }
+        let blocks = image_blocks(&image_inserts, self.model.cfg.hidden);
+        let key = image_req.then(|| image_key(&req.prompt, &blocks, &hashes));
         let max_snaps = self.max_snaps;
         let model = &self.model;
         let Slot {
-            sess,
-            cached,
-            snaps,
-            snap_pool,
+            sess, cached, snaps, ..
         } = &mut self.slots[slot];
         let ctx = sess.max_ctx;
         anyhow::ensure!(
@@ -1037,31 +1080,45 @@ impl Worker {
             cached.clear();
             snaps.clear();
         }
-        // A prompt with images cannot reuse a token-prefix snapshot: two different images of the same grid have
-        // the same tokens but different embeddings. Image requests restart from an empty session and drop the
-        // snapshots, so a later text request cannot restore a state that contains an image either.
-        let reuse =
-            !image_req && cached.len() < req.prompt.len() && req.prompt.starts_with(&cached[..]) && !cached.is_empty();
+        // The cache is keyed by `prompt` (`key` for an image request): two different images of the same grid have the
+        // same tokens but different embeddings, and the markers that stand for their rows in the key tell them apart,
+        // so a conversation that carries a screenshot in its history still restarts where its previous turn ended.
+        let prompt: &[u32] = key.as_deref().unwrap_or(&req.prompt);
+        let reuse = cached.len() < prompt.len() && prompt.starts_with(&cached[..]) && !cached.is_empty();
         if !reuse {
             // The longest snapshot that is a prefix of the prompt and whose tokens the session's KV rows still hold
             // (they were not overwritten since): restart there instead of from the beginning.
-            let lcp = cached.iter().zip(&req.prompt).take_while(|(a, b)| a == b).count();
-            let best = if image_req {
-                None
-            } else {
-                snaps
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (toks, snap))| {
-                        snap.len == toks.len()
-                            && model.can_restore(sess, snap)
-                            && toks.len() <= lcp
-                            && toks.len() < req.prompt.len()
-                            && req.prompt.starts_with(toks)
-                    })
-                    .max_by_key(|(_, (toks, _))| toks.len())
-                    .map(|(i, _)| i)
-            };
+            let lcp = cached.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+            if std::env::var_os("MALLEUS_DEBUG_SNAPS").is_some() {
+                eprintln!(
+                    "restore: prompt {} cached {} lcp {lcp} blocks {blocks:?} snapshot_at {:?}",
+                    prompt.len(),
+                    cached.len(),
+                    req.snapshot_at
+                );
+                for (toks, snap) in snaps.iter() {
+                    eprintln!(
+                        "  snap toks {} len {} restorable {} prefix {}",
+                        toks.len(),
+                        snap.len,
+                        model.can_restore(sess, snap),
+                        prompt.starts_with(toks)
+                    );
+                }
+            }
+            let best = snaps
+                .iter()
+                .enumerate()
+                .filter(|(_, (toks, snap))| {
+                    snap.len == toks.len()
+                        && model.can_restore(sess, snap)
+                        && toks.len() <= lcp
+                        && toks.len() < prompt.len()
+                        && prompt.starts_with(toks)
+                        && !inside_block(&blocks, toks.len())
+                })
+                .max_by_key(|(_, (toks, _))| toks.len())
+                .map(|(i, _)| i);
             match best {
                 Some(i) => {
                     // Most recently used last; the snapshot is moved out because restoring borrows the session.
@@ -1076,12 +1133,11 @@ impl Worker {
                 }
             }
         }
-        if image_req {
-            while let Some((_, snap)) = snaps.pop() {
-                if snap_pool.len() < 2 {
-                    snap_pool.push(snap);
-                }
-            }
+        // An image's rows go in with one insert, so the prefill cannot start inside one. The key's markers make that
+        // a prefix no previous prompt can end on; this keeps it true whatever the history was.
+        if inside_block(&blocks, cached.len()) {
+            model.reset_session(sess)?;
+            cached.clear();
         }
         let cached_tokens = cached.len();
         let _ = req.events.send(Event::Started {
@@ -1106,8 +1162,14 @@ impl Worker {
             self.quantum
         };
         let mut pieces: Vec<(usize, usize)> = if image_req {
-            let blocks = image_blocks(&image_inserts, self.model.cfg.hidden);
-            image_pieces(total - cached_tokens, &blocks, quantum)
+            // `image_pieces` counts from the start of what is left to prefill: the blocks are moved there, and the
+            // ones already in the session dropped.
+            let rel: Vec<(usize, usize)> = blocks
+                .iter()
+                .filter(|&&(_, e)| e > cached_tokens)
+                .map(|&(s, e)| (s - cached_tokens, e - cached_tokens))
+                .collect();
+            image_pieces(total - cached_tokens, &rel, quantum)
                 .into_iter()
                 .map(|(s, e)| (cached_tokens + s, e - s))
                 .collect()
@@ -1120,11 +1182,9 @@ impl Worker {
         // The snapshot the next turn wants is the state right where its prompt starts over. When that point falls
         // inside a piece — a prompt that ends in tokens the conversation does not reproduce (`Request::snapshot_at`) —
         // the piece is cut there: saving a quantum early means prefilling that quantum again on every turn.
-        let mid = if image_req {
-            None
-        } else {
-            snap_at.and_then(|at| snapshot_piece(&mut pieces, at, total))
-        };
+        let mid = snap_at
+            .filter(|&at| !inside_block(&blocks, at))
+            .and_then(|at| snapshot_piece(&mut pieces, at, total));
         ok_or_empty(pieces.len())?;
         Ok(Active {
             req,
@@ -1136,6 +1196,7 @@ impl Worker {
             image_req,
             image_pos,
             image_inserts,
+            key,
             t0,
             t1: Instant::now(),
             prefill_s: 0.0,
@@ -1184,7 +1245,8 @@ impl Worker {
             } else {
                 model.forward(sess, &act.req.prompt[start..start + len], None, 1)?
             };
-            cached.extend_from_slice(&act.req.prompt[start..start + len]);
+            let key = act.key.as_deref().unwrap_or(&act.req.prompt);
+            cached.extend_from_slice(&key[start..start + len]);
             logits
         };
         mask_pad(&mut logits, real);
@@ -1987,6 +2049,43 @@ mod tests {
         assert_eq!(image_pieces(40, &[(4, 34)], 16), vec![(0, 4), (4, 34), (34, 40)]);
         // A block that already fits inside a piece does not cut it.
         assert_eq!(image_pieces(10, &[(2, 4)], 16), vec![(0, 10)]);
+    }
+
+    #[test]
+    fn the_cache_key_tells_images_apart_and_keeps_the_text() {
+        // Image pad 9 at 2..5 in a 7-token prompt.
+        let prompt = [1, 2, 9, 9, 9, 3, 4];
+        let blocks = [(2, 5)];
+        let (a, b) = (image_hash(b"one image"), image_hash(b"another image"));
+        let ka = image_key(&prompt, &blocks, &[a]);
+        assert_eq!(&ka[..2], &prompt[..2], "the text before the image is the prompt's");
+        assert_eq!(&ka[5..], &prompt[5..], "the text after the image is the prompt's");
+        assert!(
+            ka[2..5].iter().all(|&k| k >= 0x8000_0000),
+            "the markers are no vocabulary id"
+        );
+        assert_eq!(
+            ka,
+            image_key(&prompt, &blocks, &[a]),
+            "the same image gives the same key"
+        );
+        let kb = image_key(&prompt, &blocks, &[b]);
+        assert_ne!(ka[2], kb[2], "another image differs from its first row");
+        // The same image a turn later, with more text after it: the earlier key is a prefix of the new one.
+        let longer = [1, 2, 9, 9, 9, 3, 4, 5, 6];
+        assert!(image_key(&longer, &blocks, &[a]).starts_with(&ka));
+        assert!(!image_key(&longer, &blocks, &[b]).starts_with(&ka));
+    }
+
+    #[test]
+    fn a_restart_point_never_falls_inside_an_image() {
+        let blocks = [(10, 18), (33, 45)];
+        for at in [0, 10, 18, 20, 33, 45, 50] {
+            assert!(!inside_block(&blocks, at), "{at} is on an edge or outside");
+        }
+        for at in [11, 17, 34, 44] {
+            assert!(inside_block(&blocks, at), "{at} is inside a block");
+        }
     }
 
     #[test]
