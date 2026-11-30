@@ -97,13 +97,20 @@ pub struct Snapshot {
     pub(crate) mtp_h: Option<DeviceBuffer>,
     pub(crate) mtp_pos: Vec<[i32; 3]>,
     pub(crate) mtp_idx: Option<[DeviceBuffer; 2]>,
+    /// The state of a family that keeps its own graph in the session (Inkling-2): the position and the convolution
+    /// histories. `None` for the families whose state is the buffers above.
+    pub(crate) inkling2: Option<crate::inkling2::PromptSnap>,
 }
 
 impl Snapshot {
     /// GPU bytes held.
     pub fn bytes(&self) -> usize {
         let v = |b: &[DeviceBuffer]| b.iter().map(|x| x.len()).sum::<usize>();
-        v(&self.conv) + v(&self.rec) + self.ple_state.as_ref().map_or(0, |b| b.len()) + v(&self.idx_tk)
+        v(&self.conv)
+            + v(&self.rec)
+            + self.ple_state.as_ref().map_or(0, |b| b.len())
+            + v(&self.idx_tk)
+            + self.inkling2.as_ref().map_or(0, |p| p.bytes())
     }
 }
 

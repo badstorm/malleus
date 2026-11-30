@@ -846,6 +846,9 @@ impl Model {
                 Some([_, tk, tp]) => Some([a(tk)?, a(tp)?]),
                 None => None,
             },
+            // A family that keeps its state in the session's own graph (Inkling-2): the buffers above are the generic
+            // stack's and hold nothing for it, so what a restore needs comes from here.
+            inkling2: s.inkling2.as_deref().map(crate::inkling2::new_snap).transpose()?,
         })
     }
 
@@ -853,6 +856,11 @@ impl Model {
     /// the buffers it already holds.
     pub fn snapshot_into(&self, s: &Session, snap: &mut Snapshot) -> Result<()> {
         ensure!(s.dn_np == 0 && s.snap_t == 0, "snapshot during a speculative step");
+        match (s.inkling2.as_deref(), snap.inkling2.as_mut()) {
+            (Some(c), Some(p)) => crate::inkling2::save_snap(c, p)?,
+            (None, None) => {}
+            _ => bail!("snapshot of another family: the inkling2 state is on one side only"),
+        }
         let st = Stream::null();
         copy_states(&mut snap.conv, &s.conv, &st)?;
         copy_states(&mut snap.rec, &s.rec, &st)?;
@@ -897,6 +905,11 @@ impl Model {
     /// Whether `snap` can still be restored on `s`: a model whose sliding layers keep a ring of positions has
     /// overwritten the window behind the snapshot once the session moved far enough past it.
     pub fn can_restore(&self, s: &Session, snap: &Snapshot) -> bool {
+        if let Some(c) = s.inkling2.as_deref() {
+            // The loops' rings decide how far back this family can be put, and a snapshot without its state has
+            // nothing to restore (the generic buffers above are empty for it).
+            return snap.inkling2.is_some() && crate::inkling2::can_restore(&self.cfg, c, snap.len);
+        }
         self.hy4.is_none() || crate::hy4::can_restore(&self.cfg, s, snap.len)
     }
 
@@ -944,8 +957,15 @@ impl Model {
         s.snap_t = 0;
         s.dn_np = 0;
         s.idx_cache_len = 0;
-        if let Some(c) = s.inkling2.as_mut() {
-            c.reset()?;
+        if let Some(c) = s.inkling2.as_deref_mut() {
+            // Its state is the session's: the position and the convolution histories, from the snapshot. The keys
+            // and values stay where they are, which is what the prefix the scheduler checked covers.
+            let p = snap
+                .inkling2
+                .as_ref()
+                .context("restore of an inkling2 session from a snapshot without its state")?;
+            crate::inkling2::restore_snap(c, p)?;
+            s.len = snap.len;
         }
         Ok(())
     }
@@ -1803,8 +1823,14 @@ impl Model {
         // Inkling-2's release graph is the looped forward in `crate::inkling2`, not the generic stack: the
         // generic path's layer/state bookkeeping does not describe its 48 KV slots.
         if self.inkling2.is_some() {
-            let cache = sess.inkling2.as_deref_mut().context("inkling2 session")?;
-            let all = crate::inkling2::logits_mm(self, Some(cache), tokens, n_logits, inserts)?;
+            // `Session::len` mirrors the graph's own position: the prompt snapshots, the scheduler's context guards and
+            // the restore filter all read it, and this family advances `Cache::len`.
+            let (all, len) = {
+                let cache = sess.inkling2.as_deref_mut().context("inkling2 session")?;
+                let all = crate::inkling2::logits_mm(self, Some(cache), tokens, n_logits, inserts)?;
+                (all, cache.len())
+            };
+            sess.len = len;
             let vocab = self.cfg.vocab;
             let start = all.len().saturating_sub(n_logits * vocab);
             return Ok(all[start..].to_vec());
@@ -1983,8 +2009,12 @@ impl Model {
         // The looped graph verifies in one chunk that continues the session's cache: the rows read the keys before
         // them exactly as they would one step at a time, which is what `spec-exact` checks.
         if self.inkling2.is_some() {
-            let cache = sess.inkling2.as_deref_mut().context("inkling2 session")?;
-            let all = crate::inkling2::logits(self, Some(cache), tokens, tokens.len())?;
+            let (all, len) = {
+                let cache = sess.inkling2.as_deref_mut().context("inkling2 session")?;
+                let all = crate::inkling2::logits(self, Some(cache), tokens, tokens.len())?;
+                (all, cache.len())
+            };
+            sess.len = len;
             return Ok(all);
         }
         self.forward_impl(sess, tokens, None, tokens.len(), &[], true, false)
@@ -2019,8 +2049,14 @@ impl Model {
         if self.hy4.is_some() {
             return crate::hy4::rollback(self, sess, n);
         }
-        if let Some(k) = sess.inkling2.as_deref_mut() {
-            return crate::inkling2::rollback(self, k, n);
+        if sess.inkling2.is_some() {
+            let len = {
+                let k = sess.inkling2.as_deref_mut().expect("checked above");
+                crate::inkling2::rollback(self, k, n)?;
+                k.len()
+            };
+            sess.len = len;
+            return Ok(());
         }
         if n == 0 {
             return Ok(());
