@@ -244,6 +244,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "inkling2_draft_mix",
             "inkling2_rope_neox",
             "inkling2_bf16_rows",
+            "inkling2_bf16_row_pick",
             "inkling2_hist_snap",
             "inkling2_markov_step",
             "inkling2_markov_bias",

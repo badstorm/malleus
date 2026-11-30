@@ -1472,6 +1472,17 @@ pub struct Draft {
     fold: Option<(DeviceBuffer, DeviceBuffer)>,
     /// The walk's carrier and its latent state, `[rank]`.
     state: DeviceBuffer,
+    /// Each draft row's argmax, on the device: the row after it names its `markov_w1` row from the slot before, so the
+    /// chain never waits for the host (a round trip a row was several milliseconds of the draft).
+    ids: DeviceBuffer,
+    /// The commit's scratch, allocated once: a commit runs after every step, and a dozen buffers a call was most of
+    /// what a speculative round cost over the verify itself.
+    c_pos: DeviceBuffer,
+    c_mix: DeviceBuffer,
+    c_kb: DeviceBuffer,
+    c_vb: DeviceBuffer,
+    /// The Markov mixture weight of each draft layer, `[4]` each: it is a constant of the head.
+    c_alpha: Vec<DeviceBuffer>,
     latent: DeviceBuffer,
 }
 
@@ -1603,6 +1614,25 @@ impl Cache {
                     fold: None,
                     state: f32s(m.markov_rank)?,
                     latent: f32s(m.markov_rank)?,
+                    ids: DeviceBuffer::zeroed(DRAFT_ROWS * 4)?,
+                    // A commit carries the rows of whatever step just ran, which is a whole prefill chunk at most.
+                    c_pos: DeviceBuffer::zeroed(FEAT_ROWS * 4)?,
+                    c_mix: f32s(FEAT_ROWS * c.hidden)?,
+                    c_kb: f32s(FEAT_ROWS * m.kv_heads * m.head_dim)?,
+                    c_vb: f32s(FEAT_ROWS * m.kv_heads * m.head_dim)?,
+                    c_alpha: {
+                        // The mixture weight of each draft layer, from the head's own tensor: a constant of the
+                        // head, uploaded once here instead of once a commit.
+                        let alpha = model
+                            .inkling2
+                            .as_ref()
+                            .and_then(|w| w.mtp.as_ref())
+                            .map(|w| w.alpha.clone())
+                            .context("the MTP head carries no `alpha`")?;
+                        (0..m.layers)
+                            .map(|s| DeviceBuffer::from_slice(&alpha[s * 4..s * 4 + 4]))
+                            .collect::<std::result::Result<Vec<_>, _>>()?
+                    },
                 })
             }
             None => None,
@@ -3777,6 +3807,20 @@ fn knob(name: &str, default: usize) -> usize {
 /// layer's `k_proj_ctx`/`v_proj_ctx`, the per-head `k_norm_ctx` and the rope. One K/V row per committed token and
 /// draft layer, which is what the block attends to. Called from `run_mm` with the rows the step kept.
 fn draft_commit(model: &Model, k: &mut Cache, pos: usize, rows: usize) -> Result<()> {
+    let trace = std::env::var_os("MALLEUS_MTP_TRACE").is_some();
+    let t0 = std::time::Instant::now();
+    let r = draft_commit_inner(model, k, pos, rows);
+    if trace {
+        eprintln!(
+            "mtp: commit {} rows at {pos} in {:.2} ms",
+            rows.min(8),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    r
+}
+
+fn draft_commit_inner(model: &Model, k: &mut Cache, pos: usize, rows: usize) -> Result<()> {
     let c = &model.cfg;
     let i = c.inkling2.as_ref().context("no inkling2 config")?;
     let w = model.inkling2.as_ref().context("no inkling2 weights")?;
@@ -3798,24 +3842,32 @@ fn draft_commit(model: &Model, k: &mut Cache, pos: usize, rows: usize) -> Result
     if rows == 0 {
         return Ok(());
     }
+    ensure!(
+        rows <= FEAT_ROWS,
+        "a commit of {rows} rows, and its scratch holds {FEAT_ROWS}"
+    );
     let st = &model.stream;
     let pv: Vec<i32> = (0..rows).map(|r| (d.base_pos + d.len + r) as i32).collect();
-    let pbuf = DeviceBuffer::from_slice(&pv)?;
-    let mix = f32s(rows * h)?;
-    let kb = f32s(rows * kvd)?;
-    let vb = f32s(rows * kvd)?;
-    for s in 0..g.layers {
-        let l = &m.layers[s];
-        let alpha = DeviceBuffer::from_slice(&m.alpha[s * 4..s * 4 + 4])?;
+    d.c_pos.upload(&pv)?;
+    let Draft {
+        c_pos: pbuf,
+        c_mix: mix,
+        c_kb: kb,
+        c_vb: vb,
+        c_alpha,
+        ..
+    } = d;
+    for (s, (l, alpha)) in m.layers.iter().zip(c_alpha.iter()).enumerate() {
+        let _ = s;
         model.k.get("inkling2_draft_mix").launch(
             (rows.div_ceil(8) as u32, 1, 1),
             (256, 1, 1),
             0,
             st,
             &[
-                (&mix).into(),
+                (&*mix).into(),
                 (&k.feats).into(),
-                (&alpha).into(),
+                alpha.into(),
                 (&l.dflare_norm).into(),
                 rows.into(),
                 0i32.into(),
@@ -3825,22 +3877,22 @@ fn draft_commit(model: &Model, k: &mut Cache, pos: usize, rows: usize) -> Result
             ],
         )?;
         if let Ok(dir) = std::env::var("MALLEUS_MTP_DUMP") {
-            draft_dump(&dir, &format!("commit_mix{s}"), st, &mix, rows, h)?;
-            draft_dump(&dir, &format!("alpha{s}"), st, &alpha, 4, 1)?;
+            draft_dump(&dir, &format!("commit_mix{s}"), st, mix, rows, h)?;
+            draft_dump(&dir, &format!("alpha{s}"), st, alpha, 4, 1)?;
         }
-        raw_gemm(model, st, &kb, &mix, &l.k_ctx, rows, kvd, h)?;
+        raw_gemm(model, st, kb, mix, &l.k_ctx, rows, kvd, h)?;
         if let Ok(dir) = std::env::var("MALLEUS_MTP_DUMP") {
-            draft_dump(&dir, &format!("commit_kraw{s}"), st, &kb, rows, kvd)?;
+            draft_dump(&dir, &format!("commit_kraw{s}"), st, kb, rows, kvd)?;
         }
-        rms(model, st, &kb, &kb, &l.k_norm_ctx, rows * nkv, hd, g.eps)?;
+        rms(model, st, kb, kb, &l.k_norm_ctx, rows * nkv, hd, g.eps)?;
         model.k.get("inkling2_rope_neox").launch(
             ((rows * nkv * hd / 2).div_ceil(256) as u32, 1, 1),
             (256, 1, 1),
             0,
             st,
             &[
-                (&kb).into(),
-                (&pbuf).into(),
+                (&*kb).into(),
+                (&*pbuf).into(),
                 rows.into(),
                 nkv.into(),
                 hd.into(),
@@ -3848,8 +3900,8 @@ fn draft_commit(model: &Model, k: &mut Cache, pos: usize, rows: usize) -> Result
                 rope_mode.into(),
             ],
         )?;
-        raw_gemm(model, st, &vb, &mix, &l.v_ctx, rows, kvd, h)?;
-        for (dst, dsc, src) in [(&d.k[s], &d.ks[s], &kb), (&d.v[s], &d.vs[s], &vb)] {
+        raw_gemm(model, st, vb, mix, &l.v_ctx, rows, kvd, h)?;
+        for (dst, dsc, src) in [(&d.k[s], &d.ks[s], &*kb), (&d.v[s], &d.vs[s], &*vb)] {
             model.k.get("inkling2_kv_store").launch(
                 ((rows * nkv).div_ceil(8) as u32, 1, 1),
                 (256, 1, 1),
@@ -3878,6 +3930,7 @@ fn draft_commit(model: &Model, k: &mut Cache, pos: usize, rows: usize) -> Result
 /// 118 GFLOP on the quantized unembed, once per session.
 fn markov_fold(model: &Model, d: &mut Draft) -> Result<()> {
     if d.fold.is_some() {
+        mtp_trace("fold cached", String::new());
         return Ok(());
     }
     let c = &model.cfg;
@@ -3902,8 +3955,10 @@ fn markov_fold(model: &Model, d: &mut Draft) -> Result<()> {
     let mut xh = f32s(rank * h / 2)?;
     let mut xsc = f32s(rank * h.div_ceil(128))?;
     // [rank, vocab] f32, then the bf16 copy the walk reads.
+    mtp_trace("fold gemm", format!("rank {rank} h {h} vocab {vocab}"));
     let fold32 = f32s(rank * vocab)?;
     lin(model, st, &mut xr, &mut xh, &mut xsc, &fold32, &xt, &w.unembed, rank)?;
+    mtp_trace("fold gemm done", String::new());
     let fold = DeviceBuffer::alloc(rank * vocab * 2)?;
     model.k.get("inkling2_to_bf16").launch(
         ((rank * vocab).div_ceil(256) as u32, 1, 1),
@@ -3964,6 +4019,13 @@ fn draft_dump(dir: &str, name: &str, st: &Stream, buf: &DeviceBuffer, n: usize, 
 /// The drafts of the block that follows `anchor`: the block's rows are the anchor token's embedding and `mask_embed`
 /// for the proposals, the context is the draft cache, and the head's base logits are the target's `unembed` on the
 /// proposal rows. `n` of them at most (`DRAFT_ROWS - 1`).
+/// A stage of the draft path on stderr, when `MALLEUS_MTP_TRACE` is set: one line a stage, so a crash tells where.
+fn mtp_trace(what: &str, detail: String) {
+    if std::env::var_os("MALLEUS_MTP_TRACE").is_some() {
+        eprintln!("mtp: {what} {detail}");
+    }
+}
+
 pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<Vec<u32>> {
     let c = &model.cfg;
     let i = c.inkling2.as_ref().context("no inkling2 config")?;
@@ -3990,9 +4052,16 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
     let rope_mode = knob("MALLEUS_MTP_ROPE", 0) as i32;
     let pos_mode = knob("MALLEUS_MTP_POS", 0);
     let logit_rows = knob("MALLEUS_MTP_LOGITS", 0);
-    let emb_norm = knob("MALLEUS_MTP_EMB", 0);
+    let emb_norm = knob("MALLEUS_MTP_EMB", 1);
     let anchor_pos = (d.base_pos + base - 1) as i32 + pos_mode as i32;
     let scale = 1.0 / (hd as f32).sqrt();
+    mtp_trace(
+        "draft start",
+        format!(
+            "anchor {anchor} n {n} rows {rows} base {base} len {} rows_max {} feats_rows {feat_rows}",
+            d.len, d.rows
+        ),
+    );
     // Row 0 is the anchor token, at the anchor's own position; the proposals are the mask row, one position each.
     let x = f32s(rows * h)?;
     let idb = DeviceBuffer::from_slice(&[anchor as i32])?;
@@ -4003,6 +4072,7 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
         st,
         &[(&x).into(), (&w.embed).into(), (&idb).into(), h.into()],
     )?;
+    let t_start = std::time::Instant::now();
     let anchor_row = knob("MALLEUS_MTP_ANCHOR", 0) == 0;
     for r in if anchor_row { 1 } else { 0 }..rows {
         model.k.get("inkling2_bf16_rows").launch(
@@ -4019,6 +4089,10 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
             ],
         )?;
     }
+    mtp_trace(
+        "stage embed",
+        format!("{:.2} ms", t_start.elapsed().as_secs_f64() * 1e3),
+    );
     let pv: Vec<i32> = (0..rows).map(|r| anchor_pos + r as i32).collect();
     let pbuf = DeviceBuffer::from_slice(&pv)?;
     let cur = f32s(rows * h)?;
@@ -4045,18 +4119,25 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
     let mut xsc = f32s(rows * kmax.div_ceil(128))?;
     for s in 0..g.layers {
         let l = &m.layers[s];
+        mtp_trace("block layer", format!("{s}"));
         if let Ok(dir) = std::env::var("MALLEUS_MTP_DUMP") {
             draft_dump(&dir, &format!("layer_in{s}"), st, &cur, rows, h)?;
         }
+        mtp_trace("l rms", format!("{s}"));
         rms(model, st, &normed, &cur, &l.input_norm, rows, h, g.eps)?;
         if let Ok(dir) = std::env::var("MALLEUS_MTP_DUMP") {
             draft_dump(&dir, &format!("layer_xn{s}"), st, &normed, rows, h)?;
         }
+        mtp_trace("l q", format!("{s}"));
         lin(model, st, &mut xr, &mut xh, &mut xsc, &q, &normed, &l.q, rows)?;
+        mtp_trace("l k", format!("{s}"));
         lin(model, st, &mut xr, &mut xh, &mut xsc, &kb, &normed, &l.k, rows)?;
+        mtp_trace("l v", format!("{s}"));
         lin(model, st, &mut xr, &mut xh, &mut xsc, &vb, &normed, &l.v, rows)?;
+        mtp_trace("l qnorm", format!("{s}"));
         rms(model, st, &q, &q, &l.q_norm, rows * heads, hd, g.eps)?;
         rms(model, st, &kb, &kb, &l.k_norm, rows * nkv, hd, g.eps)?;
+        mtp_trace("l rope", format!("{s}"));
         for (dst, src, nh) in [(&q, &q, heads), (&kb, &kb, nkv)] {
             let _ = dst;
             model.k.get("inkling2_rope_neox").launch(
@@ -4096,8 +4177,10 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
                 ],
             )?;
         }
+        mtp_trace("l kv_store", format!("{s}"));
         let local = g.local.contains(&s);
         for r in 0..rows {
+            mtp_trace("l attn row", format!("{s} {r}"));
             let all = base + r + 1;
             let (k0, nk) = if local && all > g.window {
                 (all - g.window, g.window)
@@ -4124,6 +4207,9 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
                     heads.into(),
                     nkv.into(),
                     hd.into(),
+                    // No ring (a linear cache for the block) and no bias tile (`extent` unused when `bias` is
+                    // null): the two ints the one-token kernel wants before the scale.
+                    0i32.into(),
                     0i32.into(),
                     scale.into(),
                 ],
@@ -4135,14 +4221,17 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
             draft_dump(&dir, &format!("blk_k{s}"), st, &kb, rows, kvd)?;
             draft_dump(&dir, &format!("blk_v{s}"), st, &vb, rows, kvd)?;
         }
+        mtp_trace("l o", format!("{s}"));
         lin(model, st, &mut xr, &mut xh, &mut xsc, &proj, &attn, &l.o, rows)?;
         if let Ok(dir) = std::env::var("MALLEUS_MTP_DUMP") {
             draft_dump(&dir, &format!("blk_o{s}"), st, &proj, rows, h)?;
         }
         add(model, st, &cur, &proj, rows * h)?;
         rms(model, st, &normed, &cur, &l.post_attention_norm, rows, h, g.eps)?;
+        mtp_trace("l gate", format!("{s}"));
         lin(model, st, &mut xr, &mut xh, &mut xsc, &act, &normed, &l.gate, rows)?;
         lin(model, st, &mut xr, &mut xh, &mut xsc, &up, &normed, &l.up, rows)?;
+        mtp_trace("l silu", format!("{s}"));
         model.ew(
             st,
             "silu_mul",
@@ -4150,6 +4239,7 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
             &[(&act).into(), (&act).into(), (&up).into(), (rows * inter).into()],
         )?;
         lin(model, st, &mut xr, &mut xh, &mut xsc, &proj, &act, &l.down, rows)?;
+        mtp_trace("l down done", format!("{s}"));
         add(model, st, &cur, &proj, rows * h)?;
         if let Ok(dir) = std::env::var("MALLEUS_MTP_DUMP") {
             draft_dump(&dir, &format!("block_h{s}"), st, &cur, rows, h)?;
@@ -4157,6 +4247,10 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
             draft_dump(&dir, &format!("ctx_v{s}"), st, &vb, rows, kvd)?;
         }
     }
+    mtp_trace(
+        "stage blocks",
+        format!("{:.2} ms", t_start.elapsed().as_secs_f64() * 1e3),
+    );
     rms(model, st, &normed, &cur, &m.norm, rows, h, g.eps)?;
     if let Ok(dir) = std::env::var("MALLEUS_MTP_DUMP") {
         draft_dump(&dir, "normed", st, &normed, rows, h)?;
@@ -4164,8 +4258,14 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
     let r0 = if logit_rows == 0 && anchor_row { 1 } else { 0 };
     let head_in = f32s(n * h)?;
     head_in.copy_from_shared(0, &normed, r0 * h * 4, n * h * 4, st)?;
+    mtp_trace("logits", format!("{n} rows x {} vocab", c.vocab));
     let logits = f32s(n * c.vocab)?;
     lin(model, st, &mut xr, &mut xh, &mut xsc, &logits, &head_in, &w.unembed, n)?;
+    st.synchronize()?;
+    mtp_trace(
+        "stage logits",
+        format!("{:.2} ms", t_start.elapsed().as_secs_f64() * 1e3),
+    );
 
     // The Markov half: the anchor's own mixture (`alpha[-1]` with `markov_head.dflare_norm`) is the walk's context,
     // and the walk runs over the rows in order because a row's bias conditions on the token before it — the anchor
@@ -4202,7 +4302,6 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
     }
     let rank = g.markov_rank;
     let hid_mode = knob("MALLEUS_MTP_HID", 0);
-    let prev_mode = knob("MALLEUS_MTP_PREV", 0);
     let frnn = f32s(h)?;
     let alpha_m = DeviceBuffer::from_slice(&m.alpha[12..16])?;
     let arow = (feat_rows.max(1) - 1) as i32;
@@ -4226,6 +4325,8 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
     // The walk starts from a zero state for every block (`markov_head.init_state`).
     d.state.memset(0, st)?;
     markov_fold(model, d)?;
+    st.synchronize()?;
+    mtp_trace("stage fold", format!("{:.2} ms", t_start.elapsed().as_secs_f64() * 1e3));
     let (fold, fbias) = d.fold.as_ref().context("markov fold")?;
     let walk = f32s(rank + rank + h + h)?;
     if let Ok(dir) = std::env::var("MALLEUS_MTP_DUMP") {
@@ -4238,11 +4339,18 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
         walk.copy_from_shared((2 * rank + h) * 4, &frnn, 0, h * 4, st)?;
     }
     let markov = knob("MALLEUS_MTP_MARKOV", 1) == 1;
+    // `MALLEUS_MTP_PREV=1` names every `markov_w1` row from the anchor (the arm that measured worse, kept as a knob).
+    let host_prev = knob("MALLEUS_MTP_PREV", 0) == 1 || !markov;
     let mut drafts: Vec<u32> = Vec::with_capacity(n);
-    let mut prev = anchor;
+    let prev = anchor;
+    // The chain starts from the anchor, and row 0 reads it from the device like every other row: one host write here
+    // instead of a round trip a row.
+    if !host_prev {
+        d.ids.upload(&[anchor as i32])?;
+    }
     for r in 0..n {
+        mtp_trace("walk row", format!("{r}"));
         if !markov {
-            let out = DeviceBuffer::alloc(4)?;
             let row = Arg::U64(logits.addr() + (r * c.vocab * 4) as u64);
             model.k.get("inkling2_softcap").launch(
                 (c.vocab.div_ceil(256) as u32, 1, 1),
@@ -4256,29 +4364,44 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
                 (1024, 1, 1),
                 0,
                 st,
-                &[(&out).into(), row, c.vocab.into()],
+                &[Arg::U64(d.ids.addr() + (r * 4) as u64), row, c.vocab.into()],
             )?;
-            st.synchronize()?;
-            let got: Vec<i32> = out.download(1)?;
-            prev = got[0] as u32;
-            drafts.push(prev);
             continue;
         }
         // [state | markov_w1[prev] | hidden | f_rnn]
         walk.copy_from_shared(0, &d.state, 0, rank * 4, st)?;
-        model.k.get("inkling2_bf16_rows").launch(
-            (rank.div_ceil(256) as u32, 1, 1),
-            (256, 1, 1),
-            0,
-            st,
-            &[
-                (&walk).into(),
-                (&m.markov.w1).into(),
-                ((prev as usize * rank) as i32).into(),
-                (rank as i32).into(),
-                rank.into(),
-            ],
-        )?;
+        if host_prev {
+            model.k.get("inkling2_bf16_rows").launch(
+                (rank.div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    (&walk).into(),
+                    (&m.markov.w1).into(),
+                    ((prev as usize * rank) as i32).into(),
+                    (rank as i32).into(),
+                    rank.into(),
+                ],
+            )?;
+        } else {
+            // The row this one chains from is the slot before it: written by the previous argmax, read here on the
+            // device.
+            model.k.get("inkling2_bf16_row_pick").launch(
+                (rank.div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    (&walk).into(),
+                    (&m.markov.w1).into(),
+                    Arg::U64(d.ids.addr() + (r * 4) as u64),
+                    (rank as i32).into(),
+                    (rank as i32).into(),
+                    rank.into(),
+                ],
+            )?;
+        }
         let hid = if hid_mode == 1 { &cur } else { &normed };
         walk.copy_from_shared(2 * rank * 4, hid, (r0 + r) * h * 4, h * 4, st)?;
         if let Ok(dir) = std::env::var("MALLEUS_MTP_DUMP") {
@@ -4325,16 +4448,23 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
             st,
             &[row, row, c.vocab.into(), i.logit_softcap.into()],
         )?;
-        let out = DeviceBuffer::alloc(4)?;
-        model
-            .k
-            .get("logits_argmax")
-            .launch((1, 1, 1), (1024, 1, 1), 0, st, &[(&out).into(), row, c.vocab.into()])?;
-        st.synchronize()?;
-        let got: Vec<i32> = out.download(1)?;
-        prev = if prev_mode == 1 { anchor } else { got[0] as u32 };
-        drafts.push(prev);
+        model.k.get("logits_argmax").launch(
+            (1, 1, 1),
+            (1024, 1, 1),
+            0,
+            st,
+            &[Arg::U64(d.ids.addr() + ((r + 1) * 4) as u64), row, c.vocab.into()],
+        )?;
     }
+    // One wait for the whole block, and one copy back: the ids sit in slots 1..=n of the ring, slot 0 holding the
+    // anchor the chain started from.
+    st.synchronize()?;
+    let got: Vec<i32> = d.ids.download(n + 1)?;
+    drafts.extend(got[1..=n].iter().map(|v| *v as u32));
+    mtp_trace(
+        "stage walk",
+        format!("{:.2} ms total", t_start.elapsed().as_secs_f64() * 1e3),
+    );
     Ok(drafts)
 }
 

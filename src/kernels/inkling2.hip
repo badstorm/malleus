@@ -935,6 +935,17 @@ extern "C" __global__ void __launch_bounds__(256) inkling2_rope_neox(float* x, c
     p[k] = x1 * c + x0 * s;
 }
 
+// One row of bf16 weights chosen by an index that lives on the **device**: `out[doff + i] = src[id * stride + i]`, with
+// `id` the previous row's argmax. The Markov walk chains row to row, so the index is only known once the row before it
+// has been reduced; reading it here keeps the chain on the device, where a host round trip per row was a large part of
+// what a draft cost.
+extern "C" __global__ void __launch_bounds__(256) inkling2_bf16_row_pick(float* out, const ik_bf16* src,
+                                                                       const int* pick, int stride, int doff,
+                                                                       int n) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (i < (long long)n) out[doff + i] = ik_bf2f(src[(size_t)(*pick) * stride + i]);
+}
+
 // `n` bf16 values copied out as f32 at `out[off + i]`: the head's `mask_embed` row, which the block writes into
 // every one of its proposals.
 extern "C" __global__ void __launch_bounds__(256) inkling2_bf16_rows(float* out, const ik_bf16* src, int soff,
