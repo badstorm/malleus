@@ -11,15 +11,19 @@ use crate::qwen4exp::{Hc, NgramTable, load_hc};
 use crate::session::*;
 use crate::upload::Uploader;
 use crate::weights::*;
+use std::collections::HashMap;
 
-/// `MALLEUS_D16`: 2 (default) runs the wide dense shapes of `d16_slices` on the 16-row GEMM, 1 keeps only the two
-/// hyper-connection mixers on it, 0 leaves every projection on the GEMV. The two non-default values are the arms
-/// of the served A/B of issue #186 (+2.4 % of decode for 2 against 0).
+/// `MALLEUS_D16`: 4 runs the whole table `d16_slices` documents on the 16-row GEMM, 3 (default) stops before
+/// DeltaNet's merged tensor, 2 is the table of #186 (the mixers and the merged attention tensor), 1 keeps only the
+/// mixers, 0 leaves every projection on the GEMV. The non-default values are the arms of the served A/B of issues
+/// #186 and #193.
 fn d16_mode() -> u8 {
     match std::env::var("MALLEUS_D16").unwrap_or_default().as_str() {
         "0" | "off" => 0,
         "1" | "mix" => 1,
-        _ => 2,
+        "2" | "merged" => 2,
+        "4" | "all" => 4,
+        _ => 3,
     }
 }
 
@@ -46,9 +50,12 @@ pub struct Model {
     /// Split-K partials of the 16-row dense GEMM (`gemm_mls4_d16`), sized for `D16_PART_BYTES`: the split shapes
     /// write their [T, N] partial here and `..._reduce` adds them in slice order.
     pub(crate) d16p: DeviceBuffer,
+    /// The repacked copies of the dense matrices the LDS-staged 16-row GEMM reads (`repack_mls4_d16`), built once
+    /// per tensor on the first decode step that uses it and keyed by the matrix's device address and K.
+    pub(crate) d16q: std::sync::Mutex<HashMap<(u64, usize), DeviceBuffer>>,
     /// Which shapes take the 16-row dense GEMM (`MALLEUS_D16`): 0 off (every projection on the GEMV), 1 the two
-    /// hyper-connection mixers only, 2 (default) the whole table `d16_slices` documents. The non-default values are
-    /// the arms of the served A/B of issue #186.
+    /// hyper-connection mixers, 2 adds the merged attention tensor (the table of #186), 3 (default) adds `o_proj`,
+    /// 4 adds DeltaNet's merged tensor. The non-default values are the arms of the served A/B of #186 and #193.
     pub(crate) d16: u8,
     /// Inverse RoPE frequencies blended by YaRN (`MALLEUS_ROPE_YARN` > 1): `rot_dim / 2` fp32, or None for the plain
     /// `1 / theta^(2j/rot)` the kernels compute inline. The blend depends on the wavelength of every index, so it is
@@ -461,6 +468,7 @@ impl Model {
             draft_map,
             signs,
             d16p: DeviceBuffer::zeroed(D16_PART_BYTES)?,
+            d16q: std::sync::Mutex::new(HashMap::new()),
             d16: d16_mode(),
             scratch_cache: std::sync::Mutex::new(None),
             stream: Stream::new()?,
@@ -518,6 +526,7 @@ impl Model {
             draft_map: None,
             signs: DeviceBuffer::from_slice(&malleus_gguf::quant::hadamard_signs(hadamard_seed))?,
             d16p: DeviceBuffer::zeroed(D16_PART_BYTES)?,
+            d16q: std::sync::Mutex::new(HashMap::new()),
             d16: d16_mode(),
             scratch_cache: std::sync::Mutex::new(None),
             stream: Stream::new()?,
@@ -651,6 +660,7 @@ impl Model {
             draft_map: None,
             signs: DeviceBuffer::from_slice(&malleus_gguf::quant::hadamard_signs(opts.hadamard_seed))?,
             d16p: DeviceBuffer::zeroed(D16_PART_BYTES)?,
+            d16q: std::sync::Mutex::new(HashMap::new()),
             d16: d16_mode(),
             scratch_cache: std::sync::Mutex::new(None),
             stream: Stream::new()?,
@@ -1269,18 +1279,23 @@ impl Model {
     /// distribution (2..6 rows): the two hyper-connection mixers win at every t >= 2; the merged attention only from
     /// five rows up but enough to pay for itself on the served path. DeltaNet's merged 16384x2560,
     /// `o_proj`/`out_proj` 2560x6144, `shared_down` 2560x640 and the narrow 512/640 stay on the GEMV.
-    pub(crate) fn d16_slices(&self, n: usize, k: usize) -> Option<usize> {
+    pub(crate) fn d16_slices(&self, n: usize, k: usize) -> Option<(usize, bool)> {
         if self.d16 == 0 {
             return None;
         }
         match (n, k) {
             // The two hyper-connection mixers: clear winners, both, at every t >= 2 (the 384-wide one needs the
             // split: three column tiles alone leave the CUs idle); +1.9 % of decode on the served A/B.
-            (384, 10240) => Some(8),
-            (10240, 384) => Some(1),
-            // The merged attention tensor (q, k, v and the indexer, 13952 columns): ~7 us a launch weighted by the
-            // verify width, only from five rows up, and worth +0.5 % of decode on the served A/B over the mixers.
-            (13952, 2560) if self.d16 >= 2 => Some(1),
+            (384, 10240) => Some((8, false)),
+            (10240, 384) => Some((1, false)),
+            // `o_proj` and the DeltaNet `out_proj` (the same 2560x6144): 84 -> 54 us at six rows with the LDS-staged
+            // variant and the repacked weights, a win at every t >= 2.
+            (2560, 6144) if self.d16 >= 3 => Some((5, true)),
+            // The merged attention tensor (q, k, v and the indexer, 13952 columns): ~15 us a launch weighted by the
+            // verify width, from five rows up. DeltaNet's merged 16384 wins the same 21 % at six rows but costs
+            // 0.6 points of `golden --decode` argmax, so it stays behind `MALLEUS_D16=4`.
+            (13952, 2560) if self.d16 >= 2 => Some((1, false)),
+            (16384, 2560) if self.d16 >= 4 => Some((1, false)),
             _ => None,
         }
     }
@@ -1413,7 +1428,7 @@ impl Model {
         if let Weights::Mls4 { q, sc } = &w.w
             && t <= GEMV_MAX_T
             && matches!(act, Act::X(_) | Act::Same(_) | Act::SiluMul(..))
-            && let Some(slices) = self.d16_slices(w.n, w.k)
+            && let Some((slices, staged)) = self.d16_slices(w.n, w.k)
         {
             ensure!(
                 slices == 1 || slices * t * w.n * 4 <= self.d16p.len(),
@@ -1421,12 +1436,37 @@ impl Model {
                 w.n,
                 w.k
             );
-            let step = w.k.div_ceil(slices).div_ceil(64) * 64;
+            let step = w.k.div_ceil(slices).div_ceil(128) * 128;
             let rot = [xh.into(), x.into(), (&self.signs).into(), w.k.into()];
             self.k
-                .get("hadamard128_h")
+                .get("hadamard128_hp")
                 .launch((chunks, 1, 1), (128, 1, 1), 0, s, &rot)?;
             let grid = (w.n.div_ceil(128) as u32, slices as u32, 1);
+            // The staged variant reads the matrix repacked into the fragment order, built once and kept.
+            let mut repacked = if staged {
+                Some(self.d16q.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
+            let q16 = match repacked.as_mut() {
+                Some(map) => match map.entry((q.addr(), w.k)) {
+                    std::collections::hash_map::Entry::Occupied(e) => Some(&*e.into_mut()),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let buf = DeviceBuffer::zeroed(q.len())?;
+                        let total = (w.n * (w.k / 32)) as u32;
+                        let grid = (total.div_ceil(256).min(4096), 1, 1);
+                        self.k.get("repack_mls4_d16").launch(
+                            grid,
+                            (256, 1, 1),
+                            0,
+                            s,
+                            &[(&buf).into(), q.into(), w.n.into(), w.k.into()],
+                        )?;
+                        Some(&*e.insert(buf))
+                    }
+                },
+                None => None,
+            };
             let args = [
                 out.into(),
                 Arg::U64(0),
@@ -1436,7 +1476,7 @@ impl Model {
                 0i32.into(),
                 0i32.into(),
                 xh.into(),
-                q.into(),
+                q16.map_or_else(|| q.into(), |b| b.into()),
                 sc.into(),
                 t.into(),
                 w.n.into(),
@@ -1445,7 +1485,9 @@ impl Model {
                 step.into(),
                 if slices > 1 { (&self.d16p).into() } else { Arg::U64(0) },
             ];
-            self.k.get("gemm_mls4_d16").launch(grid, (256, 1, 1), 0, s, &args)?;
+            let name = if staged { "gemm_mls4_d16s" } else { "gemm_mls4_d16" };
+            self.k.get(name).launch(grid, (256, 1, 1), 0, s, &args)?;
+            drop(repacked);
             if slices > 1 {
                 let grid = ((t * w.n).div_ceil(256) as u32, 1, 1);
                 let args = [
@@ -1741,16 +1783,17 @@ impl Model {
         // serial step and the verify agree bit for bit (#186). The segments are written by the same epilogue.
         // Only a single-slice shape can write the segments directly, so a split merged tensor falls back to the
         // GEMV in both paths (it stays consistent, just slower).
-        if let Some(slices) = self.d16_slices(m.n, m.k)
+        if let Some((slices, staged)) = self.d16_slices(m.n, m.k)
             && slices == 1
+            && !staged
             && t <= GEMV_MAX_T
         {
             let chunks = (t * m.k / 128) as u32;
             let rot = [(&sc.xh).into(), (&sc.hn).into(), (&self.signs).into(), m.k.into()];
             self.k
-                .get("hadamard128_h")
+                .get("hadamard128_hp")
                 .launch((chunks, 1, 1), (128, 1, 1), 0, st, &rot)?;
-            let step = m.k.div_ceil(64) * 64;
+            let step = m.k.div_ceil(128) * 128;
             let grid = (m.n.div_ceil(128) as u32, 1, 1);
             let args = [
                 outs[0].into(),

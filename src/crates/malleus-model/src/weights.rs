@@ -10,9 +10,10 @@ pub(crate) const WMMA_MIN_TOKENS: usize = 8;
 pub const GEMV_MAX_T: usize = 6;
 /// MLA prefill is absorbed and projected in tiles of this many tokens (the qt/lat buffers are sized for it).
 pub(crate) const MLA_PREFILL_TILE: usize = 2048;
-/// Split-K partials of the 16-row dense GEMM (`gemm_mls4_d16`): `GEMV_MAX_T` rows of 1024 columns over 8 slices.
-/// Only the shapes `d16_slices` splits use them; a single-slice shape writes straight to its output.
-pub(crate) const D16_PART_BYTES: usize = 8 * GEMV_MAX_T * 1024 * 4;
+/// Split-K partials of the 16-row dense GEMM (`gemm_mls4_d16`): `GEMV_MAX_T` rows of 2560 columns over 8 slices
+/// (the widest split shape, `o_proj` at five). Only the shapes `d16_slices` splits use them; a single-slice shape
+/// writes straight to its output.
+pub(crate) const D16_PART_BYTES: usize = 8 * GEMV_MAX_T * 2560 * 4;
 
 /// Context length of the fp16 KV cache rows (V is stored transposed, padded so 32-key tiles stay in bounds).
 pub(crate) fn pad128(n: usize) -> usize {

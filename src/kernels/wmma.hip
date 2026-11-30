@@ -42,6 +42,29 @@ extern "C" __global__ void __launch_bounds__(128) hadamard128_h(_Float16* out, c
     out[base + i] = (_Float16)(s[i] * 0.08838834764831845f);
 }
 
+// The same rotation with the output of each 8-half group stored as the (j, j + 4) pairs the 16-row dense GEMM's
+// WMMA fragment wants (`gemm_mls4_d16`), so that kernel loads its activation fragment without a byte permute.
+// Same values, different order: the prefill (`gemm_wmma`) keeps the natural order of `hadamard128_h`.
+extern "C" __global__ void __launch_bounds__(128) hadamard128_hp(_Float16* out, const float* x, const int8_t* signs,
+                                                                int K) {
+    __shared__ float s[128];
+    const size_t base = (size_t)blockIdx.x * 128;
+    const int i = threadIdx.x;
+    s[i] = x[base + i] * (float)signs[i];
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1) {
+        const int j = i ^ h;
+        const float a = s[i], b = s[j];
+        __syncthreads();
+        s[i] = (i & h) ? b - a : a + b;
+        __syncthreads();
+    }
+    // Within the group of 8 halves: value q (< 4) goes to position 2q, value q >= 4 to position 2(q - 4) + 1,
+    // i.e. the stored order is 0, 4, 1, 5, 2, 6, 3, 7.
+    const int g = (i >> 3) << 3, q = i & 7;
+    out[base + g + (((q & 3) << 1) | (q >> 2))] = (_Float16)(s[i] * 0.08838834764831845f);
+}
+
 #define BN 128
 #define BK 64
 #define LDS_STRIDE 72
