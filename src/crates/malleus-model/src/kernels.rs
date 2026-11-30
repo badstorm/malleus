@@ -29,6 +29,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
         "wmma",
         &[
             "hadamard128_h",
+            "hadamard128_hp",
             "gemm_wmma",
             "gemm_wmma_m64",
             "gemm_wmma_m32",
@@ -172,7 +173,9 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "gemv_mls4_m5",
             "gemv_mls4_m6",
             "gemm_mls4_d16",
+            "gemm_mls4_d16s",
             "gemm_mls4_d16_reduce",
+            "repack_mls4_d16",
             "gemv_mls8",
             "gemv_mls8_t2",
             "gemv_mls8_t3",

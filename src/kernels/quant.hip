@@ -829,13 +829,19 @@ MOE_GRP_KERNELS(, 6)
 // MLS4 weights (int4 nibbles, one fp16 scale per 128-wide K group) against fp16 activations, f32 accumulation.
 // A 256-thread block holds one 16-row tile of tokens: 8 waves, each a 16x16 output tile, so the block covers
 // 16 tokens x 128 columns. Every weight is read and dequantized once, straight into the B fragment registers, and
-// the activation fragment comes from the (cached) fp16 input: no shared memory and no barrier in the K loop.
+// the activation fragment comes from the fp16 input, which `hadamard128_hp` already wrote in the fragment order, so
+// no permute is needed in the K loop. Two variants: `gemm_mls4_d16` reads the activations per warp (three quarters
+// of the shapes, where the block is wide in n and K per block is short) and `gemm_mls4_d16s` stages the 16 x 128
+// block in shared memory once (the long-K shapes, `o_proj`); the staged one reads weights repacked into the
+// fragment order (`repack_mls4_d16`), so each warp load is 256 contiguous bytes instead of 16 scattered sectors.
 //
 // The 16 rows are the whole token tile at every t <= 16, and the hardware accumulates each output row on its own:
 // a row computed alone and the same row inside a six-row tile do the same multiplications in the same order. That
 // is what makes a wider verify bit-identical to the serial step. K is split in `slices` contiguous ranges chosen
 // by (n, k), never by t, and `..._reduce` adds them in slice order (0..slices-1) for every row.
-#define D16_BK 64
+#define D16_BK 128
+// Halves per staged activation row, padded so the 16 lanes that read it hit different banks.
+#define D16_ASTRIDE 136
 
 typedef _Float16 d16h16 __attribute__((ext_vector_type(16)));
 typedef float d16f8 __attribute__((ext_vector_type(8)));
@@ -849,33 +855,55 @@ union D16H {
 // Segmented outputs (o1 != nullptr): columns [0, b1) to out, [b1, b2) to o1, [b2, b3) to o2, [b3, N) to o3,
 // each [T, rows of the segment] -- the same contract as `gemv_mls4_m*`, for the merged projections.
 // partials != nullptr: this is slice blockIdx.y of `slices`, and it writes its [T, N] partial instead of the output.
-extern "C" __global__ void __launch_bounds__(256) gemm_mls4_d16(float* out, float* o1, float* o2, float* o3, int b1,
-                                                               int b2, int b3, const _Float16* xh, const uint8_t* q,
-                                                               const __half* sc, int T, int N, int K, int accumulate,
-                                                               int kstep, float* partials) {
+// STAGE: the 16 x 128 activation block of the chunk is staged in LDS once for the block (worth it when K per block
+// is long, as on `o_proj`), and the weights come from the repacked copy (`repack_mls4_d16`). Without it the
+// activations are read per warp from the cached fp16 input and the weights from the MLS4 matrix itself.
+template <bool STAGE>
+__device__ __forceinline__ void d16_core(float* out, float* o1, float* o2, float* o3, int b1, int b2, int b3,
+                                         const _Float16* xh, const uint8_t* q, const __half* sc, int T, int N, int K,
+                                         int accumulate, int kstep, float* partials) {
     const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
     const int row = lane % 16;
     const int n0 = blockIdx.x * 128;
     const int col0 = n0 + wave * 16;
     const int nn = col0 + row;
     const int nw = nn < N ? nn : N - 1;
+    const int nt = n0 / 16 + wave;  // the warp's 16-row tile, when the weights are repacked
     const int G = K / 128;
     const int kb = (int)blockIdx.y * kstep, ke = kb + kstep < K ? kb + kstep : K;
     d16f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
     const __half2 bias = {(_Float16)1032.f, (_Float16)1032.f};
+    __shared__ __attribute__((aligned(16))) _Float16 xs[16][D16_ASTRIDE];
     for (int kc = kb; kc < ke; kc += D16_BK) {
-        // One 32-byte read per lane covers all 64 K of the chunk -- a full sector -- and the activation fragment
-        // comes straight from the (cached) fp16 input: no LDS and no barrier, so the warps overlap loads with ALU.
-        const uint4* wp = (const uint4*)(q + (size_t)nw * (K / 2) + kc / 2);
-        const uint4 v0 = wp[0], v1 = wp[1];
-        // One group scale covers all 64 K of the chunk: read it once, not once per 16-K step (a scattered
-        // two-byte read per step cost more L1 sectors than the weights themselves).
-        const float sf = __half2float(sc[(size_t)nw * G + kc / 128]);
-        const __half2 s2 = {(__half)sf, (__half)sf};
+        if constexpr (STAGE) {
+            __syncthreads();
+            const int r = tid >> 4, part = tid & 15, koff = kc + part * 8;
+            uint4 v = {0u, 0u, 0u, 0u};
+            if (r < T && koff + 8 <= K) v = *(const uint4*)(xh + (size_t)r * K + koff);
+            *(uint4*)&xs[r][part * 8] = v;
+            __syncthreads();
+        }
+        // The 128 K of the chunk: four 16-byte reads a lane. Repacked, each is 256 contiguous bytes across the
+        // warp (the 16 rows of the tile, the same 32-K chunk of each); otherwise 32 bytes a lane of its own row.
+        uint4 wv[4];
+        if constexpr (STAGE) {
+            const uint4* wp = (const uint4*)(q + ((((size_t)nt * (K / 32) + kc / 32) * 16 + row) * 16));
+            wv[0] = wp[0];
+            wv[1] = wp[16];
+            wv[2] = wp[32];
+            wv[3] = wp[48];
+        } else {
+            const uint4* wp = (const uint4*)(q + (size_t)nw * (K / 2) + kc / 2);
 #pragma unroll
-        for (int sq = 0; sq < 4; ++sq) {
+            for (int i = 0; i < 4; ++i) wv[i] = wp[i];
+        }
+#pragma unroll
+        for (int sq = 0; sq < D16_BK / 16; ++sq) {
             const int kg = kc + sq * 16;
-            const uint4 vv = sq < 2 ? v0 : v1;
+            // Two group scales cover the 128 K of the chunk; read each once.
+            const __half2 s2 = {(__half)__half2float(sc[(size_t)nw * G + (kc >> 7) + (sq >> 3)]),
+                                (__half)__half2float(sc[(size_t)nw * G + (kc >> 7) + (sq >> 3)])};
+            const uint4 vv = wv[sq >> 1];
             const uint32_t w[2] = {((sq & 1) ? vv.z : vv.x) ^ 0x88888888u, ((sq & 1) ? vv.w : vv.y) ^ 0x88888888u};
             D16H bf;
 #pragma unroll
@@ -886,26 +914,21 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mls4_d16(float* out, floa
                     const __half2 h = __builtin_bit_cast(__half2, bits) - bias;
                     bf.h2[i * 4 + p] = h * s2;
                 }
-            uint4 ax = {0u, 0u, 0u, 0u}, ax2 = {0u, 0u, 0u, 0u};
-            if (row < T) {
-                const uint4* p = (const uint4*)(xh + (size_t)row * K + kg);
-                ax = p[0];
-                ax2 = p[1];
-            }
-            // The weights reach the B fragment as (k, k + 4) pairs, so the activation fragment is written the same
-            // way: two half-words gathered per 32-bit word by a byte permute.
+            // `hadamard128_hp` already stores each 8-half group as the (k, k + 4) pairs of the B fragment, so the
+            // activation fragment is a plain load.
             D16H af;
-            // perm(A, B, sel): the bytes selected by 0..3 come from B, those by 4..7 from A.
-            const uint4 lo = {__builtin_amdgcn_perm(ax.z, ax.x, 0x05040100u),
-                              __builtin_amdgcn_perm(ax.z, ax.x, 0x07060302u),
-                              __builtin_amdgcn_perm(ax.w, ax.y, 0x05040100u),
-                              __builtin_amdgcn_perm(ax.w, ax.y, 0x07060302u)};
-            const uint4 hi = {__builtin_amdgcn_perm(ax2.z, ax2.x, 0x05040100u),
-                              __builtin_amdgcn_perm(ax2.z, ax2.x, 0x07060302u),
-                              __builtin_amdgcn_perm(ax2.w, ax2.y, 0x05040100u),
-                              __builtin_amdgcn_perm(ax2.w, ax2.y, 0x07060302u)};
-            af.u[0] = lo;
-            af.u[1] = hi;
+            if constexpr (STAGE) {
+                const uint4* p = (const uint4*)&xs[row][sq * 16];
+                af.u[0] = p[0];
+                af.u[1] = p[1];
+            } else {
+                af.v = (_Float16)0.f;
+                if (row < T) {
+                    const uint4* p = (const uint4*)(xh + (size_t)row * K + kg);
+                    af.u[0] = p[0];
+                    af.u[1] = p[1];
+                }
+            }
             acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af.v, bf.v, acc);
         }
     }
@@ -928,6 +951,16 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mls4_d16(float* out, floa
     }
 }
 
+#define D16_KERNEL(NAME, STAGE)                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256) NAME(float* out, float* o1, float* o2, float* o3, int b1,        \
+                                                           int b2, int b3, const _Float16* xh, const uint8_t* q,       \
+                                                           const __half* sc, int T, int N, int K, int accumulate,       \
+                                                           int kstep, float* partials) {                               \
+        d16_core<STAGE>(out, o1, o2, o3, b1, b2, b3, xh, q, sc, T, N, K, accumulate, kstep, partials);                \
+    }
+D16_KERNEL(gemm_mls4_d16, false)
+D16_KERNEL(gemm_mls4_d16s, true)
+
 // Sum the partials of `gemm_mls4_d16` in slice order (fixed per shape, so the sum never depends on t).
 extern "C" __global__ void __launch_bounds__(256) gemm_mls4_d16_reduce(float* out, float* o1, float* o2, float* o3,
                                                                       int b1, int b2, int b3, const float* partials,
@@ -945,4 +978,20 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mls4_d16_reduce(float* ou
     else if (col < b3) o = o2 + (size_t)t * (b3 - b2) + col - b2;
     else o = o3 + (size_t)t * (N - b3) + col - b3;
     *o = accumulate ? *o + v : v;
+}
+
+// Repack an MLS4 weight matrix into the B-fragment order of `gemm_mls4_d16`, once at load: each 16-byte chunk of
+// a row (32 K) is stored next to the same chunk of the other 15 rows of its tile, so one warp load reads 256
+// contiguous bytes instead of 16 scattered sectors.
+//   q16[((nt * (K / 32) + c) * 16 + r) * 16 + b] = q[(nt * 16 + r) * (K / 2) + c * 16 + b]
+// `nt` = the 16-row tile, `c` = the 16-byte chunk (32 K) of the row, `r` = the row in the tile.
+extern "C" __global__ void __launch_bounds__(256) repack_mls4_d16(uint8_t* q16, const uint8_t* q, int N, int K) {
+    const int chunks = K / 32;
+    const size_t total = (size_t)(N / 16) * chunks * 16;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < total; i += (size_t)gridDim.x * 256) {
+        const int r = (int)(i & 15), t = (int)(i >> 4);
+        const int c = t % chunks, nt = t / chunks;
+        *(uint4*)(q16 + (((size_t)nt * chunks + c) * 16 + r) * 16) =
+            *(const uint4*)(q + (size_t)(nt * 16 + r) * (K / 2) + (size_t)c * 16);
+    }
 }

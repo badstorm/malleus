@@ -24,6 +24,8 @@ struct Shape {
     const char* name;
     int n, k;
     int merged;
+    /// 1: the LDS-staged variant (`gemm_mls4_d16s`) reading the repacked copy, for the shapes where it pays.
+    int stage = 0;
 };
 
 // Slice count used by the benchmark: enough blocks to fill the CUs, never more partial traffic than ~12.5 % of the
@@ -43,7 +45,7 @@ int main(int argc, char** argv) {
     g_force_slices = argc > 3 ? atoi(argv[3]) : 0;
     Shape shapes[] = {
         {"mix_down", 384, 10240, 0},   {"mix_up", 10240, 384, 0},    {"kv", 512, 2560, 0},
-        {"shared_gate", 640, 2560, 0}, {"o_proj", 2560, 6144, 0},    {"merged_dn", 16384, 2560, 1},
+        {"shared_gate", 640, 2560, 0}, {"o_proj", 2560, 6144, 0, 1}, {"merged_dn", 16384, 2560, 1},
         {"merged_attn", 13952, 2560, 1}, {"q_proj", 12288, 2560, 0}, {"shared_down", 2560, 640, 0},
     };
     const int NS = sizeof(shapes) / sizeof(shapes[0]);
@@ -60,6 +62,10 @@ int main(int argc, char** argv) {
     uint8_t* q;
     CK(hipMalloc(&q, total));
     CK(hipMemset(q, 0x35, total));
+    // The 16-row GEMM reads the repacked copy of each matrix (`repack_mls4_d16`); the bench builds it once per
+    // shape and copy, as the engine does at load.
+    uint8_t* q16;
+    CK(hipMalloc(&q16, total));
     size_t maxq = (size_t)maxn * maxk / 2;
     __half* sc;
     CK(hipMalloc(&sc, (maxq / 64 + 4096) * 2));
@@ -146,13 +152,25 @@ int main(int argc, char** argv) {
         }
     };
     // The new path: rotate to fp16 (as the engine will), then the 16-row GEMM over `slices` K ranges.
+    for (const Shape& sh : shapes) {
+        const size_t bytes = (size_t)sh.n * sh.k / 2;
+        for (int c = 0; c < copies; ++c)
+            hipLaunchKernelGGL(repack_mls4_d16, dim3(1024), dim3(256), 0, 0, q16 + off[&sh - shapes] + c * bytes,
+                               q + off[&sh - shapes] + c * bytes, sh.n, sh.k);
+    }
+    CK(hipGetLastError());
+    CK(hipDeviceSynchronize());
     auto d16 = [&](const Shape& sh, int t, const uint8_t* qq, int slices, bool with_rot) {
-        if (with_rot) hipLaunchKernelGGL(hadamard128_h, dim3(t * sh.k / 128), dim3(128), 0, 0, xh, x, rs, sh.k);
-        const int step = ((sh.k / slices + 63) / 64) * 64;
+        if (with_rot) hipLaunchKernelGGL(hadamard128_hp, dim3(t * sh.k / 128), dim3(128), 0, 0, xh, x, rs, sh.k);
+        const int step = ((sh.k / slices + 127) / 128) * 128;
         const dim3 g((sh.n + 127) / 128, slices);
         const int b1 = sh.merged ? sh.n / 2 : 0, b2 = sh.merged ? sh.n : 0, b3 = b2;
-        hipLaunchKernelGGL(gemm_mls4_d16, g, dim3(256), 0, 0, o, sh.merged ? o : nullptr, nullptr, nullptr, b1, b2,
-                           b3, xh, qq, sc, t, sh.n, sh.k, 0, step, slices > 1 ? opart : nullptr);
+        if (sh.stage)
+            hipLaunchKernelGGL(gemm_mls4_d16s, g, dim3(256), 0, 0, o, sh.merged ? o : nullptr, nullptr, nullptr, b1,
+                               b2, b3, xh, qq, sc, t, sh.n, sh.k, 0, step, slices > 1 ? opart : nullptr);
+        else
+            hipLaunchKernelGGL(gemm_mls4_d16, g, dim3(256), 0, 0, o, sh.merged ? o : nullptr, nullptr, nullptr, b1,
+                               b2, b3, xh, qq, sc, t, sh.n, sh.k, 0, step, slices > 1 ? opart : nullptr);
         if (slices > 1)
             hipLaunchKernelGGL(gemm_mls4_d16_reduce, dim3((t * sh.n + 255) / 256), dim3(256), 0, 0, o,
                                sh.merged ? o : nullptr, nullptr, nullptr, b1, b2, b3, opart, t, sh.n, slices, 0);
@@ -160,13 +178,13 @@ int main(int argc, char** argv) {
 
     // Correctness: the same row through the GEMV and through the new path, then t = 1 against a row inside t = 6.
     {
-        const Shape sh = {"o_proj", 2560, 6144, 0};
+        const Shape sh = {"o_proj", 2560, 6144, 0, 1};
         const int t = 6;
         for (int a = 0; a < t; ++a)
             hipLaunchKernelGGL(hadamard128, dim3(sh.k / 128), dim3(128), 0, 0, xr + (size_t)a * sh.k,
                                x + (size_t)a * sh.k, rs, sh.k);
         hipLaunchKernelGGL(gemv_mls4_l6, dim3((sh.n + 31) / 32), dim3(256), 0, 0, oref, xr, q + off[4], sc, t, sh.n, sh.k, 0, (const int8_t*)nullptr);
-        d16(sh, t, q + off[4], 1, true);
+        d16(sh, t, q16 + off[4], 1, true);
         CK(hipGetLastError());
         CK(hipDeviceSynchronize());
         std::vector<float> a((size_t)t * sh.n), b((size_t)t * sh.n);
@@ -180,20 +198,20 @@ int main(int argc, char** argv) {
         printf("d16 vs gemv l6 (o_proj, t=6): max abs err %.3g (max |ref| %.3g)\n", err, nrm);
     }
     {
-        const Shape sh = {"o_proj", 2560, 6144, 0};
+        const Shape sh = {"o_proj", 2560, 6144, 0, 1};
         float *o1, *o6;
         CK(hipMalloc(&o1, (size_t)sh.n * 4));
         CK(hipMalloc(&o6, (size_t)6 * sh.n * 4));
         const int sl = d16_slices(sh.n, sh.k);
-        const int step = ((sh.k / sl + 63) / 64) * 64;
-        hipLaunchKernelGGL(hadamard128_h, dim3(6 * sh.k / 128), dim3(128), 0, 0, xh, x, rs, sh.k);
+        const int step = ((sh.k / sl + 127) / 128) * 128;
+        hipLaunchKernelGGL(hadamard128_hp, dim3(6 * sh.k / 128), dim3(128), 0, 0, xh, x, rs, sh.k);
         hipLaunchKernelGGL(gemm_mls4_d16, dim3((sh.n + 127) / 128, sl), dim3(256), 0, 0, o1, nullptr, nullptr,
-                           nullptr, 0, 0, 0, xh, q + off[4], sc, 1, sh.n, sh.k, 0, step, sl > 1 ? opart : nullptr);
+                           nullptr, 0, 0, 0, xh, q16 + off[4], sc, 1, sh.n, sh.k, 0, step, sl > 1 ? opart : nullptr);
         if (sl > 1)
             hipLaunchKernelGGL(gemm_mls4_d16_reduce, dim3((sh.n + 255) / 256), dim3(256), 0, 0, o1, nullptr, nullptr,
                                nullptr, 0, 0, 0, opart, 1, sh.n, sl, 0);
         hipLaunchKernelGGL(gemm_mls4_d16, dim3((sh.n + 127) / 128, sl), dim3(256), 0, 0, o6, nullptr, nullptr,
-                           nullptr, 0, 0, 0, xh, q + off[4], sc, 6, sh.n, sh.k, 0, step, sl > 1 ? opart : nullptr);
+                           nullptr, 0, 0, 0, xh, q16 + off[4], sc, 6, sh.n, sh.k, 0, step, sl > 1 ? opart : nullptr);
         if (sl > 1)
             hipLaunchKernelGGL(gemm_mls4_d16_reduce, dim3((6 * sh.n + 255) / 256), dim3(256), 0, 0, o6, nullptr,
                                nullptr, nullptr, 0, 0, 0, opart, 6, sh.n, sl, 0);
@@ -236,12 +254,12 @@ int main(int argc, char** argv) {
                 mg = ms / it;
             }
             {
-                d16(sh, t, q + off[&sh - shapes], sl, true);
+                d16(sh, t, q16 + off[&sh - shapes], sl, true);
                 CK(hipGetLastError());
                 CK(hipDeviceSynchronize());
                 CK(hipEventRecord(e0));
                 for (int i = 0; i < it; ++i)
-                    d16(sh, t, q + off[&sh - shapes] + (size_t)(i % copies) * sh.n * sh.k / 2, sl, true);
+                    d16(sh, t, q16 + off[&sh - shapes] + (size_t)(i % copies) * sh.n * sh.k / 2, sl, true);
                 CK(hipEventRecord(e1));
                 CK(hipEventSynchronize(e1));
                 float ms;
