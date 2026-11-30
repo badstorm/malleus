@@ -12,6 +12,17 @@ use crate::session::*;
 use crate::upload::Uploader;
 use crate::weights::*;
 
+/// `MALLEUS_D16`: 2 (default) runs the wide dense shapes of `d16_slices` on the 16-row GEMM, 1 keeps only the two
+/// hyper-connection mixers on it, 0 leaves every projection on the GEMV. The two non-default values are the arms
+/// of the served A/B of issue #186 (+2.4 % of decode for 2 against 0).
+fn d16_mode() -> u8 {
+    match std::env::var("MALLEUS_D16").unwrap_or_default().as_str() {
+        "0" | "off" => 0,
+        "1" | "mix" => 1,
+        _ => 2,
+    }
+}
+
 pub struct Model {
     pub cfg: Config,
     pub k: Kernels,
@@ -32,6 +43,13 @@ pub struct Model {
     /// Token id of every draft_head row when drafts are scored on a token list (MALLEUS_DRAFT_VOCAB_FILE).
     pub(crate) draft_map: Option<Vec<u32>>,
     pub(crate) signs: DeviceBuffer,
+    /// Split-K partials of the 16-row dense GEMM (`gemm_mls4_d16`), sized for `D16_PART_BYTES`: the split shapes
+    /// write their [T, N] partial here and `..._reduce` adds them in slice order.
+    pub(crate) d16p: DeviceBuffer,
+    /// Which shapes take the 16-row dense GEMM (`MALLEUS_D16`): 0 off (every projection on the GEMV), 1 the two
+    /// hyper-connection mixers only, 2 (default) the whole table `d16_slices` documents. The non-default values are
+    /// the arms of the served A/B of issue #186.
+    pub(crate) d16: u8,
     /// Inverse RoPE frequencies blended by YaRN (`MALLEUS_ROPE_YARN` > 1): `rot_dim / 2` fp32, or None for the plain
     /// `1 / theta^(2j/rot)` the kernels compute inline. The blend depends on the wavelength of every index, so it is
     /// a table rather than a closed form.
@@ -442,6 +460,8 @@ impl Model {
             draft_head,
             draft_map,
             signs,
+            d16p: DeviceBuffer::zeroed(D16_PART_BYTES)?,
+            d16: d16_mode(),
             scratch_cache: std::sync::Mutex::new(None),
             stream: Stream::new()?,
             quant_mode: std::sync::atomic::AtomicU8::new(0),
@@ -497,6 +517,8 @@ impl Model {
             draft_head: None,
             draft_map: None,
             signs: DeviceBuffer::from_slice(&malleus_gguf::quant::hadamard_signs(hadamard_seed))?,
+            d16p: DeviceBuffer::zeroed(D16_PART_BYTES)?,
+            d16: d16_mode(),
             scratch_cache: std::sync::Mutex::new(None),
             stream: Stream::new()?,
             quant_mode: std::sync::atomic::AtomicU8::new(0),
@@ -628,6 +650,8 @@ impl Model {
             draft_head: None,
             draft_map: None,
             signs: DeviceBuffer::from_slice(&malleus_gguf::quant::hadamard_signs(opts.hadamard_seed))?,
+            d16p: DeviceBuffer::zeroed(D16_PART_BYTES)?,
+            d16: d16_mode(),
             scratch_cache: std::sync::Mutex::new(None),
             stream: Stream::new()?,
             quant_mode: std::sync::atomic::AtomicU8::new(0),
@@ -1240,6 +1264,27 @@ impl Model {
         Ok(())
     }
 
+    /// The K split of the 16-row dense GEMM for a projection, chosen by (n, k) alone: `None` keeps the shape on
+    /// the GEMV in both the serial step and the verify. Measured on Flash-Next (#186), weighted by the verify-row
+    /// distribution (2..6 rows): the two hyper-connection mixers win at every t >= 2; the merged attention only from
+    /// five rows up but enough to pay for itself on the served path. DeltaNet's merged 16384x2560,
+    /// `o_proj`/`out_proj` 2560x6144, `shared_down` 2560x640 and the narrow 512/640 stay on the GEMV.
+    pub(crate) fn d16_slices(&self, n: usize, k: usize) -> Option<usize> {
+        if self.d16 == 0 {
+            return None;
+        }
+        match (n, k) {
+            // The two hyper-connection mixers: clear winners, both, at every t >= 2 (the 384-wide one needs the
+            // split: three column tiles alone leave the CUs idle); +1.9 % of decode on the served A/B.
+            (384, 10240) => Some(8),
+            (10240, 384) => Some(1),
+            // The merged attention tensor (q, k, v and the indexer, 13952 columns): ~7 us a launch weighted by the
+            // verify width, only from five rows up, and worth +0.5 % of decode on the served A/B over the mixers.
+            (13952, 2560) if self.d16 >= 2 => Some(1),
+            _ => None,
+        }
+    }
+
     /// Whether `w` runs on the per-row int8 activation path for t tokens.
     pub(crate) fn row8(&self, w: &Linear, t: usize) -> bool {
         self.fused_ok(t) && (w.prefill.is_some() || matches!(w.w, Weights::Mls8 { .. }))
@@ -1363,6 +1408,66 @@ impl Model {
             return Ok(());
         }
         let chunks = (t * w.k / 128) as u32;
+        // A 16-row f16 WMMA GEMM for the wide dense projections at a decode step and in a verify (#186). The shape
+        // chooses it, never t, so the serial step and the verify run the same arithmetic and `spec-exact` holds.
+        if let Weights::Mls4 { q, sc } = &w.w
+            && t <= GEMV_MAX_T
+            && matches!(act, Act::X(_) | Act::Same(_) | Act::SiluMul(..))
+            && let Some(slices) = self.d16_slices(w.n, w.k)
+        {
+            ensure!(
+                slices == 1 || slices * t * w.n * 4 <= self.d16p.len(),
+                "gemm_mls4_d16 partials too small: n={} k={} t={t} slices={slices}",
+                w.n,
+                w.k
+            );
+            let step = w.k.div_ceil(slices).div_ceil(64) * 64;
+            let rot = [xh.into(), x.into(), (&self.signs).into(), w.k.into()];
+            self.k
+                .get("hadamard128_h")
+                .launch((chunks, 1, 1), (128, 1, 1), 0, s, &rot)?;
+            let grid = (w.n.div_ceil(128) as u32, slices as u32, 1);
+            let args = [
+                out.into(),
+                Arg::U64(0),
+                Arg::U64(0),
+                Arg::U64(0),
+                0i32.into(),
+                0i32.into(),
+                0i32.into(),
+                xh.into(),
+                q.into(),
+                sc.into(),
+                t.into(),
+                w.n.into(),
+                w.k.into(),
+                (acc as i32).into(),
+                step.into(),
+                if slices > 1 { (&self.d16p).into() } else { Arg::U64(0) },
+            ];
+            self.k.get("gemm_mls4_d16").launch(grid, (256, 1, 1), 0, s, &args)?;
+            if slices > 1 {
+                let grid = ((t * w.n).div_ceil(256) as u32, 1, 1);
+                let args = [
+                    out.into(),
+                    Arg::U64(0),
+                    Arg::U64(0),
+                    Arg::U64(0),
+                    0i32.into(),
+                    0i32.into(),
+                    0i32.into(),
+                    (&self.d16p).into(),
+                    t.into(),
+                    w.n.into(),
+                    slices.into(),
+                    (acc as i32).into(),
+                ];
+                self.k
+                    .get("gemm_mls4_d16_reduce")
+                    .launch(grid, (256, 1, 1), 0, s, &args)?;
+            }
+            return Ok(());
+        }
         if a8 {
             let (q, sc, w4) = match (&w.w, &w.prefill) {
                 (Weights::Mls4 { q, sc }, _) if t <= self.w4_max_t || a4 || a8g => (q, sc, true),
@@ -1632,6 +1737,43 @@ impl Model {
             "gemv_mls4_m5",
             "gemv_mls4_m6",
         ];
+        // The merged tensor of a wide dense projection goes through the 16-row GEMM, chosen by shape alone so the
+        // serial step and the verify agree bit for bit (#186). The segments are written by the same epilogue.
+        // Only a single-slice shape can write the segments directly, so a split merged tensor falls back to the
+        // GEMV in both paths (it stays consistent, just slower).
+        if let Some(slices) = self.d16_slices(m.n, m.k)
+            && slices == 1
+            && t <= GEMV_MAX_T
+        {
+            let chunks = (t * m.k / 128) as u32;
+            let rot = [(&sc.xh).into(), (&sc.hn).into(), (&self.signs).into(), m.k.into()];
+            self.k
+                .get("hadamard128_h")
+                .launch((chunks, 1, 1), (128, 1, 1), 0, st, &rot)?;
+            let step = m.k.div_ceil(64) * 64;
+            let grid = (m.n.div_ceil(128) as u32, 1, 1);
+            let args = [
+                outs[0].into(),
+                outs[1].into(),
+                outs[2].into(),
+                outs[3].into(),
+                m.bounds[0].into(),
+                m.bounds[1].into(),
+                m.bounds[2].into(),
+                (&sc.xh).into(),
+                (&m.q).into(),
+                (&m.sc).into(),
+                t.into(),
+                m.n.into(),
+                m.k.into(),
+                0i32.into(),
+                step.into(),
+                Arg::U64(0),
+            ];
+            self.k.get("gemm_mls4_d16").launch(grid, (256, 1, 1), 0, st, &args)?;
+            self.quant_mode.store(0, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
         self.k.get(M[t - 1]).launch(
             (m.n.div_ceil(32) as u32, 1, 1),
             (256, 1, 1),
