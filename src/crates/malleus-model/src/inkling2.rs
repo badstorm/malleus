@@ -1538,8 +1538,15 @@ pub const DRAFT_ROWS: usize = crate::weights::GEMV_MAX_T + 1;
 pub const FEAT_ROWS: usize = PREFILL_CHUNK;
 
 /// Tokens a prefill chunk of this model carries: the scheduler feeds the prompt in pieces of this size, and the
-/// sliding cache's ring is sized for one (`window + PREFILL_CHUNK + DRAFT_ROWS + 1`).
+/// sliding cache's ring is sized for one (`window + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1`).
 pub const PREFILL_CHUNK: usize = 512;
+
+/// How far back a prompt snapshot may put a session. A sliding layer's keys live in a ring, so a state saved at the
+/// end of a prompt is only recoverable while the rows it reads are still in it — and what a restore has to skip is the
+/// answer the previous turn generated before the client rewrote it. Eight thousand tokens is more than any answer that
+/// matters and costs about a gigabyte of state (see `slot_shape`); it is the headroom that makes this family's prompt
+/// cache behave like the ones whose keys are not ringed, which was the point of #195.
+pub const REWIND: usize = 8192;
 
 /// Slots the cache of a session holds: one per physical layer, plus one per core layer for each extra pass of the
 /// loop (`loop_passes`).
@@ -1560,12 +1567,13 @@ fn slot_layer(i: &Inkling2Config, n_layers: usize, s: usize) -> usize {
 /// Rows and ring of one slot: `(rows, 0)` for a full-attention layer, which keeps the whole context, and a ring
 /// otherwise. A sliding layer reads at most its window back, so the rest of the cache would never be read again; the
 /// ring holds a whole prefill chunk on top of the window, because a chunk writes all its keys before it attends and a
-/// smaller ring would clobber keys the chunk's own first rows still see.
+/// smaller ring would clobber keys the chunk's own first rows still see, plus [`REWIND`] rows so that a prompt snapshot
+/// taken up to that many tokens back can still be restored.
 fn slot_shape(i: &Inkling2Config, full: bool, ctx: usize) -> (usize, usize) {
     if full {
         return (ctx, 0);
     }
-    let rows = (i.window + PREFILL_CHUNK + DRAFT_ROWS + 1).min(ctx);
+    let rows = (i.window + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1).min(ctx);
     (rows, if rows == ctx { 0 } else { rows })
 }
 
@@ -3096,8 +3104,8 @@ fn run_mm(
         draft_catch_up(model, k, pos)?;
     }
     // A chunk that continues a cache reads the keys of its own earlier rows back from the session's ring, which is
-    // `window + PREFILL_CHUNK + DRAFT_ROWS + 1` rows deep: a longer piece would overwrite keys its own first rows
-    // still read, silently. The scheduler feeds pieces of `PREFILL_CHUNK`; this stops any other caller before the
+    // `window + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1` rows deep: a longer piece would overwrite keys its own first
+    // rows still read, silently. The scheduler feeds pieces of `PREFILL_CHUNK`; this stops any other caller before the
     // cache is corrupted instead of after.
     let ring_depth = PREFILL_CHUNK + DRAFT_ROWS + 1;
     ensure!(
@@ -4671,8 +4679,12 @@ mod tests {
     /// (`ring == 0`) holds the whole context and never constrains a restore.
     #[test]
     fn a_ring_takes_a_restore_only_as_far_back_as_its_headroom() {
-        // The production shape: window 1024, a prefill chunk of 512, the draft rows and one more.
-        let (window, rows) = (1024usize, 1024 + PREFILL_CHUNK + DRAFT_ROWS + 1);
+        // The production shape: window 1024, the rewind headroom, a prefill chunk and the draft rows.
+        let (window, rows) = (1024usize, 1024 + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1);
+        assert!(
+            ring_holds(rows, rows, window, REWIND),
+            "an answer of exactly the headroom fits"
+        );
         assert!(
             ring_holds(0, 262_144, window, usize::MAX / 2),
             "a full slot constrains nothing"
@@ -4686,7 +4698,10 @@ mod tests {
             !ring_holds(rows, rows, window, rows - window + 1),
             "one row deeper, the ring lost a row it reads"
         );
-        assert!(!ring_holds(rows, rows, window, 4096), "a long answer is not restorable");
+        assert!(
+            !ring_holds(rows, rows, window, 65_536),
+            "an answer far beyond the headroom is not restorable"
+        );
     }
 
     /// The map against the real file: `MALLEUS_INKLING2_FILE=/path/to/Inkling-2-Mini-mls4.malleus
@@ -4736,7 +4751,8 @@ mod tests {
             (0..5).map(|s| slot_layer(i, c.n_layers, s)).collect::<Vec<_>>(),
             [0, 1, 2, 1, 2]
         );
-        // A sliding slot is a ring of window + PREFILL_CHUNK + DRAFT_ROWS + 1 rows, a full one the whole context; a
+        // A sliding slot is a ring of window + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1 rows, a full one the whole
+        // context; a
         // context shorter than the ring makes the ring the whole context, and then it is not a ring at all.
         let ring = 4 + PREFILL_CHUNK + DRAFT_ROWS + 1;
         assert_eq!(slot_shape(i, false, 1024), (ring, ring));
