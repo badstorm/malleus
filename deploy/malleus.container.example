@@ -1,90 +1,122 @@
-# Podman quadlet for Malleus: copy to /etc/containers/systemd/malleus.container (mode 600, it holds the API key),
-# adjust the values marked below, then `systemctl daemon-reload && systemctl start malleus`.
+# Podman quadlet for Malleus.
+#
+# Copy to /etc/containers/systemd/malleus.container (rootless: ~/.config/containers/systemd/), mode 600 because it
+# holds the API key. Adjust the values, then `systemctl daemon-reload && systemctl start malleus`.
+#
+# Inside the container the CLI is on the PATH: `podman exec malleus malleus list`.
+
 [Unit]
 Description=Malleus inference server
 After=network-online.target
 
+
 [Container]
 Image=localhost/malleus:latest
 ContainerName=malleus
-# A network with Internal=true keeps the container without egress; only the API port is published.
+
+# Internal=true network: no egress, only the API port is published.
 Network=internal.network
 PublishPort=8090:8090
 
+
+# ---- GPU (gfx1150 / gfx1151) ----
+
 AddDevice=/dev/kfd
-# Render node of the gfx1150/gfx1151 GPU (ls -l /dev/dri/by-path) and the gid of its group (getent group render).
+# Render node: `ls -l /dev/dri/by-path`.
 AddDevice=/dev/dri/renderD128
-# This machine's render node belongs to the nogroup group: keep-groups passes the process's supplementary groups.
-# On a host where the node belongs to the render group, replace this with GroupAdd=<render gid>.
+# Passes the process's groups through. Where the node belongs to the render group,
+# use GroupAdd=<gid> instead (`getent group render`).
 PodmanArgs=--group-add=keep-groups
 Ulimit=memlock=-1:-1
+
+
+# ---- Hardening ----
+
 ReadOnly=true
 DropCapability=ALL
 NoNewPrivileges=true
 
-# Folder with the .malleus files; fast storage shortens the load (20 GB: ~40 s from NVMe, minutes from HDD).
-Volume=/srv/models/malleus:/models:ro
 
-# Every .malleus file directly under /models is served; /v1/models lists them and each request selects one with
-# its `model` field. The scheduler keeps one model resident: a switch unloads the current one first.
+# ---- Models ----
+
+# Every *.malleus file in this folder is served under its file name without the extension;
+# a request picks one with its `model` field. One model is resident at a time.
+# Fast storage shortens the load (20 GB: ~40 s from NVMe, minutes from HDD).
+Volume=/srv/models/malleus:/models:ro
 Environment=MALLEUS_MODELS_DIR=/models
-# Optional: preload a model and use it when a request omits `model`. Ornith-1.5-35B-A3B: 20.2 GB on disk,
-# 26.2 GiB live on the device with a 262144 context and ~35 tok/s of decode with MTP. Without this, a request
-# that omits `model` uses the only model when /models holds one and is refused when there are several.
+
+# Preloaded, and used when a request omits `model`. Optional with a single file in the folder.
 #Environment=MALLEUS_DEFAULT_MODEL=ornith-15-35b-a3b-mls4
-# Ornith-1.5-122B does not fit on a host that also runs other containers: resident it needs 72.6 GiB and drove a
-# 93.4 GiB host into global OOM (issue #14). The alternative is keeping the routed experts in the file on NVMe
-# (MALLEUS_EXPERT_CACHE): 24 GiB of per-layer pools keep 44.6 GiB live with a 262144 context, but the prefill streams
-# all 59.8 GB of experts per chunk (~76 s per chunk) and decode falls to 1.5-3 tok/s from 13.7 resident. Measured
-# 2026-11-15 (issue #14). Uncomment the four lines, plus MALLEUS_MTP=0 and a
-# prefill chunk of 8192, to try it.
-#Environment=MALLEUS_EXPERT_CACHE=24
-#Environment=MALLEUS_PREFILL_CHUNK=8192
-#Environment=MALLEUS_MTP=0
-#Environment=MALLEUS_DEFAULT_MODEL=ornith-15-122b-mls4
-# Prompt tokens per forward. 8192 instead of 2048: at 2048 the MoE gets ~64 rows per expert and the grouped
-# GEMM re-reads each expert's weights once per tile, so a bigger chunk is the only lever that lowers the weight
-# traffic per token (measured: MoE 0.300 ms/token against 0.392, +8 % of prefill on long prompts, +2.8 GB of GTT
-# live). The working set follows the chunk: 5,3 GiB instead of 2,8 (issue #9).
-Environment=MALLEUS_PREFILL_CHUNK=8192
-# Context length in tokens. Ornith-1.5 native window: max_position_embeddings = 262144 (no YaRN).
-# The pre-flight prints weights, per-session state and working set and refuses if they do not fit. Beyond the native
-# window MALLEUS_ROPE_YARN enables YaRN; do not set it just to raise MALLEUS_CTX.
+
+
+# ---- Context and memory ----
+
+# Tokens. Ornith-1.5 native window is 262144; beyond it use MALLEUS_ROPE_YARN, not just a bigger value.
 Environment=MALLEUS_CTX=262144
-# On an LXC whose MemAvailable is smaller than the device's GTT the pre-flight can refuse a model that does fit in
-# GTT (it sees the container's RAM, not the GTT limit). Set this only after checking the "live on the device" line.
+
+# The pre-flight refuses a model that does not fit. On an LXC it sees the container's RAM, not the GTT:
+# skip it only after checking the "live on the device" line.
 Environment=MALLEUS_MEM_IGNORE=1
-# Dense W4A4 on the projections: +8% prefill on Flash-Next, not kept on Qwen3.6.
-#Environment=MALLEUS_DENSE_W4A4=1
-Environment=MALLEUS_PORT=8090
-# API key clients send as Bearer token. With it set, GET / is the wordmark only until the request carries the key
-# (browsers do not send one on a plain visit); without it the page lists the endpoints and the model.
-Environment=MALLEUS_API_KEY=change-me
-# Optional: reasoning on by default (true/false) and the cap on generated tokens.
-#Environment=MALLEUS_DEFAULT_THINKING=true
-#Environment=MALLEUS_MAX_TOKENS=8192
-# Optional: none skips the MLS8 prefill copy (less memory, slower and less accurate prefill).
+
+# Skip the MLS8 prefill copy: less memory, slower and less accurate prefill.
 #Environment=MALLEUS_PREFILL_WEIGHTS=none
-# Optional: restrict the draft head to a token list (one id per line, most frequent first). The Latin-script
-# list of Qwen3.6 is 169K of 248K tokens: +9% on structured prompts, +2-6% on generic ones. The list is tied to the
-# tokenizer it was generated from: regenerate it for a new model with
+
+
+# ---- Prefill ----
+
+# Prompt tokens per forward. 8192 vs 2048: +8 % prefill on long prompts, +2.8 GB of GTT (issue #9).
+Environment=MALLEUS_PREFILL_CHUNK=8192
+
+# Dense W4A4 projections: +8 % prefill on Flash-Next, not kept on Qwen3.6.
+#Environment=MALLEUS_DENSE_W4A4=1
+
+# Images are reduced to this many 16 px patches (2048 ≈ 15 s); the cost is quadratic.
+#Environment=MALLEUS_VISION_MAX_PATCHES=2048
+
+
+# ---- Decode ----
+
+# Restrict the draft head to a token list (+2-9 %). Tied to the tokenizer: regenerate it per model with
 # `malleus draft-vocab --model /models/<model>.malleus --out /models/draft-vocab-latin.txt`.
 #Environment=MALLEUS_DRAFT_VOCAB_FILE=/models/draft-vocab-latin.txt
-# Optional: the vision tower's attention is quadratic in the patches, so an image is reduced to this many 16 px
-# patches before it (2048 is ~15 s; a 12 Mpx photo would otherwise need hours). Raise it only knowing that cost.
-#Environment=MALLEUS_VISION_MAX_PATCHES=2048
-# Optional: a request that runs longer than this many seconds ends the process, and the unit restarts it. HIP cannot
-# cancel a kernel, so the alternative is a worker busy forever with the service still answering /v1/models. 600 s,
-# the default, kills the long requests of a slow model (122B: ~730 s of prefill for 262144 tokens plus ~600 s of
-# decode), so keep it above the worst legitimate request.
+
+
+# ---- Large models: experts streamed from NVMe ----
+
+# Ornith-1.5-122B resident needs 72.6 GiB (issue #14). With 24 GiB of expert pools it stays at 44.6 GiB,
+# but decode falls to 1.5-3 tok/s and each prefill chunk takes ~76 s. Uncomment all four to try it.
+#Environment=MALLEUS_EXPERT_CACHE=24
+#Environment=MALLEUS_MTP=0
+#Environment=MALLEUS_PREFILL_CHUNK=8192
+#Environment=MALLEUS_DEFAULT_MODEL=ornith-15-122b-mls4
+
+
+# ---- API ----
+
+Environment=MALLEUS_PORT=8090
+
+# Bearer token clients must send. Without it, GET / also lists the endpoints and the model.
+Environment=MALLEUS_API_KEY=change-me
+
+# Defaults when the request does not say.
+#Environment=MALLEUS_DEFAULT_THINKING=true
+#Environment=MALLEUS_MAX_TOKENS=8192
+
+# A request running longer than this (seconds) restarts the process: HIP cannot cancel a kernel.
+# Keep it above the worst legitimate request (122B at 262144 tokens: ~1300 s). Default 600.
 Environment=MALLEUS_REQUEST_TIMEOUT=3600
+
+
+# ---- Health ----
 
 HealthCmd=/opt/malleus/bin/malleus health
 HealthStartPeriod=10m
 
+
 [Service]
 Restart=on-failure
 TimeoutStartSec=15m
+
 
 [Install]
 WantedBy=multi-user.target default.target
