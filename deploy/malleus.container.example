@@ -83,6 +83,9 @@ HealthCmd=/opt/malleus/bin/malleus health
 HealthStartPeriod=10m
 
 [Service]
+# Maintenance marker: while %t/malleus.maintenance exists the unit refuses to start, so a deliberate stop for a GPU
+# measurement cannot be undone by a restart. `scripts/maintenance.sh on|off` toggles it.
+ExecCondition=/bin/sh -c '! test -e %t/malleus.maintenance'
 Restart=on-failure
 TimeoutStartSec=15m
 

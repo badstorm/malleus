@@ -822,3 +822,127 @@ __device__ __forceinline__ void moe_grp_core(float* out, const float* x, const u
 // grp1: a decode step (every expert has one row); grp: a verify (up to 6 rows an expert). Same arithmetic per row.
 MOE_GRP_KERNELS(1, 1)
 MOE_GRP_KERNELS(, 6)
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A 16-row WMMA GEMM for the wide dense projections at a decode step and in a speculative verify (t = 1..6).
+//
+// MLS4 weights (int4 nibbles, one fp16 scale per 128-wide K group) against fp16 activations, f32 accumulation.
+// A 256-thread block holds one 16-row tile of tokens: 8 waves, each a 16x16 output tile, so the block covers
+// 16 tokens x 128 columns. Every weight is read and dequantized once, straight into the B fragment registers, and
+// the activation fragment comes from the (cached) fp16 input: no shared memory and no barrier in the K loop.
+//
+// The 16 rows are the whole token tile at every t <= 16, and the hardware accumulates each output row on its own:
+// a row computed alone and the same row inside a six-row tile do the same multiplications in the same order. That
+// is what makes a wider verify bit-identical to the serial step. K is split in `slices` contiguous ranges chosen
+// by (n, k), never by t, and `..._reduce` adds them in slice order (0..slices-1) for every row.
+#define D16_BK 64
+
+typedef _Float16 d16h16 __attribute__((ext_vector_type(16)));
+typedef float d16f8 __attribute__((ext_vector_type(8)));
+
+union D16H {
+    d16h16 v;
+    __half2 h2[8];
+    uint4 u[2];
+};
+
+// Segmented outputs (o1 != nullptr): columns [0, b1) to out, [b1, b2) to o1, [b2, b3) to o2, [b3, N) to o3,
+// each [T, rows of the segment] -- the same contract as `gemv_mls4_m*`, for the merged projections.
+// partials != nullptr: this is slice blockIdx.y of `slices`, and it writes its [T, N] partial instead of the output.
+extern "C" __global__ void __launch_bounds__(256) gemm_mls4_d16(float* out, float* o1, float* o2, float* o3, int b1,
+                                                               int b2, int b3, const _Float16* xh, const uint8_t* q,
+                                                               const __half* sc, int T, int N, int K, int accumulate,
+                                                               int kstep, float* partials) {
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int row = lane % 16;
+    const int n0 = blockIdx.x * 128;
+    const int col0 = n0 + wave * 16;
+    const int nn = col0 + row;
+    const int nw = nn < N ? nn : N - 1;
+    const int G = K / 128;
+    const int kb = (int)blockIdx.y * kstep, ke = kb + kstep < K ? kb + kstep : K;
+    d16f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    const __half2 bias = {(_Float16)1032.f, (_Float16)1032.f};
+    for (int kc = kb; kc < ke; kc += D16_BK) {
+        // One 32-byte read per lane covers all 64 K of the chunk -- a full sector -- and the activation fragment
+        // comes straight from the (cached) fp16 input: no LDS and no barrier, so the warps overlap loads with ALU.
+        const uint4* wp = (const uint4*)(q + (size_t)nw * (K / 2) + kc / 2);
+        const uint4 v0 = wp[0], v1 = wp[1];
+        // One group scale covers all 64 K of the chunk: read it once, not once per 16-K step (a scattered
+        // two-byte read per step cost more L1 sectors than the weights themselves).
+        const float sf = __half2float(sc[(size_t)nw * G + kc / 128]);
+        const __half2 s2 = {(__half)sf, (__half)sf};
+#pragma unroll
+        for (int sq = 0; sq < 4; ++sq) {
+            const int kg = kc + sq * 16;
+            const uint4 vv = sq < 2 ? v0 : v1;
+            const uint32_t w[2] = {((sq & 1) ? vv.z : vv.x) ^ 0x88888888u, ((sq & 1) ? vv.w : vv.y) ^ 0x88888888u};
+            D16H bf;
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t bits = ((w[i] >> (4 * p)) & 0x000F000Fu) | 0x64006400u;
+                    const __half2 h = __builtin_bit_cast(__half2, bits) - bias;
+                    bf.h2[i * 4 + p] = h * s2;
+                }
+            uint4 ax = {0u, 0u, 0u, 0u}, ax2 = {0u, 0u, 0u, 0u};
+            if (row < T) {
+                const uint4* p = (const uint4*)(xh + (size_t)row * K + kg);
+                ax = p[0];
+                ax2 = p[1];
+            }
+            // The weights reach the B fragment as (k, k + 4) pairs, so the activation fragment is written the same
+            // way: two half-words gathered per 32-bit word by a byte permute.
+            D16H af;
+            // perm(A, B, sel): the bytes selected by 0..3 come from B, those by 4..7 from A.
+            const uint4 lo = {__builtin_amdgcn_perm(ax.z, ax.x, 0x05040100u),
+                              __builtin_amdgcn_perm(ax.z, ax.x, 0x07060302u),
+                              __builtin_amdgcn_perm(ax.w, ax.y, 0x05040100u),
+                              __builtin_amdgcn_perm(ax.w, ax.y, 0x07060302u)};
+            const uint4 hi = {__builtin_amdgcn_perm(ax2.z, ax2.x, 0x05040100u),
+                              __builtin_amdgcn_perm(ax2.z, ax2.x, 0x07060302u),
+                              __builtin_amdgcn_perm(ax2.w, ax2.y, 0x05040100u),
+                              __builtin_amdgcn_perm(ax2.w, ax2.y, 0x07060302u)};
+            af.u[0] = lo;
+            af.u[1] = hi;
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af.v, bf.v, acc);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = 2 * i + lane / 16;
+        const int col = col0 + lane % 16;
+        if (t >= T || col >= N) continue;
+        if (partials) {
+            partials[(size_t)blockIdx.y * T * N + (size_t)t * N + col] = acc[i];
+            continue;
+        }
+        float* o;
+        if (!o1) o = out + (size_t)t * N + col;
+        else if (col < b1) o = out + (size_t)t * b1 + col;
+        else if (col < b2) o = o1 + (size_t)t * (b2 - b1) + col - b1;
+        else if (col < b3) o = o2 + (size_t)t * (b3 - b2) + col - b2;
+        else o = o3 + (size_t)t * (N - b3) + col - b3;
+        *o = accumulate ? *o + acc[i] : acc[i];
+    }
+}
+
+// Sum the partials of `gemm_mls4_d16` in slice order (fixed per shape, so the sum never depends on t).
+extern "C" __global__ void __launch_bounds__(256) gemm_mls4_d16_reduce(float* out, float* o1, float* o2, float* o3,
+                                                                      int b1, int b2, int b3, const float* partials,
+                                                                      int T, int N, int slices, int accumulate) {
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= T * N) return;
+    const size_t sn = (size_t)T * N;
+    float v = partials[idx];
+    for (int s = 1; s < slices; ++s) v += partials[(size_t)s * sn + idx];
+    const int t = idx / N, col = idx % N;
+    float* o;
+    if (!o1) o = out + (size_t)t * N + col;
+    else if (col < b1) o = out + (size_t)t * b1 + col;
+    else if (col < b2) o = o1 + (size_t)t * (b2 - b1) + col - b1;
+    else if (col < b3) o = o2 + (size_t)t * (b3 - b2) + col - b2;
+    else o = o3 + (size_t)t * (N - b3) + col - b3;
+    *o = accumulate ? *o + v : v;
+}

@@ -171,6 +171,8 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "gemv_mls4_m4",
             "gemv_mls4_m5",
             "gemv_mls4_m6",
+            "gemm_mls4_d16",
+            "gemm_mls4_d16_reduce",
             "gemv_mls8",
             "gemv_mls8_t2",
             "gemv_mls8_t3",
