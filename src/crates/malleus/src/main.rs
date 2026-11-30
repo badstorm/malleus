@@ -3210,61 +3210,67 @@ fn kernel_test() -> Result<()> {
             rel_err(&want, &got),
             rel_err(&wantp, &gotp)
         );
-        // The relative bias of one query at `pos` over the keys [k0, k0 + nk).
-        let (posb, k0b, nkb) = (4usize, 1usize, 4usize);
+        // The relative-bias tile: for every head and every distance inside `extent`, the `drel` taps of `rel`
+        // against that column of `proj`. This kernel used to produce `[heads, nk]` for one query (bias, rel, proj,
+        // pos, k0, nk, heads, d_rel, extent); #158 made it `[heads, extent]`, and this check still launched it with
+        // the old argument list: the three extra arguments were ignored, so the kernel ran with heads=pos, d_rel=k0
+        // and extent=nk (a 129 % error here) and wrote its tile past a buffer sized for `[heads, nk]`.
+        let (k0b, nkb) = (1usize, 4usize);
         let relb: Vec<f32> = (0..h2 * drel).map(|_| rnd()).collect();
         let relbd = DeviceBuffer::from_slice(&relb)?;
-        let biasdb = DeviceBuffer::zeroed(h2 * nkb * 4)?;
+        let biasd = DeviceBuffer::zeroed(h2 * extent * 4)?;
         k.get("inkling2_rel_bias_dec").launch(
-            ((h2 * nkb).div_ceil(256) as u32, 1, 1),
+            ((h2 * extent).div_ceil(256) as u32, 1, 1),
             (256, 1, 1),
             0,
             &s,
             &[
-                (&biasdb).into(),
+                (&biasd).into(),
                 (&relbd).into(),
                 (&projd).into(),
-                posb.into(),
-                k0b.into(),
-                nkb.into(),
                 h2.into(),
                 drel.into(),
                 extent.into(),
             ],
         )?;
         s.synchronize()?;
-        let biasb = biasdb.download::<f32>(h2 * nkb)?;
-        let mut wantb = vec![0f32; h2 * nkb];
+        let biast = biasd.download::<f32>(h2 * extent)?;
+        let mut wantb = vec![0f32; h2 * extent];
         for hh in 0..h2 {
-            for ss in 0..nkb {
-                let d = posb as isize - (k0b + ss) as isize;
-                if d >= 0 && (d as usize) < extent {
-                    let mut acc = 0f32;
-                    for i in 0..drel {
-                        acc += relb[hh * drel + i] * proj[i * extent + d as usize];
-                    }
-                    wantb[hh * nkb + ss] = acc;
-                }
+            for d in 0..extent {
+                wantb[hh * extent + d] = (0..drel).map(|i| relb[hh * drel + i] * proj[i * extent + d]).sum();
             }
         }
-        println!("inkling2_rel_bias_dec rel err {:.2e}", rel_err(&wantb, &biasb));
-        // One query over a cache of `nkb` keys from `k0b`, `posb` being its last one. The cache is fp16 since the
-        // half-precision one landed, so the check rounds the same way the kernel reads it.
-        let khalf: Vec<u16> = ka.iter().map(|x| half::f16::from_f32(*x).to_bits()).collect();
-        let vhalf: Vec<u16> = va.iter().map(|x| half::f16::from_f32(*x).to_bits()).collect();
-        let (kad, vad) = (DeviceBuffer::from_slice(&khalf)?, DeviceBuffer::from_slice(&vhalf)?);
-        let biasd = DeviceBuffer::from_slice(&wantb)?;
+        println!("inkling2_rel_bias_dec rel err {:.2e}", rel_err(&wantb, &biast));
+        // One query per head over the `nkb` keys from row `k0b`, the last of them at the query's own position, with
+        // the bias tile above. The cache is int8 with one scale per (position, KV head) since #131: this check still
+        // launched the fp16 signature (out, q, k, v, bias, sink, gate, k0, nk, heads, nkv, dim, ring, scale) against
+        // a kernel that takes (out, q, k, ksc, v, vsc, bias, sink, gate, k0, nk, heads, nkv, dim, ring, extent,
+        // scale) — so `nk` arrived holding the address of the sink buffer and the kernel walked off the cache.
+        let per_kv: Vec<f32> = (0..(k0b + nkb) * nkv2).map(|_| 1.0 / 127.0).collect();
+        let quant = |x: f32, sc: f32| (x / sc).round().clamp(-127.0, 127.0) as i8;
+        let row_scale = |e: usize| per_kv[(e / (nkv2 * dim)) * nkv2 + (e / dim) % nkv2];
+        let ki: Vec<i8> = (0..(k0b + nkb) * nkv2 * dim)
+            .map(|e| quant(ka[e], row_scale(e)))
+            .collect();
+        let vi: Vec<i8> = (0..(k0b + nkb) * nkv2 * dim)
+            .map(|e| quant(va[e], row_scale(e)))
+            .collect();
+        let (kid, vid) = (DeviceBuffer::from_slice(&ki)?, DeviceBuffer::from_slice(&vi)?);
+        let kvsc = DeviceBuffer::from_slice(&per_kv)?;
         let od = DeviceBuffer::zeroed(h2 * dim * 4)?;
         k.get("inkling2_attn_dec").launch(
             (h2 as u32, 1, 1),
-            (128, 1, 1),
+            (256, 1, 1),
             0,
             &s,
             &[
                 (&od).into(),
                 (&qad).into(),
-                (&kad).into(),
-                (&vad).into(),
+                (&kid).into(),
+                (&kvsc).into(),
+                (&vid).into(),
+                (&kvsc).into(),
                 (&biasd).into(),
                 (&sad).into(),
                 (&gad).into(),
@@ -3275,6 +3281,7 @@ fn kernel_test() -> Result<()> {
                 dim.into(),
                 // No ring: the cache of this check is linear, so position `p` is row `p`.
                 0i32.into(),
+                extent.into(),
                 scale.into(),
             ],
         )?;
@@ -3283,23 +3290,27 @@ fn kernel_test() -> Result<()> {
         let mut want = vec![0f32; h2 * dim];
         for hh in 0..h2 {
             let kh = hh / (h2 / nkv2);
+            // The distance counts back from the last key of the slice, and the tile is zero past `extent`.
             let sc: Vec<f32> = (0..nkb)
-                .map(|ss| {
-                    let mut acc = 0f32;
-                    for i in 0..dim {
-                        acc +=
-                            qa[hh * dim + i] * half::f16::from_bits(khalf[((k0b + ss) * nkv2 + kh) * dim + i]).to_f32();
-                    }
-                    acc * scale + wantb[hh * nkb + ss]
+                .map(|at| {
+                    let row = k0b + at;
+                    let ks = per_kv[row * nkv2 + kh];
+                    let dot: f32 = (0..dim)
+                        .map(|i| qa[hh * dim + i] * ki[(row * nkv2 + kh) * dim + i] as f32 * ks)
+                        .sum();
+                    let dpos = nkb - 1 - at;
+                    dot * scale + if dpos < extent { wantb[hh * extent + dpos] } else { 0.0 }
                 })
                 .collect();
+            // The sink is one more split of weight exp(sink - max) with a zero output.
             let mx = sc.iter().copied().fold(sa[hh], f32::max);
             let sum: f32 = sc.iter().map(|v| (v - mx).exp()).sum::<f32>() + (sa[hh] - mx).exp();
             for i in 0..dim {
                 let mut acc = 0f32;
-                for ss in 0..nkb {
-                    acc += (sc[ss] - mx).exp() / sum
-                        * half::f16::from_bits(vhalf[((k0b + ss) * nkv2 + kh) * dim + i]).to_f32();
+                for (at, sc_at) in sc.iter().enumerate() {
+                    let row = k0b + at;
+                    let vs = per_kv[row * nkv2 + kh];
+                    acc += (sc_at - mx).exp() / sum * (vi[(row * nkv2 + kh) * dim + i] as f32 * vs);
                 }
                 let g = ga[hh * dim + i];
                 want[hh * dim + i] = acc / (1.0 + (-g).exp());
@@ -3611,8 +3622,9 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
     let verbose = std::env::var_os("MALLEUS_ATTN_AB_VERBOSE").is_some();
     let timed = std::env::var_os("MALLEUS_ATTN_AB_TIME").is_some();
 
-    // One tile of `t` rows: `cache` is (k, v, rows, ring, pos) when the keys come from the session, `(k, v)` are the
-    // chunk's own otherwise. Everything is per call, so the launcher stays one line.
+    // One tile of `t` rows: `cache` is (k, v, k-scale, v-scale, rows, ring, pos) when the keys come from the session
+    // (int8 codes with one scale per (position, KV head) since #131), `(k, v)` are the chunk's own otherwise.
+    // Everything is per call, so the launcher stays one line.
     #[allow(clippy::too_many_arguments)]
     fn tile(
         k: &Kernels,
@@ -3621,7 +3633,15 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
         out: &DeviceBuffer,
         q: &DeviceBuffer,
         (kk, vv): (&DeviceBuffer, &DeviceBuffer),
-        cache: Option<(&DeviceBuffer, &DeviceBuffer, usize, usize, usize)>,
+        cache: Option<(
+            &DeviceBuffer,
+            &DeviceBuffer,
+            &DeviceBuffer,
+            &DeviceBuffer,
+            usize,
+            usize,
+            usize,
+        )>,
         rel: &DeviceBuffer,
         proj: &DeviceBuffer,
         sink: &DeviceBuffer,
@@ -3630,7 +3650,8 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
         window: usize,
     ) -> Result<()> {
         let (heads, nkv, dim, d_rel, extent) = (24usize, 8usize, 128usize, 16usize, 1024usize);
-        let (ck, cv, rows, ring, pos) = cache.unwrap_or((kk, vv, 0, 0, 0));
+        // Without a cache the two scale pointers are never read: the kernel's non-cached arm quantizes nothing.
+        let (ck, cv, cks, cvs, rows, ring, pos) = cache.unwrap_or((kk, vv, kk, vv, 0, 0, 0));
         // The fp32 kernel is the one the tile replaced: no cache, and its own argument list.
         if name == "inkling2_attn" {
             k.get(name).launch(
@@ -3671,6 +3692,8 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
                 vv.into(),
                 ck.into(),
                 cv.into(),
+                cks.into(),
+                cvs.into(),
                 rows.into(),
                 ring.into(),
                 pos.into(),
@@ -3831,16 +3854,31 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
             let (ra, pa) = (DeviceBuffer::from_slice(&rel)?, DeviceBuffer::from_slice(&proj)?);
             let (sa, ga) = (DeviceBuffer::from_slice(&sink)?, DeviceBuffer::from_slice(&gate)?);
             let rows = if ring > 0 { ring } else { n };
-            let (mut ck, mut cv) = (vec![0u16; rows * nkv * dim], vec![0u16; rows * nkv * dim]);
+            // The session's cache is int8 with one scale per (position, KV head) since #131: the scale is the row's
+            // largest magnitude over 127, so what is compared is the tile's arithmetic, not the quantization.
+            let (mut ck, mut cv) = (vec![0i8; rows * nkv * dim], vec![0i8; rows * nkv * dim]);
+            let (mut cks, mut cvs) = (vec![0f32; rows * nkv], vec![0f32; rows * nkv]);
             // Only the keys the session has written when the chunk runs: the chunk's own last position at most.
             for p in 0..(pos + tt) {
                 let at = if ring > 0 { p % ring } else { p };
-                for i in 0..nkv * dim {
-                    ck[at * nkv * dim + i] = half::f16::from_f32(kk[p * nkv * dim + i]).to_bits();
-                    cv[at * nkv * dim + i] = half::f16::from_f32(vv[p * nkv * dim + i]).to_bits();
+                for kh in 0..nkv {
+                    let quant = |src: &[f32], dst: &mut [i8], sc: &mut f32, at: usize| {
+                        let peak = (0..dim)
+                            .map(|i| src[(p * nkv + kh) * dim + i].abs())
+                            .fold(0f32, f32::max);
+                        let scale = (peak / 127.0).max(1e-8);
+                        *sc = scale;
+                        for i in 0..dim {
+                            dst[(at * nkv + kh) * dim + i] =
+                                (src[(p * nkv + kh) * dim + i] / scale).round().clamp(-127.0, 127.0) as i8;
+                        }
+                    };
+                    quant(&kk, &mut ck, &mut cks[at * nkv + kh], at);
+                    quant(&vv, &mut cv, &mut cvs[at * nkv + kh], at);
                 }
             }
             let (cka, cva) = (DeviceBuffer::from_slice(&ck)?, DeviceBuffer::from_slice(&cv)?);
+            let (cksa, cvsa) = (DeviceBuffer::from_slice(&cks)?, DeviceBuffer::from_slice(&cvs)?);
             let full = DeviceBuffer::zeroed(n * heads * dim * 4)?;
             tile(
                 k,
@@ -3892,7 +3930,7 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
                 &chunk,
                 &qc,
                 (&ka, &va),
-                Some((&cka, &cva, rows, ring, pos)),
+                Some((&cka, &cva, &cksa, &cvsa, rows, ring, pos)),
                 &rc,
                 &pa,
                 &sc,
