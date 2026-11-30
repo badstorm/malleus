@@ -1270,10 +1270,9 @@ fn spec_generate(
     let vocab = m.cfg.vocab;
     let ctx = prompt.len() + wanted + 1 + GEMV_MAX_T;
     let mut sess = m.new_session(ctx)?;
-    let mut l = Vec::new();
-    for part in prompt.chunks(malleus_model::inkling2::PREFILL_CHUNK) {
-        l = m.forward(&mut sess, part, None, 1)?;
-    }
+    // One forward for the prompt, as `inkling2_generate` does: a prompt that starts a session reads its own keys, and
+    // splitting it into chunks only costs GEMM efficiency.
+    let l = m.forward(&mut sess, prompt, None, 1)?;
     let mut next = argmax(&l) as u32;
     let (mut out, mut proposed, mut accepted, mut rounds) = (Vec::new(), 0usize, 0usize, 0usize);
     while out.len() < wanted {
