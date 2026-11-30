@@ -1508,6 +1508,28 @@ struct Snap {
     hist: Vec<[DeviceBuffer; 4]>,
 }
 
+/// One prompt snapshot's copy of this family's state: the position and, for every slot, the three-row histories the
+/// short convolutions read.
+///
+/// The keys and values are **not** copied: they stay in the session and the scheduler only restores a snapshot whose
+/// tokens are still the prefix the session holds (the scheduler's `cached`), exactly as every other family does with
+/// its KV. What a restore needs on top of that here is the position (`Cache::len`, which `Session::len`
+/// mirrors) and the convolution histories, which the forward overwrites at every row; without them a restored session
+/// reads the taps of rows it no longer has.
+///
+/// About 3 MB for a 48-slot model, so the eight snapshots of a session cost less than one prefill chunk of scratch.
+pub struct PromptSnap {
+    len: usize,
+    past: Vec<[DeviceBuffer; 4]>,
+}
+
+impl PromptSnap {
+    /// GPU bytes held.
+    pub fn bytes(&self) -> usize {
+        self.past.iter().flat_map(|p| p.iter()).map(|b| b.len()).sum()
+    }
+}
+
 /// Rows of target state the MTP head keeps: a verify is at most `GEMV_MAX_T` tokens, plus the bonus one.
 pub const DRAFT_ROWS: usize = crate::weights::GEMV_MAX_T + 1;
 
@@ -1516,8 +1538,15 @@ pub const DRAFT_ROWS: usize = crate::weights::GEMV_MAX_T + 1;
 pub const FEAT_ROWS: usize = PREFILL_CHUNK;
 
 /// Tokens a prefill chunk of this model carries: the scheduler feeds the prompt in pieces of this size, and the
-/// sliding cache's ring is sized for one (`window + PREFILL_CHUNK + DRAFT_ROWS + 1`).
+/// sliding cache's ring is sized for one (`window + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1`).
 pub const PREFILL_CHUNK: usize = 512;
+
+/// How far back a prompt snapshot may put a session. A sliding layer's keys live in a ring, so a state saved at the
+/// end of a prompt is only recoverable while the rows it reads are still in it — and what a restore has to skip is the
+/// answer the previous turn generated before the client rewrote it. Eight thousand tokens is more than any answer that
+/// matters and costs about a gigabyte of state (see `slot_shape`); it is the headroom that makes this family's prompt
+/// cache behave like the ones whose keys are not ringed, which was the point of #195.
+pub const REWIND: usize = 8192;
 
 /// Slots the cache of a session holds: one per physical layer, plus one per core layer for each extra pass of the
 /// loop (`loop_passes`).
@@ -1538,12 +1567,13 @@ fn slot_layer(i: &Inkling2Config, n_layers: usize, s: usize) -> usize {
 /// Rows and ring of one slot: `(rows, 0)` for a full-attention layer, which keeps the whole context, and a ring
 /// otherwise. A sliding layer reads at most its window back, so the rest of the cache would never be read again; the
 /// ring holds a whole prefill chunk on top of the window, because a chunk writes all its keys before it attends and a
-/// smaller ring would clobber keys the chunk's own first rows still see.
+/// smaller ring would clobber keys the chunk's own first rows still see, plus [`REWIND`] rows so that a prompt snapshot
+/// taken up to that many tokens back can still be restored.
 fn slot_shape(i: &Inkling2Config, full: bool, ctx: usize) -> (usize, usize) {
     if full {
         return (ctx, 0);
     }
-    let rows = (i.window + PREFILL_CHUNK + DRAFT_ROWS + 1).min(ctx);
+    let rows = (i.window + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1).min(ctx);
     (rows, if rows == ctx { 0 } else { rows })
 }
 
@@ -1714,6 +1744,92 @@ impl Cache {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+}
+
+/// An empty prompt snapshot with one buffer per history of `cache`, to be filled by [`save_snap`].
+pub fn new_snap(cache: &Cache) -> Result<PromptSnap> {
+    let a = |b: &DeviceBuffer| -> Result<DeviceBuffer> { Ok(DeviceBuffer::alloc(b.len())?) };
+    Ok(PromptSnap {
+        len: 0,
+        past: cache
+            .slots
+            .iter()
+            .map(|s| -> Result<[DeviceBuffer; 4]> {
+                Ok([a(&s.past_k)?, a(&s.past_v)?, a(&s.past_y)?, a(&s.past_moe)?])
+            })
+            .collect::<Result<_>>()?,
+    })
+}
+
+/// Copies the state a restore has to put back: the position and the convolution histories. The keys and values stay
+/// where they are.
+pub fn save_snap(cache: &Cache, snap: &mut PromptSnap) -> Result<()> {
+    ensure!(
+        snap.past.len() == cache.slots.len(),
+        "snapshot of another model: {} slots against {}",
+        snap.past.len(),
+        cache.slots.len()
+    );
+    let st = Stream::null();
+    for (dst, s) in snap.past.iter_mut().zip(&cache.slots) {
+        for (i, src) in [&s.past_k, &s.past_v, &s.past_y, &s.past_moe].into_iter().enumerate() {
+            dst[i].copy_from(0, src, 0, src.len(), &st)?;
+        }
+    }
+    st.synchronize()?;
+    snap.len = cache.len;
+    Ok(())
+}
+
+/// Puts the session back where the snapshot was taken. The draft head loses its context with the rows it had
+/// committed: it restarts at the restored position, so the first rounds draft badly and the verify decides, instead of
+/// reading keys the target no longer has.
+pub fn restore_snap(cache: &mut Cache, snap: &PromptSnap) -> Result<()> {
+    ensure!(
+        snap.past.len() == cache.slots.len(),
+        "snapshot of another model: {} slots against {}",
+        snap.past.len(),
+        cache.slots.len()
+    );
+    let st = Stream::null();
+    for (s, src) in cache.slots.iter_mut().zip(&snap.past) {
+        for (i, dst) in [&mut s.past_k, &mut s.past_v, &mut s.past_y, &mut s.past_moe]
+            .into_iter()
+            .enumerate()
+        {
+            dst.copy_from(0, &src[i], 0, dst.len(), &st)?;
+        }
+    }
+    st.synchronize()?;
+    cache.len = snap.len;
+    cache.feat_rows = 0;
+    cache.snap = None;
+    if let Some(d) = cache.draft.as_mut() {
+        d.len = 0;
+        d.base_pos = snap.len;
+    }
+    Ok(())
+}
+
+/// Whether a session holding `cache.len` tokens can be put back to `len`. The keys and values of the full-attention
+/// slots keep the whole context, but a sliding layer's ring only holds the last `rows`: a restore reads the window
+/// below `len`, so the rows it needs are still there while `cache.len - len` stays inside the headroom `slot_shape`
+/// keeps above the window. Deeper than that, the honest answer is to prefill again.
+pub fn can_restore(cfg: &Config, cache: &Cache, len: usize) -> bool {
+    let Some(i) = cfg.inkling2.as_ref() else {
+        return false;
+    };
+    if len > cache.len {
+        return false;
+    }
+    let behind = cache.len - len;
+    cache.slots.iter().all(|s| ring_holds(s.ring, s.rows, i.window, behind))
+}
+
+/// `[len, cache.len)` fits in a ring of `rows` rows when the rows a restore reads below `len` were not overwritten:
+/// `behind + window <= rows`. A slot with no ring (`ring == 0`) holds the whole context and never constrains it.
+fn ring_holds(ring: usize, rows: usize, window: usize, behind: usize) -> bool {
+    ring == 0 || behind + window <= rows
 }
 
 /// Inkling-2's session: the cache of its own graph and **none** of the generic per-layer state.
@@ -2988,8 +3104,8 @@ fn run_mm(
         draft_catch_up(model, k, pos)?;
     }
     // A chunk that continues a cache reads the keys of its own earlier rows back from the session's ring, which is
-    // `window + PREFILL_CHUNK + DRAFT_ROWS + 1` rows deep: a longer piece would overwrite keys its own first rows
-    // still read, silently. The scheduler feeds pieces of `PREFILL_CHUNK`; this stops any other caller before the
+    // `window + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1` rows deep: a longer piece would overwrite keys its own first
+    // rows still read, silently. The scheduler feeds pieces of `PREFILL_CHUNK`; this stops any other caller before the
     // cache is corrupted instead of after.
     let ring_depth = PREFILL_CHUNK + DRAFT_ROWS + 1;
     ensure!(
@@ -4558,6 +4674,36 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    /// A snapshot restore reads the window below the restored position, and a sliding slot's ring only keeps its last
+    /// `rows`: the honest boundary is the headroom `slot_shape` keeps above the window. A full-attention slot
+    /// (`ring == 0`) holds the whole context and never constrains a restore.
+    #[test]
+    fn a_ring_takes_a_restore_only_as_far_back_as_its_headroom() {
+        // The production shape: window 1024, the rewind headroom, a prefill chunk and the draft rows.
+        let (window, rows) = (1024usize, 1024 + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1);
+        assert!(
+            ring_holds(rows, rows, window, REWIND),
+            "an answer of exactly the headroom fits"
+        );
+        assert!(
+            ring_holds(0, 262_144, window, usize::MAX / 2),
+            "a full slot constrains nothing"
+        );
+        assert!(ring_holds(rows, rows, window, 0), "a restore to the end always fits");
+        assert!(
+            ring_holds(rows, rows, window, rows - window),
+            "the last row of the headroom still fits"
+        );
+        assert!(
+            !ring_holds(rows, rows, window, rows - window + 1),
+            "one row deeper, the ring lost a row it reads"
+        );
+        assert!(
+            !ring_holds(rows, rows, window, 65_536),
+            "an answer far beyond the headroom is not restorable"
+        );
+    }
+
     /// The map against the real file: `MALLEUS_INKLING2_FILE=/path/to/Inkling-2-Mini-mls4.malleus
     /// cargo test -p malleus-model inkling2 -- --ignored`. The file is 15 GB, so it is not part of the suite.
     #[test]
@@ -4605,7 +4751,8 @@ mod tests {
             (0..5).map(|s| slot_layer(i, c.n_layers, s)).collect::<Vec<_>>(),
             [0, 1, 2, 1, 2]
         );
-        // A sliding slot is a ring of window + PREFILL_CHUNK + DRAFT_ROWS + 1 rows, a full one the whole context; a
+        // A sliding slot is a ring of window + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1 rows, a full one the whole
+        // context; a
         // context shorter than the ring makes the ring the whole context, and then it is not a ring at all.
         let ring = 4 + PREFILL_CHUNK + DRAFT_ROWS + 1;
         assert_eq!(slot_shape(i, false, 1024), (ring, ring));
