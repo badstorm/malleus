@@ -757,7 +757,7 @@ impl Active {
     /// workload the head drafts badly for — Italian prose measured 0-4 % — therefore stops drafting after the first
     /// few rounds and finishes serially, no slower than with the head off, while code (60 % measured) keeps it.
     fn spec_enough(&self) -> bool {
-        const ROUNDS_BEFORE_JUDGING: usize = 8;
+        const ROUNDS_BEFORE_JUDGING: usize = 3;
         const MIN_TAKEN: f64 = 0.55;
         self.spec_rounds < ROUNDS_BEFORE_JUDGING || self.spec_taken as f64 / self.spec_rounds.max(1) as f64 >= MIN_TAKEN
     }

@@ -1037,6 +1037,11 @@ pub struct Weights {
     pub embed_norm: DeviceBuffer,
     pub norm: DeviceBuffer,
     pub unembed: Linear,
+    /// The `unembed` at 2 bits, requantized in memory at load, for the draft head's scoring only (`MALLEUS_MTP=1`):
+    /// a proposed draft reads the whole matrix, and half the bytes buy the same proposals — the verify decides what
+    /// is committed, so a coarser score can only cost acceptance. Issue #159, the same idea as #182, which measured
+    /// it on another family's drafter where this head does not go through `draft_head`.
+    pub draft_unembed: Option<Linear>,
     pub output_query: DeviceBuffer,
     /// One per layer after the first: `[hidden]`, or `[3, hidden]` in the full layers (q, k, v).
     pub attn_queries: Vec<DeviceBuffer>,
@@ -1249,6 +1254,13 @@ impl Weights {
             embed,
             embed_norm,
             norm,
+            draft_unembed: if draft_enabled() {
+                let (q8, s8) = crate::weights::mls8_of(&unembed)
+                    .context("the unembed carries no int8 form for the draft's 2-bit copy")?;
+                Some(crate::weights::mls8_to_mls2(q8, s8, c.vocab, h)?)
+            } else {
+                None
+            },
             unembed,
             output_query,
             attn_queries,
@@ -1475,6 +1487,9 @@ pub struct Draft {
     /// Each draft row's argmax, on the device: the row after it names its `markov_w1` row from the slot before, so the
     /// chain never waits for the host (a round trip a row was several milliseconds of the draft).
     ids: DeviceBuffer,
+    /// A prompt piece was skipped by the commit: the head's context is a window, and the first small step after the
+    /// prefill commits the tail the features hold.
+    pending: bool,
     /// The commit's scratch, allocated once: a commit runs after every step, and a dozen buffers a call was most of
     /// what a speculative round cost over the verify itself.
     c_pos: DeviceBuffer,
@@ -1614,6 +1629,7 @@ impl Cache {
                     fold: None,
                     state: f32s(m.markov_rank)?,
                     latent: f32s(m.markov_rank)?,
+                    pending: false,
                     ids: DeviceBuffer::zeroed(DRAFT_ROWS * 4)?,
                     // A commit carries the rows of whatever step just ran, which is a whole prefill chunk at most.
                     c_pos: DeviceBuffer::zeroed(FEAT_ROWS * 4)?,
@@ -2965,6 +2981,12 @@ fn run_mm(
         }
         None => (0, false),
     };
+    // The prompt's tail, before this step's graph overwrites the features it is read from.
+    if let Some(k) = cache.as_deref_mut()
+        && one
+    {
+        draft_catch_up(model, k, pos)?;
+    }
     // A chunk that continues a cache reads the keys of its own earlier rows back from the session's ring, which is
     // `window + PREFILL_CHUNK + DRAFT_ROWS + 1` rows deep: a longer piece would overwrite keys its own first rows
     // still read, silently. The scheduler feeds pieces of `PREFILL_CHUNK`; this stops any other caller before the
@@ -3183,11 +3205,22 @@ fn run_mm(
         );
     }
     // The committed rows' draft context, from the features the step kept: one K/V row per token and draft layer.
+    //
+    // A *piece of a prompt* is the exception: the head's context is a window, and the next piece overwrites the rows
+    // this one would commit before any draft has read them. Committing every piece of a 10 000-token prompt cost
+    // 19 commits, ~1.5 s of prefill, for keys the context drops at once; the tail is committed from the features on
+    // the first step that follows (`draft_catch_up`). A verify is at most `DRAFT_ROWS` rows and always commits.
     if let Some(k) = cache {
         let rows = k.feat_rows;
         if rows > 0 {
-            let start = k.len - rows;
-            draft_commit(model, k, start, rows)?;
+            if t > DRAFT_ROWS {
+                if let Some(d) = k.draft.as_mut() {
+                    d.pending = true;
+                }
+            } else {
+                let start = k.len - rows;
+                draft_commit(model, k, start, rows)?;
+            }
         }
     }
     Ok(logits_out.download(out_rows * c.vocab)?)
@@ -3806,6 +3839,24 @@ fn knob(name: &str, default: usize) -> usize {
 /// The draft head's context: for every row of the step just run, the mix of its four target states through the
 /// layer's `k_proj_ctx`/`v_proj_ctx`, the per-head `k_norm_ctx` and the rope. One K/V row per committed token and
 /// draft layer, which is what the block attends to. Called from `run_mm` with the rows the step kept.
+/// Commits the prompt's tail, which the prefill skipped: the features hold the last `feat_rows` rows of the piece
+/// just fed, and they end exactly at `pos`, the position this step starts from. The head's context is a window, so it
+/// starts again from there instead of pretending the skipped pieces are in it.
+fn draft_catch_up(model: &Model, k: &mut Cache, pos: usize) -> Result<()> {
+    let Some(d) = k.draft.as_mut() else { return Ok(()) };
+    if !d.pending {
+        return Ok(());
+    }
+    d.pending = false;
+    let rows = k.feat_rows.min(pos);
+    if rows == 0 {
+        return Ok(());
+    }
+    d.len = 0;
+    d.base_pos = pos - rows;
+    draft_commit(model, k, pos - rows, rows)
+}
+
 fn draft_commit(model: &Model, k: &mut Cache, pos: usize, rows: usize) -> Result<()> {
     let trace = std::env::var_os("MALLEUS_MTP_TRACE").is_some();
     let t0 = std::time::Instant::now();
@@ -4260,7 +4311,8 @@ pub fn draft(model: &Model, cache: &mut Cache, anchor: u32, n: usize) -> Result<
     head_in.copy_from_shared(0, &normed, r0 * h * 4, n * h * 4, st)?;
     mtp_trace("logits", format!("{n} rows x {} vocab", c.vocab));
     let logits = f32s(n * c.vocab)?;
-    lin(model, st, &mut xr, &mut xh, &mut xsc, &logits, &head_in, &w.unembed, n)?;
+    let score = w.draft_unembed.as_ref().unwrap_or(&w.unembed);
+    lin(model, st, &mut xr, &mut xh, &mut xsc, &logits, &head_in, score, n)?;
     st.synchronize()?;
     mtp_trace(
         "stage logits",
