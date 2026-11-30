@@ -173,6 +173,8 @@ engine behaves as if the variable were unset. Defaults that depend on the model 
 | `MALLEUS_CTX` | tokens, default `32768` | Maximum context. Sizes the KV state, so it is the main memory dial. |
 | `MALLEUS_MAX_TOKENS` | tokens, default `8192` | Default reply budget when the request does not set `max_tokens`. |
 | `MALLEUS_DEFAULT_THINKING` | `true` / `false` (default `true`) | Reasoning on/off when the request does not say. |
+| `MALLEUS_TEMPERATURE`, `MALLEUS_TOP_P`, `MALLEUS_TOP_K`, `MALLEUS_MIN_P` | numbers (off) | Sampling when the request does not set it, for every model served. Without them a model gets what its own `generation_config` declares (a truncation it does not name is off), and a file that declares none gets temperature 0.6 / top-p 0.95 / top-k 20 (0.7 / 0.8 / 20 without reasoning). The startup log prints each model's values. |
+| `MALLEUS_REPEAT_PENALTY`, `MALLEUS_PRESENCE_PENALTY`, `MALLEUS_FREQUENCY_PENALTY` | numbers (off) | Repetition control when the request does not set it, same precedence as above. |
 | `MALLEUS_VISION` | `0` turns it off | Load the vision tower when the checkpoint has one. |
 | `MALLEUS_REQUEST_TIMEOUT` | seconds, default `600`, `0` disables | A request running longer than this ends the process and the unit restarts it: HIP cannot cancel a kernel already running. Give a slow model a budget larger than its worst legitimate request. |
 

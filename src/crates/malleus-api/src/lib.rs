@@ -826,7 +826,7 @@ fn unescape(s: &str) -> String {
 fn prepare(
     st: &AppState,
     chat: &Chat,
-    ctx: usize,
+    spec: &ModelSpec,
     messages: &Value,
     images: Vec<Vec<u8>>,
     tools: Option<&Value>,
@@ -835,6 +835,7 @@ fn prepare(
     body: &Value,
     max_tokens: Option<u64>,
 ) -> Result<Prepared, ApiError> {
+    let ctx = spec.ctx;
     let tools = tools.filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
     let tools_conv = tools.map(|t| {
         Value::Array(
@@ -894,7 +895,7 @@ fn prepare(
     };
     let left = ctx - ids.len();
     let max_tokens = (max_tokens.unwrap_or(st.cfg.max_tokens_default as u64) as usize).clamp(1, left);
-    let sampling = sampling_from(body, thinking);
+    let sampling = sampling_from(body, thinking, &spec.sampling);
     let stops = stops_from(body);
     Ok(Prepared {
         ids,
@@ -915,20 +916,23 @@ fn prepare(
 }
 
 /// Sampling parameters the way an OpenAI-style body asks for them; `thinking` picks the temperature/top_p defaults.
-fn sampling_from(body: &Value, thinking: bool) -> Sampling {
-    let f = |k: &str, d: f64| body[k].as_f64().unwrap_or(d) as f32;
+/// The request's sampling: what the body sets, else the model's defaults (`SamplingDefaults`: its
+/// `generation_config`, then the operator's environment), else the built-in values — a Qwen thinking recipe, kept
+/// for files that declare none.
+fn sampling_from(body: &Value, thinking: bool, d: &malleus_sched::catalog::SamplingDefaults) -> Sampling {
+    let f = |k: &str, d: f32| body[k].as_f64().map_or(d, |x| x as f32);
     Sampling {
-        temperature: f("temperature", if thinking { 0.6 } else { 0.7 }),
-        top_p: f("top_p", if thinking { 0.95 } else { 0.8 }),
-        top_k: body["top_k"].as_u64().unwrap_or(20) as usize,
-        min_p: f("min_p", 0.0),
+        temperature: f("temperature", d.temperature.unwrap_or(if thinking { 0.6 } else { 0.7 })),
+        top_p: f("top_p", d.top_p.unwrap_or(if thinking { 0.95 } else { 0.8 })),
+        top_k: body["top_k"].as_u64().map_or(d.top_k.unwrap_or(20), |k| k as usize),
+        min_p: f("min_p", d.min_p.unwrap_or(0.0)),
         seed: body["seed"].as_u64().unwrap_or_else(now),
         // Repetition control. `repeat_penalty`/`repeat_last_n` are llama.cpp's names, the other two are OpenAI's;
         // absent or at their defaults they change nothing.
-        repeat_penalty: f("repeat_penalty", 1.0),
+        repeat_penalty: f("repeat_penalty", d.repeat_penalty.unwrap_or(1.0)),
         repeat_last_n: body["repeat_last_n"].as_u64().unwrap_or(64) as usize,
-        frequency_penalty: f("frequency_penalty", 0.0),
-        presence_penalty: f("presence_penalty", 0.0),
+        frequency_penalty: f("frequency_penalty", d.frequency_penalty.unwrap_or(0.0)),
+        presence_penalty: f("presence_penalty", d.presence_penalty.unwrap_or(0.0)),
     }
 }
 
@@ -1321,7 +1325,7 @@ async fn chat_completions(
     let p = prepare(
         &st,
         &r.chat,
-        r.spec.ctx,
+        &r.spec,
         &messages,
         images,
         body.get("tools"),
@@ -1402,7 +1406,7 @@ async fn completions(State(st): State<Shared>, h: HeaderMap, Json(body): Json<Va
         no_think_prefill: false,
         tail: 0,
         max_tokens,
-        sampling: sampling_from(&body, false),
+        sampling: sampling_from(&body, false, &r.spec.sampling),
         stops: stops_from(&body),
         logprobs: top_logprobs > 0,
         top_logprobs,
@@ -1612,7 +1616,7 @@ async fn anthropic_count_tokens(
     let p = prepare(
         &st,
         &r.chat,
-        r.spec.ctx,
+        &r.spec,
         &messages,
         images,
         body.get("tools"),
@@ -1636,7 +1640,7 @@ async fn anthropic_messages(
     let p = prepare(
         &st,
         &r.chat,
-        r.spec.ctx,
+        &r.spec,
         &messages,
         images,
         body.get("tools"),

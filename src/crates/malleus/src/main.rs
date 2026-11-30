@@ -2287,11 +2287,21 @@ fn build_catalog(models_dir: &Path, ctx: usize, default_model: Option<String>) -
                 }
             }
         }
+        // The sampling a request gets when it sets none: the model's own `generation_config`, then the operator's
+        // `MALLEUS_TEMPERATURE` & co. on top.
+        let sampling = converted
+            .as_ref()
+            .and_then(|g| g.meta_str("openmalleus.generation_config").ok())
+            .map(malleus_sched::catalog::SamplingDefaults::from_generation_config)
+            .unwrap_or_default()
+            .with_env();
+        eprintln!("sampling defaults for {id}: {sampling:?}");
         let spec = ModelSpec {
             id: Arc::from(id.as_str()),
             path,
             ctx,
             eos: Arc::from(eos),
+            sampling,
         };
         chats.insert(spec.id.clone(), Arc::new(chat));
         specs.push(spec);

@@ -2279,6 +2279,7 @@ mod status_tests {
             path: std::path::PathBuf::from("/dev/null"),
             ctx: 8,
             eos: Arc::from(Vec::<u32>::new()),
+            sampling: Default::default(),
         })
     }
 

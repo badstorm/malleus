@@ -1,4 +1,5 @@
-//! The models one server can serve: their API ids, their files and the stop tokens their tokenizer knows.
+//! The models one server can serve: their API ids, their files, the stop tokens their tokenizer knows and the
+//! sampling they are served with when a request leaves it out.
 //!
 //! The catalog is built once at startup from the files under the models directory. Requests only carry an id that
 //! was found here: a path in a request body is never opened.
@@ -19,6 +20,90 @@ pub struct ModelSpec {
     pub ctx: usize,
     /// End-of-sequence ids of the model's tokenizer.
     pub eos: Arc<[u32]>,
+    /// The sampling a request gets for each parameter it does not set (see `SamplingDefaults`).
+    pub sampling: SamplingDefaults,
+}
+
+/// The sampling a model is served with when the request leaves a parameter out. `None` leaves the API's built-in
+/// value. Built from the model's own `generation_config` (`from_generation_config`), then the operator's environment
+/// on top (`with_env`): the request's parameters win over both.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SamplingDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
+    pub min_p: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+}
+
+impl SamplingDefaults {
+    /// The sampling a `generation_config.json` declares. A config that names no sampling field (or no config) says
+    /// nothing, and the built-in values stay; one that does is the model's recipe, so a truncation it does not name
+    /// is off — `top_p` 1, `top_k` 0, `min_p` 0 — rather than the built-in one tuned for another model (an
+    /// Inkling-2-Mini declares only `temperature` 1.0). `do_sample: false` is greedy.
+    pub fn from_generation_config(json: &str) -> Self {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+            return Self::default();
+        };
+        let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
+        let named = [
+            "do_sample",
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+        ]
+        .iter()
+        .any(|k| v.get(*k).is_some());
+        if !named {
+            return Self::default();
+        }
+        let greedy = v.get("do_sample").and_then(|x| x.as_bool()) == Some(false);
+        Self {
+            temperature: Some(if greedy { 0.0 } else { f("temperature").unwrap_or(1.0) }),
+            top_p: Some(f("top_p").unwrap_or(1.0)),
+            top_k: Some(v.get("top_k").and_then(|x| x.as_u64()).unwrap_or(0) as usize),
+            min_p: Some(f("min_p").unwrap_or(0.0)),
+            repeat_penalty: f("repetition_penalty"),
+            presence_penalty: None,
+            frequency_penalty: None,
+        }
+    }
+
+    /// The operator's override: `MALLEUS_TEMPERATURE`, `MALLEUS_TOP_P`, `MALLEUS_TOP_K`, `MALLEUS_MIN_P`,
+    /// `MALLEUS_REPEAT_PENALTY`, `MALLEUS_PRESENCE_PENALTY`, `MALLEUS_FREQUENCY_PENALTY`, for every model served.
+    pub fn with_env(self) -> Self {
+        self.with(|k| std::env::var(k).ok())
+    }
+
+    fn with(mut self, var: impl Fn(&str) -> Option<String>) -> Self {
+        let f = |k: &str| var(k).and_then(|v| v.trim().parse::<f32>().ok());
+        if let Some(x) = f("MALLEUS_TEMPERATURE") {
+            self.temperature = Some(x);
+        }
+        if let Some(x) = f("MALLEUS_TOP_P") {
+            self.top_p = Some(x);
+        }
+        if let Some(x) = var("MALLEUS_TOP_K").and_then(|v| v.trim().parse::<usize>().ok()) {
+            self.top_k = Some(x);
+        }
+        if let Some(x) = f("MALLEUS_MIN_P") {
+            self.min_p = Some(x);
+        }
+        if let Some(x) = f("MALLEUS_REPEAT_PENALTY") {
+            self.repeat_penalty = Some(x);
+        }
+        if let Some(x) = f("MALLEUS_PRESENCE_PENALTY") {
+            self.presence_penalty = Some(x);
+        }
+        if let Some(x) = f("MALLEUS_FREQUENCY_PENALTY") {
+            self.frequency_penalty = Some(x);
+        }
+        self
+    }
 }
 
 /// The models discovered at startup, with the optional default first.
@@ -116,7 +201,47 @@ mod tests {
             path: PathBuf::from(format!("/models/{id}.malleus")),
             ctx: 8192,
             eos: Arc::from([]),
+            sampling: SamplingDefaults::default(),
         }
+    }
+
+    #[test]
+    fn a_generation_config_is_the_models_recipe() {
+        // Inkling-2-Mini: only a temperature, so no truncation.
+        let d =
+            SamplingDefaults::from_generation_config(r#"{"do_sample": true, "temperature": 1.0, "eos_token_id": 1}"#);
+        assert_eq!(d.temperature, Some(1.0));
+        assert_eq!((d.top_p, d.top_k, d.min_p), (Some(1.0), Some(0), Some(0.0)));
+        assert_eq!(d.repeat_penalty, None);
+        // Qwen3.8: the three it names.
+        let d = SamplingDefaults::from_generation_config(r#"{"temperature": 1.0, "top_k": 20, "top_p": 0.95}"#);
+        assert_eq!((d.temperature, d.top_p, d.top_k), (Some(1.0), Some(0.95), Some(20)));
+        // Greedy, and a config that names no sampling field at all (or is not JSON): the built-ins stay.
+        assert_eq!(
+            SamplingDefaults::from_generation_config(r#"{"do_sample": false}"#).temperature,
+            Some(0.0)
+        );
+        assert_eq!(
+            SamplingDefaults::from_generation_config(r#"{"eos_token_id": 2}"#),
+            SamplingDefaults::default()
+        );
+        assert_eq!(
+            SamplingDefaults::from_generation_config("not json"),
+            SamplingDefaults::default()
+        );
+    }
+
+    #[test]
+    fn the_environment_overrides_the_generation_config() {
+        let d = SamplingDefaults::from_generation_config(r#"{"temperature": 1.0, "top_k": 20}"#).with(|k| match k {
+            "MALLEUS_TEMPERATURE" => Some("0.6".into()),
+            "MALLEUS_PRESENCE_PENALTY" => Some(" 1.5 ".into()),
+            "MALLEUS_TOP_K" => Some("nope".into()),
+            _ => None,
+        });
+        assert_eq!(d.temperature, Some(0.6));
+        assert_eq!(d.presence_penalty, Some(1.5));
+        assert_eq!(d.top_k, Some(20), "an unparsable value leaves the model's");
     }
 
     #[test]

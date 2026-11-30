@@ -839,6 +839,7 @@ dependencies = [
  "anyhow",
  "malleus-hip",
  "malleus-model",
+ "serde_json",
  "tokio",
 ]
 
