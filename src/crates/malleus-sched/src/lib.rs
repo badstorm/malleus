@@ -794,6 +794,24 @@ fn prompt_pieces(start: usize, end: usize, quantum: usize) -> Vec<(usize, usize)
     (start..end).step_by(q).map(|s| (s, (s + q).min(end) - s)).collect()
 }
 
+/// Cuts the prefill piece that crosses `at` in two, so that one ends exactly there, and returns its index: the state
+/// saved after it is the conversation up to `at`, which is where the next turn of that conversation starts over.
+/// `None` when `at` is not strictly inside the prompt (nothing to save) or already on a piece boundary (nothing to
+/// cut). The pieces stay contiguous, non-empty and no longer than the quantum they were built with.
+fn snapshot_piece(pieces: &mut Vec<(usize, usize)>, at: usize, total: usize) -> Option<usize> {
+    if at == 0 || at >= total {
+        return None;
+    }
+    if let Some(i) = pieces.iter().position(|(s, len)| s + len == at) {
+        return Some(i);
+    }
+    let i = pieces.iter().position(|(s, len)| *s < at && at < s + len)?;
+    let (s, len) = pieces[i];
+    pieces[i] = (s, at - s);
+    pieces.insert(i + 1, (at, s + len - at));
+    Some(i)
+}
+
 /// The free slot a request starts on: the one whose session already holds the longest prefix of `prompt`, so a
 /// conversation keeps hitting its own prompt cache whatever the interleaving, else the first free one.
 fn pick_slot(free: &[usize], cached: &[&[u32]], prompt: &[u32]) -> Option<usize> {
@@ -1087,7 +1105,7 @@ impl Worker {
         } else {
             self.quantum
         };
-        let pieces: Vec<(usize, usize)> = if image_req {
+        let mut pieces: Vec<(usize, usize)> = if image_req {
             let blocks = image_blocks(&image_inserts, self.model.cfg.hidden);
             image_pieces(total - cached_tokens, &blocks, quantum)
                 .into_iter()
@@ -1099,19 +1117,13 @@ impl Worker {
         let snap_at = req
             .snapshot_at
             .filter(|&c| max_snaps > 0 && c > cached_tokens && c < total);
+        // The snapshot the next turn wants is the state right where its prompt starts over. When that point falls
+        // inside a piece — a prompt that ends in tokens the conversation does not reproduce (`Request::snapshot_at`) —
+        // the piece is cut there: saving a quantum early means prefilling that quantum again on every turn.
         let mid = if image_req {
             None
         } else {
-            snap_at.and_then(|at| {
-                let mut best = None;
-                for (i, (s, len)) in pieces.iter().enumerate() {
-                    let end = s + len;
-                    if end <= at && end < total {
-                        best = Some(i);
-                    }
-                }
-                best
-            })
+            snap_at.and_then(|at| snapshot_piece(&mut pieces, at, total))
         };
         ok_or_empty(pieces.len())?;
         Ok(Active {
@@ -1898,6 +1910,30 @@ mod tests {
             }
         }
         assert!(prompt_pieces(5, 5, 16).is_empty(), "nothing left to prefill");
+    }
+
+    /// The snapshot the next turn restores has to be the state exactly where that turn's prompt starts over: the
+    /// piece that crosses the point is cut, and the invariants of the pieces survive the cut.
+    #[test]
+    fn the_snapshot_piece_is_cut_where_the_next_turn_starts() {
+        let mut p = prompt_pieces(0, 100, 32);
+        assert_eq!(snapshot_piece(&mut p, 70, 100), Some(2));
+        assert_eq!(p[2..4], [(64, 6), (70, 26)], "the piece that crossed 70 is cut there");
+        assert_eq!(p[3].0 + p[3].1, 96, "and the rest of it follows");
+        for (s, len) in &p {
+            assert!(*len > 0 && *len <= 32, "piece {s}+{len} over the quantum");
+        }
+        for w in p.windows(2) {
+            assert_eq!(w[0].0 + w[0].1, w[1].0, "contiguous after the cut");
+        }
+        // Already on a boundary: nothing to cut, and that piece is the one to save.
+        let mut p = prompt_pieces(0, 100, 32);
+        assert_eq!(snapshot_piece(&mut p, 64, 100), Some(1));
+        assert_eq!(p.len(), 4, "no piece is added for a boundary");
+        // Outside the prompt: no state to save there.
+        assert_eq!(snapshot_piece(&mut p, 0, 100), None);
+        assert_eq!(snapshot_piece(&mut p, 100, 100), None);
+        assert_eq!(snapshot_piece(&mut p, 101, 100), None);
     }
 
     /// A conversation keeps hitting its own prompt cache: the free slot that already holds a prefix of the prompt

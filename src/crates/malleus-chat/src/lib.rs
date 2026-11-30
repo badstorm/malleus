@@ -10,7 +10,13 @@ use tokenizers::Tokenizer;
 /// What a request that turns thinking off gets appended after the template's generation prompt, for a family whose
 /// template only exposes a reasoning *level* (Inkling-2's `effort_map`): an assistant turn whose reasoning block is
 /// already closed, so the first generated token is the text.
-const NO_THINK_PREFILL: &str = "<|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|>";
+///
+/// These tokens are not part of the conversation: the next turn renders the assistant message it was given, which
+/// for text-only output is `<|message_model|><|content_text|>…` with no empty reasoning segment. Nothing that carries
+/// this suffix is therefore a prefix of the next prompt, so the prompt snapshot has to stop in front of it
+/// ([`Chat::generation_suffix`]).
+pub const NO_THINK_PREFILL: &str =
+    "<|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|>";
 
 pub struct Chat {
     tok: Tokenizer,
@@ -110,7 +116,6 @@ impl Chat {
 
     pub fn render(&self, messages: &serde_json::Value, o: &RenderOptions) -> Result<String> {
         let mut ctx = json!({ "messages": messages, "add_generation_prompt": o.add_generation_prompt });
-        let mut prefill_no_think = false;
         if let Some(t) = o.enable_thinking {
             ctx["enable_thinking"] = json!(t);
         }
@@ -121,24 +126,36 @@ impl Chat {
             // `enable_thinking`: the same request has to reach it as that effort.
             ctx["reasoning_effort"] = json!("no_think");
         } else if o.enable_thinking == Some(false) && self.template.contains("effort_map") {
-            // (see the end of this function: the level alone does not turn the block off)
             // A template that takes the reasoning flag as a level (`effort_map`, Inkling-2) ignores `enable_thinking`
-            // too, and its lowest level is the one that turns the block off.
+            // too, and its lowest level is the one that turns the block off; the pre-fill that makes a level into a
+            // switch is `generation_suffix`'s.
             ctx["reasoning_effort"] = json!("none");
-            // ... and the level is only a hint: measured on Inkling-2, level 0 still writes ~65 words of reasoning
-            // before the text, which for a translation bot is the whole budget (its `max_tokens` follows the chunk
-            // length) and comes back empty with `finish_reason=length`. A request that says `enable_thinking: false`
-            // means it, so the turn is pre-filled with an empty reasoning block: the model starts writing its text.
-            prefill_no_think = true;
         }
         if let Some(t) = o.tools {
             ctx["tools"] = t.clone();
         }
         let mut out = self.env.get_template("chat")?.render(Value::from_serialize(&ctx))?;
-        if prefill_no_think && o.add_generation_prompt {
-            out.push_str(NO_THINK_PREFILL);
-        }
+        out.push_str(self.generation_suffix(o));
         Ok(out)
+    }
+
+    /// The tokens [`Self::render`] appends after the template's own text: [`NO_THINK_PREFILL`] for a request that
+    /// turns thinking off on a template that only takes the flag as a level (`effort_map`, Inkling-2), nothing
+    /// otherwise.
+    ///
+    /// A level of 0 is a hint and not a switch — measured on Inkling-2 it still writes ~65 words of reasoning before
+    /// the text, which for a request whose budget is proportional to its input is the whole budget — so the turn is
+    /// pre-filled with an empty reasoning block and the first generated token is the text.
+    ///
+    /// These are the only tokens a prompt carries that the next turn of the same conversation does not reproduce: the
+    /// caller cuts them off the prompt snapshot, because a state that ends inside them can never be restored.
+    pub fn generation_suffix(&self, o: &RenderOptions) -> &'static str {
+        let no_think_level = o.add_generation_prompt
+            && o.reasoning_effort.is_none()
+            && o.enable_thinking == Some(false)
+            && !self.template.contains("'no_think'")
+            && self.template.contains("effort_map");
+        if no_think_level { NO_THINK_PREFILL } else { "" }
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -332,9 +349,53 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(render(Some(false)), "none");
+        // Thinking off reaches the template as the lowest level *and* closes the block with the pre-fill; the level
+        // alone is a hint (see `generation_suffix`). Thinking on and the absent flag leave the turn to the model.
+        assert_eq!(render(Some(false)), format!("none{NO_THINK_PREFILL}"));
         assert_eq!(render(Some(true)), "0.9");
         assert_eq!(render(None), "0.9");
+    }
+
+    /// The tokens the renderer appends after the template's own text are the ones the next turn does not reproduce,
+    /// so the caller has to see them: `generation_suffix` names the condition `render` appends by.
+    #[test]
+    fn the_no_think_pre_fill_is_part_of_the_rendered_turn() {
+        let body = br#"{"version":"1.0","model":{"type":"BPE","vocab":{},"merges":[]},"added_tokens":[]}"#;
+        let level = Chat::from_parts(
+            body,
+            r#"{%- set effort_map = {"none": 0.0, "high": 0.9} -%}turn"#.to_string(),
+        )
+        .unwrap();
+        let opts = |t: Option<bool>, e: Option<&'static str>, prompt: bool| RenderOptions {
+            add_generation_prompt: prompt,
+            enable_thinking: t,
+            reasoning_effort: e,
+            tools: None,
+        };
+        // Thinking off, no explicit effort, a template that only takes the flag as a level: the block is closed here.
+        let ask = opts(Some(false), None, true);
+        assert_eq!(level.generation_suffix(&ask), NO_THINK_PREFILL);
+        assert!(
+            level
+                .render(&serde_json::json!([]), &ask)
+                .unwrap()
+                .ends_with(NO_THINK_PREFILL)
+        );
+        // An explicit effort wins: the level the client asked for is the one the template writes.
+        assert_eq!(level.generation_suffix(&opts(Some(false), Some("low"), true)), "");
+        // Thinking on: the model writes the block itself, and nothing is appended.
+        assert_eq!(level.generation_suffix(&opts(Some(true), None, true)), "");
+        // No generation prompt (a scoring or continuation call): there is no turn to close.
+        assert_eq!(level.generation_suffix(&opts(Some(false), None, false)), "");
+        // A template that switches reasoning off itself (the `'no_think'` effort of the Hy4 family) needs no
+        // pre-fill: the block is off where the template says so.
+        let own = Chat::from_parts(
+            body,
+            r#"{%- set effort_map = {"none": 0.0} -%}{%- if reasoning_effort == 'no_think' -%}off{%- endif -%}"#
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(own.generation_suffix(&ask), "");
     }
 
     #[test]
