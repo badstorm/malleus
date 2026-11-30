@@ -153,6 +153,53 @@ pub(crate) fn mls8_of(l: &Linear) -> Result<(&DeviceBuffer, &DeviceBuffer)> {
     }
 }
 
+/// Requantizes an MLS8 matrix (same rotation) to MLS2, for a draft head that only proposes: half the bytes of the
+/// MLS4 copy per pass, and a coarser grid that can only cost acceptance, never correctness.
+pub(crate) fn mls8_to_mls2(q8: &DeviceBuffer, s8: &DeviceBuffer, n: usize, k: usize) -> Result<Linear> {
+    use malleus_gguf::quant::{BLOCK, Int2Grid, quantize_group_int2};
+    let q: Vec<i8> = q8.download(n * k)?;
+    let s: Vec<f32> = s8.download(n)?;
+    let g = k / BLOCK;
+    let mut q2 = vec![0u8; n * k / 4];
+    let mut s2 = vec![half::f16::ZERO; n * g];
+    let threads = std::thread::available_parallelism().map_or(4, |v| v.get());
+    let rows = n.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for ((qc, sc2), (i, q8c)) in q2
+            .chunks_mut(rows * k / 4)
+            .zip(s2.chunks_mut(rows * g))
+            .zip(q.chunks(rows * k).enumerate())
+        {
+            let s = &s;
+            sc.spawn(move || {
+                let mut grp = [0f32; BLOCK];
+                for r in 0..q8c.len() / k {
+                    let row_s = s[i * rows + r];
+                    for j in 0..g {
+                        let src = &q8c[r * k + j * BLOCK..r * k + (j + 1) * BLOCK];
+                        for (e, v) in grp.iter_mut().enumerate() {
+                            *v = src[e] as f32 * row_s;
+                        }
+                        let (codes, gs) = quantize_group_int2(&grp, Int2Grid::E2m1);
+                        sc2[r * g + j] = half::f16::from_f32(gs);
+                        let at = r * k / 4 + j * (BLOCK / 4);
+                        qc[at..at + BLOCK / 4].copy_from_slice(&codes);
+                    }
+                }
+            });
+        }
+    });
+    Ok(Linear {
+        w: Weights::Mls2 {
+            q: DeviceBuffer::from_slice(&q2)?,
+            sc: DeviceBuffer::from_slice(&s2)?,
+        },
+        prefill: None,
+        n,
+        k,
+    })
+}
+
 /// MLS4 projections sharing an input stacked by rows for decode: one GEMV writing up to 4 output buffers.
 pub(crate) struct Merged {
     pub(crate) q: DeviceBuffer,
