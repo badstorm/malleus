@@ -13,17 +13,17 @@ use crate::upload::Uploader;
 use crate::weights::*;
 use std::collections::HashMap;
 
-/// `MALLEUS_D16`: 4 runs the whole table `d16_slices` documents on the 16-row GEMM, 3 (default) stops before
+/// `MALLEUS_D16`: 4 (default) runs the whole table `d16_slices` documents on the 16-row GEMM, 3 stops before
 /// DeltaNet's merged tensor, 2 is the table of #186 (the mixers and the merged attention tensor), 1 keeps only the
 /// mixers, 0 leaves every projection on the GEMV. The non-default values are the arms of the served A/B of issues
-/// #186 and #193.
+/// #186, #193 and #209.
 fn d16_mode() -> u8 {
     match std::env::var("MALLEUS_D16").unwrap_or_default().as_str() {
         "0" | "off" => 0,
         "1" | "mix" => 1,
         "2" | "merged" => 2,
-        "4" | "all" => 4,
-        _ => 3,
+        "3" | "mixed" => 3,
+        _ => 4,
     }
 }
 
@@ -54,8 +54,8 @@ pub struct Model {
     /// per tensor on the first decode step that uses it and keyed by the matrix's device address and K.
     pub(crate) d16q: std::sync::Mutex<HashMap<(u64, usize), DeviceBuffer>>,
     /// Which shapes take the 16-row dense GEMM (`MALLEUS_D16`): 0 off (every projection on the GEMV), 1 the two
-    /// hyper-connection mixers, 2 adds the merged attention tensor (the table of #186), 3 (default) adds `o_proj`,
-    /// 4 adds DeltaNet's merged tensor. The non-default values are the arms of the served A/B of #186 and #193.
+    /// hyper-connection mixers, 2 adds the merged attention tensor (the table of #186), 3 adds `o_proj`, 4 (default)
+    /// adds DeltaNet's merged tensor. The non-default values are the arms of the served A/B of #186, #193 and #209.
     pub(crate) d16: u8,
     /// Inverse RoPE frequencies blended by YaRN (`MALLEUS_ROPE_YARN` > 1): `rot_dim / 2` fp32, or None for the plain
     /// `1 / theta^(2j/rot)` the kernels compute inline. The blend depends on the wavelength of every index, so it is
@@ -1292,9 +1292,10 @@ impl Model {
             // variant and the repacked weights, a win at every t >= 2.
             (2560, 6144) if self.d16 >= 3 => Some((5, true)),
             // The merged attention tensor (q, k, v and the indexer, 13952 columns): ~15 us a launch weighted by the
-            // verify width, from five rows up. DeltaNet's merged 16384 wins the same 21 % at six rows but costs
-            // 0.6 points of `golden --decode` argmax, so it stays behind `MALLEUS_D16=4`.
+            // verify width, from five rows up.
             (13952, 2560) if self.d16 >= 2 => Some((1, false)),
+            // DeltaNet's merged 16384x2560: with the group scale applied to the 128-K partial the GEMM is as exact
+            // as the GEMV (1e-6 against 1.5e-3) and 21 % faster at six rows.
             (16384, 2560) if self.d16 >= 4 => Some((1, false)),
             _ => None,
         }
