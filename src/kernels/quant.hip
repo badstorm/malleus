@@ -875,6 +875,10 @@ __device__ __forceinline__ void d16_core(float* out, float* o1, float* o2, float
     const __half2 bias = {(_Float16)1032.f, (_Float16)1032.f};
     __shared__ __attribute__((aligned(16))) _Float16 xs[16][D16_ASTRIDE];
     for (int kc = kb; kc < ke; kc += D16_BK) {
+        // The 128-K partial of this chunk: the weights stay exact f16 integers and the group scale is applied
+        // once, at the end (the serial GEMV's arithmetic). Scaling each weight to f16 instead costs 1.5e-3 of
+        // absolute error on these shapes -- three orders of magnitude more -- for the same time.
+        d16f8 g = {0, 0, 0, 0, 0, 0, 0, 0};
         if constexpr (STAGE) {
             __syncthreads();
             const int r = tid >> 4, part = tid & 15, koff = kc + part * 8;
@@ -900,9 +904,6 @@ __device__ __forceinline__ void d16_core(float* out, float* o1, float* o2, float
 #pragma unroll
         for (int sq = 0; sq < D16_BK / 16; ++sq) {
             const int kg = kc + sq * 16;
-            // Two group scales cover the 128 K of the chunk; read each once.
-            const __half2 s2 = {(__half)__half2float(sc[(size_t)nw * G + (kc >> 7) + (sq >> 3)]),
-                                (__half)__half2float(sc[(size_t)nw * G + (kc >> 7) + (sq >> 3)])};
             const uint4 vv = wv[sq >> 1];
             const uint32_t w[2] = {((sq & 1) ? vv.z : vv.x) ^ 0x88888888u, ((sq & 1) ? vv.w : vv.y) ^ 0x88888888u};
             D16H bf;
@@ -911,8 +912,7 @@ __device__ __forceinline__ void d16_core(float* out, float* o1, float* o2, float
 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
                     const uint32_t bits = ((w[i] >> (4 * p)) & 0x000F000Fu) | 0x64006400u;
-                    const __half2 h = __builtin_bit_cast(__half2, bits) - bias;
-                    bf.h2[i * 4 + p] = h * s2;
+                    bf.h2[i * 4 + p] = __builtin_bit_cast(__half2, bits) - bias;
                 }
             // `hadamard128_hp` already stores each 8-half group as the (k, k + 4) pairs of the B fragment, so the
             // activation fragment is a plain load.
@@ -929,8 +929,11 @@ __device__ __forceinline__ void d16_core(float* out, float* o1, float* o2, float
                     af.u[1] = p[1];
                 }
             }
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af.v, bf.v, acc);
+            g = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af.v, bf.v, g);
         }
+        const float s = __half2float(sc[(size_t)nw * G + (kc >> 7)]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] += g[i] * s;
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
