@@ -68,7 +68,7 @@ Environment=MALLEUS_MEM_IGNORE=1
 Environment=MALLEUS_PREFILL_CHUNK=8192
 
 # Dense W4A4 projections: 1569 against 1545 tok/s of prefill on Flash-Next at chunk 8192 (a 5 471-token text; the
-# older "+8 %" was not reproducible at that chunk, issue #172). Not kept on Qwen3.6.
+# older "+8 %" was not reproduced at that chunk, issue #172). Not kept on Qwen3.6.
 #Environment=MALLEUS_DENSE_W4A4=1
 
 # Images are reduced to this many 16 px patches (2048 ≈ 15 s); the cost is quadratic.
