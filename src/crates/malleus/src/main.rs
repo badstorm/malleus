@@ -569,12 +569,20 @@ fn preflight(path: &Path, ctx: usize, chunk: Option<usize>) -> Result<()> {
         ),
         host: malleus_model::memplan::host_reserve_bytes(tables),
     };
-    malleus_model::memplan::check(
-        &path.display().to_string(),
-        per_slot,
-        &usage,
-        malleus_model::memplan::MemInfo::read(),
-    )
+    let info = malleus_model::memplan::MemInfo::read();
+    // GTT in use with nobody holding the GPU: memory a process that ended did not give back. The bytes can still
+    // add up and the allocations fail later, and a restart cannot fix it, so say it once and do not retry.
+    if let Some((used, total)) = info.and_then(|i| i.gtt_stranded()) {
+        eprintln!(
+            "memory: {:.1} GiB of the {:.1} GiB GTT window are in use and no process holds the GPU: memory a previous \
+             GPU process did not give back (an engine killed, a container removed with work in flight). Stopping \
+             and starting again does not release it; a reboot does. Not starting, and not retrying.",
+            used as f64 / (1u64 << 30) as f64,
+            total as f64 / (1u64 << 30) as f64
+        );
+        std::process::exit(0);
+    }
+    malleus_model::memplan::check(&path.display().to_string(), per_slot, &usage, info)
 }
 
 fn load_model(path: &Path) -> Result<Model> {

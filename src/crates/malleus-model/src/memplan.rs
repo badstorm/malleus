@@ -47,6 +47,12 @@ pub struct MemInfo {
     pub ram_total: Option<u64>,
     /// `mem_info_gtt_total` of the widest card, when readable.
     pub gtt_total: Option<u64>,
+    /// `mem_info_gtt_used` of that card, when readable: what the GPU address space already holds, other processes
+    /// included (`mem_get_info` reports the whole pool, not what is free).
+    pub gtt_used: Option<u64>,
+    /// How many processes the KFD lists at `/sys/class/kfd/kfd/proc`, when readable: whether the GTT in use has a
+    /// living owner or is memory a dead process did not give back.
+    pub kfd_procs: Option<usize>,
     /// The cgroup's `memory.max`, when it is set and visible.
     pub cgroup_total: Option<u64>,
     /// `MALLEUS_HOST_RAM_GIB`, when the operator set it.
@@ -73,6 +79,8 @@ impl MemInfo {
             available: field(text, "MemAvailable:")?,
             ram_total: Some(total),
             gtt_total: None,
+            gtt_used: None,
+            kfd_procs: None,
             cgroup_total: None,
             host_ram: None,
         })
@@ -87,7 +95,11 @@ impl MemInfo {
             out.push(format!("MemTotal {}", g(t)));
         }
         if let Some(t) = self.gtt_total {
-            out.push(format!("gtt {}", g(t)));
+            match (self.gtt_used, self.kfd_procs) {
+                (Some(u), Some(n)) => out.push(format!("gtt {} of them {} in use by {} process(es)", g(t), g(u), n)),
+                (Some(u), None) => out.push(format!("gtt {} of them {} in use", g(t), g(u))),
+                _ => out.push(format!("gtt {}", g(t))),
+            }
         }
         if let Some(t) = self.cgroup_total {
             out.push(format!("cgroup {}", g(t)));
@@ -155,6 +167,9 @@ impl MemInfo {
             available,
             ram_total: ram.map(|m| m.total),
             gtt_total: gtt.map(|m| m.total),
+            // The GTT in use and its holder count come from the card that answered, not from the min above.
+            gtt_used: gtt.and_then(|m| m.gtt_used),
+            kfd_procs: gtt.and_then(|m| m.kfd_procs),
             cgroup_total: cgroup.map(|m| m.total),
             host_ram: over,
         })
@@ -176,12 +191,37 @@ impl MemInfo {
                     available: total.saturating_sub(used),
                     ram_total: None,
                     gtt_total: Some(total),
+                    gtt_used: Some(used),
+                    kfd_procs: Self::read_kfd_procs(),
                     cgroup_total: None,
                     host_ram: None,
                 });
             }
         }
         best
+    }
+
+    /// How many pids the KFD lists as holding the GPU, or None when the file is not readable from here (a
+    /// container that does not mount `/sys/class/kfd` sees nothing, which is not the same as zero).
+    fn read_kfd_procs() -> Option<usize> {
+        let dir = std::fs::read_dir("/sys/class/kfd/kfd/proc").ok()?;
+        Some(
+            dir.flatten()
+                .filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok())
+                .count(),
+        )
+    }
+
+    /// GTT in use with no process holding the GPU: the driver kept the memory of a process that ended (a killed
+    /// engine, a container removed while its GPU work was in flight). Stopping and starting does not release it,
+    /// and a start on top of it can pass a budget in bytes and still fail the allocations.
+    pub fn gtt_stranded(&self) -> Option<(u64, u64)> {
+        let (used, total) = (self.gtt_used?, self.gtt_total?);
+        if self.kfd_procs? == 0 && used >= total / 8 && used >= GIB {
+            Some((used, total))
+        } else {
+            None
+        }
     }
 
     /// The cgroup's `memory.max` and `memory.current` (v2), when the limit is a number.
@@ -194,6 +234,8 @@ impl MemInfo {
             available: max.saturating_sub(used),
             ram_total: None,
             gtt_total: None,
+            gtt_used: None,
+            kfd_procs: None,
             cgroup_total: Some(max),
             host_ram: None,
         })
@@ -546,6 +588,45 @@ mod tests {
                            Buffers:            1024 kB\n";
 
     #[test]
+    fn gtt_in_use_without_a_holder_is_named() {
+        let base = MemInfo {
+            total: 128 * GIB,
+            available: 120 * GIB,
+            ram_total: None,
+            gtt_total: Some(133 * GIB),
+            gtt_used: Some(29 * GIB),
+            kfd_procs: Some(0),
+            cgroup_total: None,
+            host_ram: None,
+        };
+        assert_eq!(base.gtt_stranded(), Some((29 * GIB, 133 * GIB)));
+        // A process holds it: normal, not stranded.
+        let held = MemInfo {
+            kfd_procs: Some(2),
+            ..base
+        };
+        assert_eq!(held.gtt_stranded(), None);
+        // Nothing in use: normal start.
+        let free = MemInfo {
+            gtt_used: Some(GIB / 2),
+            ..base
+        };
+        assert_eq!(free.gtt_stranded(), None);
+        // No KFD listing (a container without /sys/class/kfd): unknown, never a diagnosis.
+        let blind = MemInfo {
+            kfd_procs: None,
+            ..base
+        };
+        assert_eq!(blind.gtt_stranded(), None);
+        // The line the pre-flight prints carries the figures and the holders.
+        let line = base.sources();
+        assert!(
+            line.contains("29.0 GiB") && line.contains("133.0 GiB") && line.contains("0 process"),
+            "{line}"
+        );
+    }
+
+    #[test]
     fn the_ngram_table_and_the_prefill_copies_are_not_counted() {
         let table = "model.language_model.layers.1.ple.ple_embedding.ngram_table";
         assert!(!uploaded(table, true));
@@ -576,6 +657,8 @@ mod tests {
             available: avail_gib * GIB,
             ram_total: Some(934 / 10 * GIB),
             gtt_total: None,
+            gtt_used: None,
+            kfd_procs: None,
             cgroup_total: None,
             host_ram: None,
         }
@@ -587,6 +670,8 @@ mod tests {
             available: (total_gib - used_gib) * GIB,
             ram_total: None,
             gtt_total: Some(total_gib * GIB),
+            gtt_used: None,
+            kfd_procs: None,
             cgroup_total: None,
             host_ram: None,
         }
@@ -598,6 +683,8 @@ mod tests {
             available: (max_gib - used_gib) * GIB,
             ram_total: None,
             gtt_total: None,
+            gtt_used: None,
+            kfd_procs: None,
             cgroup_total: Some(max_gib * GIB),
             host_ram: None,
         }
