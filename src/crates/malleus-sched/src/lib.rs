@@ -21,7 +21,7 @@ pub use catalog::{Catalog, ModelSpec};
 
 use anyhow::{Context, Result};
 use malleus_hip::DeviceBuffer;
-use malleus_model::image_pre::{PreConfig, decode, preprocess_inkling2, preprocess_rgb};
+use malleus_model::image_pre::{PreConfig, decode, inkling2_fit, preprocess_inkling2, preprocess_rgb};
 use malleus_model::mrope;
 use malleus_model::{GEMV_MAX_T, Model, Session, Snapshot};
 use std::sync::Arc;
@@ -961,7 +961,16 @@ impl Worker {
                 if let Some(vis) = self.model.inkling2_vision() {
                     // The processor pads to a multiple of 40 rather than resizing, so the budget is expressed in
                     // 20x20 patches — what the tower's quadratic attention actually costs — and bounds the padded
-                    // image here.
+                    // image here; an image over it is scaled down to fit.
+                    let budget = max_patches * 20 * 20;
+                    if h.div_ceil(patch) * w.div_ceil(patch) * patch * patch > budget {
+                        let (nh, nw) = inkling2_fit(h, w, patch, budget)?;
+                        eprintln!(
+                            "image {w}x{h} -> {nw}x{nh} ({} patches of {patch}x{patch}, cap {max_patches} of 20x20): the \
+                             vision tower is quadratic in the patches, MALLEUS_VISION_MAX_PATCHES raises the cap",
+                            nh.div_ceil(patch) * nw.div_ceil(patch)
+                        );
+                    }
                     let pre = preprocess_inkling2(
                         &rgb,
                         h,
@@ -970,7 +979,7 @@ impl Worker {
                             patch,
                             merge,
                             temporal: 1,
-                            max_pixels: max_patches * 20 * 20,
+                            max_pixels: budget,
                             ..Default::default()
                         },
                     )?;

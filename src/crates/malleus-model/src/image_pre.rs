@@ -201,25 +201,31 @@ pub fn preprocess_rgb(rgb: &[u8], h: usize, w: usize, cfg: &PreConfig) -> Result
     })
 }
 
-/// Inkling-2's processor (issue #74): **no resize**. The image is padded on the right and the bottom to a multiple
+/// Inkling-2's processor (issue #74): **no resize** within the budget. The image is padded on the right and the bottom to a multiple
 /// of the patch side (40) with `-1.0` *on the 0..255 scale* — which after the normalisation is not a neutral grey but
 /// -1.0078 — normalised by mean/std 0.5, and cut into one patch per vision token, row-major over the padded grid of
 /// `ceil(h / 40) x ceil(w / 40)`.
 ///
 /// The layout of a patch is the checkpoint's, channel last (`[y][x][c]`), not the Qwen tower's `[c][y][x]`: the
 /// reference hands the tower `(patches, 40, 40, 3)` straight from the processor's reshape.
+///
+/// `max_pixels` bounds the padded image. An image whose padded grid is over it is first scaled down, aspect ratio
+/// kept, to the largest size whose padded grid fits — the way the other family's processor resizes to its budget —
+/// instead of being refused: a 1440x900 screenshot is 828 patches, over the default budget of 819 200 pixels. An
+/// image within the budget is not touched, so its pixels stay bit-identical to the reference processor's.
 pub fn preprocess_inkling2(rgb: &[u8], h: usize, w: usize, cfg: &PreConfig) -> Result<Preprocessed> {
     ensure!(h > 0 && w > 0, "empty image");
     let p = cfg.patch;
     ensure!(p > 0, "patch side");
+    let (nh, nw) = inkling2_fit(h, w, p, cfg.max_pixels)?;
+    let resized;
+    let (rgb, h, w) = if (nh, nw) == (h, w) {
+        (rgb, h, w)
+    } else {
+        resized = resize_bicubic(rgb, h, w, nh, nw);
+        (&resized[..], nh, nw)
+    };
     let (rows, cols) = (h.div_ceil(p), w.div_ceil(p));
-    // `max_pixels` bounds the padded image the way the other family bounds the resized one.
-    ensure!(
-        rows * p * cols * p <= cfg.max_pixels,
-        "image {w}x{h} would be {} patches of {p}x{p}, over max_pixels={}",
-        rows * cols,
-        cfg.max_pixels
-    );
     let pad: [f32; 3] = [0, 1, 2].map(|c| ((-1.0f32 / 255.0) - cfg.mean[c]) / cfg.std[c]);
     let mut pixels = Vec::with_capacity(rows * cols * p * p * 3);
     for r in 0..rows {
@@ -248,6 +254,30 @@ pub fn preprocess_inkling2(rgb: &[u8], h: usize, w: usize, cfg: &PreConfig) -> R
     })
 }
 
+/// The size an image is brought to before Inkling-2's padding: itself when its padded grid of `p`-pixel patches fits
+/// in `max_pixels`, otherwise the largest aspect-preserving reduction whose padded grid does.
+pub fn inkling2_fit(h: usize, w: usize, p: usize, max_pixels: usize) -> Result<(usize, usize)> {
+    ensure!(h > 0 && w > 0, "empty image");
+    ensure!(
+        p > 0 && max_pixels >= p * p,
+        "max_pixels={max_pixels} is under one patch of {p}x{p}"
+    );
+    let fits = |h: usize, w: usize| h.div_ceil(p) * w.div_ceil(p) * p * p <= max_pixels;
+    if fits(h, w) {
+        return Ok((h, w));
+    }
+    // Start from the scale that matches the area and shrink until the padding on the edges fits too; it ends at
+    // worst at 1x1, which is one patch.
+    let mut s = (max_pixels as f64 / (h * w) as f64).sqrt().min(1.0);
+    loop {
+        let (nh, nw) = (((h as f64 * s) as usize).max(1), ((w as f64 * s) as usize).max(1));
+        if fits(nh, nw) {
+            return Ok((nh, nw));
+        }
+        s *= 0.995;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +287,24 @@ mod tests {
         assert_eq!(smart_resize(512, 512, 32, 65536, 1 << 30).unwrap(), (512, 512));
         assert_eq!(smart_resize(96, 96, 32, 65536, 1 << 30).unwrap(), (256, 256));
         assert_eq!(smart_resize(517, 333, 32, 65536, 1 << 30).unwrap(), (512, 320));
+    }
+
+    #[test]
+    fn inkling2_fit_keeps_images_in_budget_and_shrinks_the_others() {
+        let budget = 2048 * 20 * 20;
+        // Within the budget: untouched, whatever the padding.
+        assert_eq!(inkling2_fit(880, 880, 40, budget).unwrap(), (880, 880));
+        assert_eq!(inkling2_fit(1, 1, 40, budget).unwrap(), (1, 1));
+        // A 1440x900 screenshot (828 patches of 40x40) is scaled down, aspect ratio kept, to a grid that fits.
+        let (h, w) = inkling2_fit(900, 1440, 40, budget).unwrap();
+        assert!(h.div_ceil(40) * w.div_ceil(40) * 1600 <= budget);
+        assert!(h < 900 && w < 1440 && h > 600);
+        assert!(((w as f64 / h as f64) - 1.6).abs() < 0.01);
+        // Extreme shapes and a one-patch budget still end in a single patch.
+        assert_eq!(inkling2_fit(5000, 5000, 40, 1600).unwrap(), (40, 40));
+        let (h, w) = inkling2_fit(10, 20000, 40, budget).unwrap();
+        assert!(h >= 1 && h.div_ceil(40) * w.div_ceil(40) * 1600 <= budget);
+        assert!(inkling2_fit(10, 10, 40, 1599).is_err());
     }
 
     #[test]
