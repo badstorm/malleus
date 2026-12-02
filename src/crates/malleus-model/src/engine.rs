@@ -1391,8 +1391,19 @@ impl Model {
         // a transform folds it in `rot_quant_i4_row`, the int4 twin of the int8 row path, so o_proj and out_proj no
         // longer have to stay on int8 and on the MLS8 copy of their weights.
         let plain = matches!(act, Act::X(_) | Act::Same(_) | Act::SiluMul(..));
-        let a4 =
-            dense_w4a4() && matches!(w.w, Weights::Mls4 { .. }) && (plain || (dense_w4a4_acts() && self.fused_ok(t)));
+        let a4 = dense_w4a4()
+            && matches!(w.w, Weights::Mls4 { .. })
+            && (plain || (dense_w4a4_acts() && self.fused_ok(t)))
+            && dense_a4_shape(w.n, w.k);
+        if dense_a4_trace() {
+            // `MALLEUS_DENSE_A4_TRACE=1`: one line per projection shape, the input of the sensitivity sweep (#172).
+            static SEEN: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&(w.n, w.k)) {
+                seen.push((w.n, w.k));
+                eprintln!("dense prefill: n={} k={} t={} plain={} a4={}", w.n, w.k, t, plain, a4);
+            }
+        }
         // Weights at 4 bits with int8 activations for a transform input: only the weight bytes change, and those are
         // what the MLS8 copy costs.
         let a8g = !a4
