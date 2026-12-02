@@ -389,3 +389,37 @@ pub(crate) static ENV_DENSE_W4A8_ACTS: std::sync::LazyLock<bool> =
 pub fn dense_w4a8_acts() -> bool {
     *ENV_DENSE_W4A8_ACTS
 }
+
+/// `MALLEUS_DENSE_A4_SHAPES=nxk,...`: restrict the int4-activation prefill to the listed projections, by `(n, k)`.
+/// The per-family sweep of #172 needs one family on A4 and the rest on int8 in the same run, which no value of
+/// `MALLEUS_DENSE_W4A4` gives (`acts` moves `o_proj`/`out_proj` together with the plain GEMMs). Empty, the default,
+/// means every shape the other switches allow. Note that `fuse` still returns `None` while `dense_w4a4()` is set, so
+/// the shapes left on int8 lose the fused launch: a sweep arm measures quality, not the final speed of that mix.
+pub(crate) static ENV_DENSE_A4_SHAPES: std::sync::LazyLock<Vec<(usize, usize)>> = std::sync::LazyLock::new(|| {
+    std::env::var("MALLEUS_DENSE_A4_SHAPES").map_or_else(
+        |_| Vec::new(),
+        |v| {
+            v.split(',')
+                .filter_map(|s| {
+                    let (n, k) = s.trim().split_once(['x', 'X'])?;
+                    Some((n.trim().parse().ok()?, k.trim().parse().ok()?))
+                })
+                .collect()
+        },
+    )
+});
+
+/// Whether this projection shape may run int4 activations; the sweep list narrows the other switches.
+pub fn dense_a4_shape(n: usize, k: usize) -> bool {
+    let list = &*ENV_DENSE_A4_SHAPES;
+    list.is_empty() || list.contains(&(n, k))
+}
+
+/// `MALLEUS_DENSE_A4_TRACE=1`: name every dense projection shape with the activation format the prefill chose, once
+/// per shape. What the sensitivity sweep of #172 needs to know which `nxk` to put in `MALLEUS_DENSE_A4_SHAPES`.
+pub(crate) static ENV_DENSE_A4_TRACE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("MALLEUS_DENSE_A4_TRACE").is_ok_and(|v| v == "1"));
+
+pub fn dense_a4_trace() -> bool {
+    *ENV_DENSE_A4_TRACE
+}
