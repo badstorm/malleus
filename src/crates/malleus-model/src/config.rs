@@ -376,7 +376,7 @@ pub struct Hy4Engram {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     Qwen35,
-    Qwen4Exp,
+    Qwen4,
     Ling3,
     /// Hy4-flash (`hy_v4_flash`): iHC streams, gated MLA with a learned sink, hybrid indexed/sliding attention,
     /// latent MoE and the Engram n-gram memories. Issue #40.
@@ -393,7 +393,7 @@ impl Family {
     pub fn from_model_type(t: &str) -> Option<Family> {
         Some(match t {
             "qwen3_5" | "qwen3_5_moe" => Family::Qwen35,
-            "qwen4_exp" | "qwen4_moe" => Family::Qwen4Exp,
+            "qwen4_exp" | "qwen4_moe" => Family::Qwen4,
             "bailing_hybrid" => Family::Ling3,
             "hy_v4_flash" => Family::Hy4,
             "inkling2" | "inkling2_loop" | "inkling2_text" | "inkling2_loop_text" => Family::Inkling2,

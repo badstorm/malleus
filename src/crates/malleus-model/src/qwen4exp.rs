@@ -333,7 +333,7 @@ pub(crate) fn permute_hc_up(l: &mut Linear, cnt: usize, hidden: usize) -> Result
         Weights::Mls4 { q, sc } => {
             permute_hc_rows(q, sc, l.n, k / 2, 2 * (k / malleus_gguf::quant::BLOCK), cnt, hidden)?
         }
-        // Hyper-connections only exist in Qwen4Exp, whose mixing is MLS4 or MLS8.
+        // Hyper-connections only exist in Qwen4, whose mixing is MLS4 or MLS8.
         Weights::Mls2 { .. } | Weights::Mls3 { .. } | Weights::Bf16(_) => return Ok(false),
     }
     if let Some((q, sc)) = &mut l.prefill {

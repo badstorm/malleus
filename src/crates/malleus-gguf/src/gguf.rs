@@ -601,7 +601,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("full.malleus");
         let mut w = GgufWriter::new();
-        w.meta("general.architecture", Value::Str("malleus.qwen4exp".into()));
+        w.meta("general.architecture", Value::Str("malleus.qwen4".into()));
         w.add_tensor("a", DType::Mls4, &[4, 128]);
         w.add_tensor("a.prefill", DType::Mls8, &[4, 128]);
         w.add_tensor("a.prefill.scales", DType::F32, &[4]);
@@ -620,7 +620,7 @@ mod tests {
         let (kept, dropped) = rewrite_keeping(&g, &g.metadata, &out, &keep).unwrap();
         assert_eq!((kept, dropped), (2, 2));
         let h = Gguf::open(&out).unwrap();
-        assert_eq!(h.meta_str("general.architecture").unwrap(), "malleus.qwen4exp");
+        assert_eq!(h.meta_str("general.architecture").unwrap(), "malleus.qwen4");
         assert_eq!(h.names(), vec!["a", "b"]);
         assert_eq!(h.read_all("a").unwrap(), a);
         assert_eq!(h.read_all("b").unwrap(), b);

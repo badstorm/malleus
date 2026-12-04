@@ -499,10 +499,11 @@ fn draft_info(path: &Path) -> Result<()> {
 fn open_converted(path: &Path) -> Result<Gguf> {
     let g = Gguf::open(path)?;
     let arch = g.malleus_arch()?;
+    // `qwen4exp` is what files of the Qwen4 graph were called before `qwen4`; they load the same way.
     anyhow::ensure!(
         matches!(
             arch,
-            "qwen35" | "qwen4exp" | "ling3" | "hy4" | "inkling2" | "deepseek_v41"
+            "qwen35" | "qwen4" | "qwen4exp" | "ling3" | "hy4" | "inkling2" | "deepseek_v41"
         ),
         "unsupported model family `{arch}`"
     );
