@@ -1175,7 +1175,10 @@ pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str))
     }
     // A speculative draft has no tokenizer of its own (it borrows the target's), so its absence is expected there
     // and fatal everywhere else: a model file that cannot tokenize is not a model.
-    match (read("tokenizer.json"), read("chat_template.jinja")) {
+    // Qwen4 ships its own tokenizer at the root and the conventional `tokenizer.json` + Jinja template under
+    // `tokenizer-compat/` (same BPE vocabulary).
+    let tok_file = |f: &str| read(f).or_else(|e| read(&format!("tokenizer-compat/{f}")).map_err(|_| e));
+    match (tok_file("tokenizer.json"), tok_file("chat_template.jinja")) {
         (Ok(tok), Ok(tpl)) => {
             w.meta("tokenizer.huggingface.json", Value::Str(tok));
             w.meta("tokenizer.chat_template", Value::Str(tpl));
