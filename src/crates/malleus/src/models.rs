@@ -909,11 +909,11 @@ pub fn show(layout: &Layout, said: &str, json: bool) -> Result<()> {
     let g = malleus_gguf::gguf::Gguf::open(&file)?;
     let family = g.malleus_arch().unwrap_or("unknown").to_string();
     let name = g.meta_str("general.name").unwrap_or("").to_string();
-    let layout_version = g.meta_u64("openmalleus.layout_version").ok();
+    let layout_version = g.meta_u64("malleus.layout_version").ok();
     let tensors = g.tensors().len();
     // The architecture's own numbers live in the checkpoint's config, which `convert` copies verbatim.
     let geometry = g
-        .meta_str("openmalleus.hf_config")
+        .meta_str("malleus.hf_config")
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
         .and_then(|c| {

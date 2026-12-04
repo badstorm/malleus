@@ -4711,7 +4711,7 @@ mod tests {
     fn the_map_covers_the_file() {
         let path = std::env::var("MALLEUS_INKLING2_FILE").expect("MALLEUS_INKLING2_FILE");
         let g = malleus_gguf::gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
-        let cfg_json = g.meta_str("openmalleus.hf_config").unwrap();
+        let cfg_json = g.meta_str("malleus.hf_config").unwrap();
         let c = Config::from_json(cfg_json, None).unwrap();
         let lines = check(&g, &c).unwrap();
         for l in &lines {

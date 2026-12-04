@@ -418,8 +418,8 @@ fn is_converted(p: &Path) -> bool {
 fn file_inventory(path: &Path) -> Result<()> {
     let g = Gguf::open(path)?;
     let cfg = Config::from_json(
-        g.meta_str("openmalleus.hf_config")?,
-        g.meta_str("openmalleus.generation_config").ok(),
+        g.meta_str("malleus.hf_config")?,
+        g.meta_str("malleus.generation_config").ok(),
     )?;
     for line in malleus_model::deepseek::describe(&cfg)? {
         println!("{line}");
@@ -486,7 +486,7 @@ fn draft_info(path: &Path) -> Result<()> {
     let g = Gguf::open(path)?;
     let arch = g.malleus_arch()?;
     anyhow::ensure!(arch == "dflash", "`{arch}` is not a DFlash draft");
-    let cfg = g.meta_str("openmalleus.hf_config")?;
+    let cfg = g.meta_str("malleus.hf_config")?;
     malleus_model::dflash::ensure_is_draft(cfg)?;
     let k = malleus_model::kernels::Kernels::load(&malleus_model::kernels::select_device()?)?;
     let draft = malleus_model::dflash::DflashDraft::load(cfg, &g, &k)?;
@@ -522,8 +522,8 @@ fn preflight(path: &Path, ctx: usize, chunk: Option<usize>) -> Result<()> {
     let (cfg, weights) = if is_converted(path) {
         let g = open_converted(path)?;
         let cfg = Config::from_json(
-            g.meta_str("openmalleus.hf_config")?,
-            g.meta_str("openmalleus.generation_config").ok(),
+            g.meta_str("malleus.hf_config")?,
+            g.meta_str("malleus.generation_config").ok(),
         )?;
         // DeepSeek-V4.1 runs on the host: nothing of it goes on the device, so the device plan does not apply.
         if cfg.family == Family::Deepseek41 {
@@ -614,10 +614,10 @@ fn load_model(path: &Path) -> Result<Model> {
     };
     let m = if is_converted(path) {
         let g = open_converted(path)?;
-        let cfg_json = g.meta_str("openmalleus.hf_config")?;
-        let cfg = Config::from_json(cfg_json, g.meta_str("openmalleus.generation_config").ok())?;
+        let cfg_json = g.meta_str("malleus.hf_config")?;
+        let cfg = Config::from_json(cfg_json, g.meta_str("malleus.generation_config").ok())?;
         let mut opts = LoadOptions {
-            hadamard_seed: g.meta_u64("openmalleus.hadamard_seed")?,
+            hadamard_seed: g.meta_u64("malleus.hadamard_seed")?,
             prefill_int8,
             prefill_families: std::env::var("MALLEUS_PREFILL_INT8_FAMILIES")
                 .map(|v| v.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
@@ -792,8 +792,8 @@ fn deepseek_run(
     let (c, weights): (Config, Arc<dyn malleus_gguf::TensorSource + Send + Sync>) = if is_converted(model) {
         let g = Gguf::open(model)?;
         let c = Config::from_json(
-            g.meta_str("openmalleus.hf_config")?,
-            g.meta_str("openmalleus.generation_config").ok(),
+            g.meta_str("malleus.hf_config")?,
+            g.meta_str("malleus.generation_config").ok(),
         )?;
         (c, Arc::new(g))
     } else {
@@ -2258,9 +2258,9 @@ fn build_catalog(models_dir: &Path, ctx: usize, default_model: Option<String>) -
         // beside it, not a model, and serving it would try to stream it as a backbone.
         if let Some(g) = &converted {
             let family = g
-                .meta_str("openmalleus.hf_config")
+                .meta_str("malleus.hf_config")
                 .ok()
-                .and_then(|cfg| Config::from_json(cfg, g.meta_str("openmalleus.generation_config").ok()).ok())
+                .and_then(|cfg| Config::from_json(cfg, g.meta_str("malleus.generation_config").ok()).ok())
                 .map(|c| c.family);
             if family == Some(Family::Deepseek41) && g.info("embed.weight").is_none() {
                 eprintln!(
@@ -2286,8 +2286,8 @@ fn build_catalog(models_dir: &Path, ctx: usize, default_model: Option<String>) -
         // The model's own end tokens (generation_config): Hy4 ends a turn with `<｜hy_end:opensource｜>`, which the
         // two Qwen names above do not cover, so the server never stopped on it.
         if let Some(g) = &converted
-            && let Ok(cfg) = g.meta_str("openmalleus.hf_config")
-            && let Ok(c) = Config::from_json(cfg, g.meta_str("openmalleus.generation_config").ok())
+            && let Ok(cfg) = g.meta_str("malleus.hf_config")
+            && let Ok(c) = Config::from_json(cfg, g.meta_str("malleus.generation_config").ok())
         {
             for id in c.eos {
                 if !eos.contains(&id) {
@@ -2299,7 +2299,7 @@ fn build_catalog(models_dir: &Path, ctx: usize, default_model: Option<String>) -
         // `MALLEUS_TEMPERATURE` & co. on top.
         let sampling = converted
             .as_ref()
-            .and_then(|g| g.meta_str("openmalleus.generation_config").ok())
+            .and_then(|g| g.meta_str("malleus.generation_config").ok())
             .map(malleus_sched::catalog::SamplingDefaults::from_generation_config)
             .unwrap_or_default()
             .with_env();

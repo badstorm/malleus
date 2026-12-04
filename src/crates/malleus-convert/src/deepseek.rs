@@ -379,19 +379,16 @@ pub fn convert(model_dir: &Path, out: &Path, alloc: &Allocation, log: &dyn Fn(&s
         ),
     );
     w.meta(
-        "openmalleus.layout_version",
+        "malleus.layout_version",
         Value::U32(malleus_gguf::quant::LAYOUT_VERSION),
     );
-    w.meta(
-        "openmalleus.hadamard_seed",
-        Value::U64(malleus_gguf::quant::HADAMARD_SEED),
-    );
-    w.meta("openmalleus.hf_config", Value::Str(config));
+    w.meta("malleus.hadamard_seed", Value::U64(malleus_gguf::quant::HADAMARD_SEED));
+    w.meta("malleus.hf_config", Value::Str(config));
     if let Some(g) = read("generation_config.json") {
-        w.meta("openmalleus.generation_config", Value::Str(g));
+        w.meta("malleus.generation_config", Value::Str(g));
     }
     if let Some(p) = read("preprocessor_config.json") {
-        w.meta("openmalleus.preprocessor_config", Value::Str(p));
+        w.meta("malleus.preprocessor_config", Value::Str(p));
     }
     if let Some(t) = read("tokenizer.json") {
         w.meta("tokenizer.huggingface.json", Value::Str(t));

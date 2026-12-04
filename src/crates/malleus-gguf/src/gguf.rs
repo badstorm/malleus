@@ -11,14 +11,14 @@ const VERSION: u32 = 3;
 pub const DEFAULT_ALIGNMENT: usize = 32;
 
 /// File extension of Malleus model files. They use the GGUF v3 container with Malleus tensor types, which
-/// other GGUF engines cannot run: the distinct extension and the `openmalleus.` architecture prefix make that clear.
+/// other GGUF engines cannot run: the distinct extension and the `malleus.` architecture prefix make that clear.
 pub const EXTENSION: &str = "malleus";
-/// Prefix of `general.architecture` in Malleus model files (e.g. `openmalleus.qwen35`).
-///
-/// It reads `openmalleus.` and it stays that way, as do the `openmalleus.*` metadata keys written by the converter:
-/// the prefix is not branding, it is the ABI inside every converted file, and the files in use are 20-67 GB each.
-/// Renaming it would make them unreadable; changing it would need a new `layout_version` and a migration.
-pub const ARCH_PREFIX: &str = "openmalleus.";
+/// Prefix of `general.architecture` and of the converter's metadata keys in Malleus model files (e.g.
+/// `malleus.qwen35`, `malleus.hf_config`).
+pub const ARCH_PREFIX: &str = "malleus.";
+/// The prefix files were written with before [`ARCH_PREFIX`]. It is the ABI of every file converted until then
+/// (20-67 GB each), so the reader keeps accepting it: a `malleus.*` key that is missing is looked up under it.
+pub const LEGACY_PREFIX: &str = "openmalleus.";
 
 const GGML_F32: u32 = 0;
 const GGML_F16: u32 = 1;
@@ -274,32 +274,37 @@ impl Gguf {
         &self.tensors
     }
 
+    /// Metadata value of `k`; a `malleus.*` key falls back to its [`LEGACY_PREFIX`] spelling.
+    fn meta(&self, k: &str) -> Option<&Value> {
+        self.metadata.get(k).or_else(|| {
+            let rest = k.strip_prefix(ARCH_PREFIX)?;
+            self.metadata.get(&format!("{LEGACY_PREFIX}{rest}"))
+        })
+    }
+
     pub fn meta_u64(&self, k: &str) -> Result<u64> {
-        self.metadata
-            .get(k)
+        self.meta(k)
             .and_then(Value::as_u64)
             .with_context(|| format!("missing metadata {k}"))
     }
 
     pub fn meta_f64(&self, k: &str) -> Result<f64> {
-        self.metadata
-            .get(k)
+        self.meta(k)
             .and_then(Value::as_f64)
             .with_context(|| format!("missing metadata {k}"))
     }
 
     pub fn meta_str(&self, k: &str) -> Result<&str> {
-        self.metadata
-            .get(k)
+        self.meta(k)
             .and_then(Value::as_str)
             .with_context(|| format!("missing metadata {k}"))
     }
 
-    /// Model family of an Malleus model file (`qwen35` for `openmalleus.qwen35`), after checking that the file
-    /// was written by `malleus convert` with a weight layout this build reads.
+    /// Model family of a Malleus model file (`qwen35` for `malleus.qwen35` or `openmalleus.qwen35`), after checking
+    /// that the file was written by `malleus convert` with a weight layout this build reads.
     pub fn malleus_arch(&self) -> Result<&str> {
         let arch = self.meta_str("general.architecture")?;
-        let layout = self.meta_u64("openmalleus.layout_version").with_context(|| {
+        let layout = self.meta_u64("malleus.layout_version").with_context(|| {
             format!("not an Malleus model (architecture `{arch}`): convert it with `malleus convert`")
         })?;
         ensure!(
@@ -308,7 +313,10 @@ impl Gguf {
             crate::quant::LAYOUT_VERSION
         );
         // Files converted before the prefix was introduced carry the bare family name.
-        Ok(arch.strip_prefix(ARCH_PREFIX).unwrap_or(arch))
+        Ok(arch
+            .strip_prefix(ARCH_PREFIX)
+            .or_else(|| arch.strip_prefix(LEGACY_PREFIX))
+            .unwrap_or(arch))
     }
 }
 
@@ -593,7 +601,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("full.malleus");
         let mut w = GgufWriter::new();
-        w.meta("general.architecture", Value::Str("openmalleus.qwen4exp".into()));
+        w.meta("general.architecture", Value::Str("malleus.qwen4exp".into()));
         w.add_tensor("a", DType::Mls4, &[4, 128]);
         w.add_tensor("a.prefill", DType::Mls8, &[4, 128]);
         w.add_tensor("a.prefill.scales", DType::F32, &[4]);
@@ -612,7 +620,7 @@ mod tests {
         let (kept, dropped) = rewrite_keeping(&g, &g.metadata, &out, &keep).unwrap();
         assert_eq!((kept, dropped), (2, 2));
         let h = Gguf::open(&out).unwrap();
-        assert_eq!(h.meta_str("general.architecture").unwrap(), "openmalleus.qwen4exp");
+        assert_eq!(h.meta_str("general.architecture").unwrap(), "malleus.qwen4exp");
         assert_eq!(h.names(), vec!["a", "b"]);
         assert_eq!(h.read_all("a").unwrap(), a);
         assert_eq!(h.read_all("b").unwrap(), b);
@@ -627,7 +635,14 @@ mod tests {
             let p = dir.join(format!("{arch}-{layout}.{EXTENSION}"));
             let mut w = GgufWriter::new();
             w.meta("general.architecture", Value::Str(arch.into()));
-            w.meta("openmalleus.layout_version", Value::U32(layout));
+            // A legacy file carries the legacy keys too.
+            let prefix = if arch.starts_with(LEGACY_PREFIX) {
+                LEGACY_PREFIX
+            } else {
+                ARCH_PREFIX
+            };
+            w.meta(&format!("{prefix}layout_version"), Value::U32(layout));
+            w.meta(&format!("{prefix}hf_config"), Value::Str("{}".into()));
             w.add_tensor("a", DType::F32, &[1]);
             let mut s = w.begin(&p).unwrap();
             s.write(&[0u8; 4]).unwrap();
@@ -635,9 +650,15 @@ mod tests {
             Gguf::open(&p).unwrap()
         };
         let v = crate::quant::LAYOUT_VERSION;
+        assert_eq!(open("malleus.qwen35", v).malleus_arch().unwrap(), "qwen35");
         assert_eq!(open("openmalleus.qwen35", v).malleus_arch().unwrap(), "qwen35");
         assert_eq!(open("qwen35", v).malleus_arch().unwrap(), "qwen35");
+        assert!(open("malleus.qwen35", v + 1).malleus_arch().is_err());
         assert!(open("openmalleus.qwen35", v + 1).malleus_arch().is_err());
+        // The legacy spelling answers the new key; a key the file does not carry is still missing.
+        let old = open("openmalleus.qwen35", v);
+        assert_eq!(old.meta_str("malleus.hf_config").unwrap(), "{}");
+        assert!(old.meta_str("malleus.generation_config").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
