@@ -34,6 +34,7 @@ for prompt processing (twice the file, better prompts) or only the 4-bit ones.
 | Ornith-1.5-122B (text + images) | `ornith-15-122b-mls4.malleus` | 66.8 GB | no | Does not fit resident next to the rest of the host (issue #14). With `MALLEUS_EXPERT_CACHE=24` the routed experts stay on NVMe: 44.6 GiB live, prefill streams all 59.8 GB of experts per chunk (issue #14). |
 | Qwen3.8-Flash-Next (text) | `qwen38-flash-next-mls4.malleus` | 124.6 GB | MLS8 dense copies (prefill) | **Production model since 2026-11-28 at `MALLEUS_CTX=524288`** (103.6 GiB planned, 95.9 GiB live after the warm-up): the session picks its own rotation, native up to 262144 and YaRN x2 above, so short requests keep the checkpoint's frequencies. 73.5 GB of weights on the device, the 49 GiB n-gram table read by row from the file. Prefill 1455/1555 tok/s at 1.5K/6K, 1390 at 262K, **1258 at 512K**; decode 62.1 tok/s at a fresh context, 58.7 at 32K, 46-63 on 512K requests. Retrieval verified at both windows (needle 10/10 and 10/10, `idx-recall` 12/12). Section below. |
 | Qwen3.8-Flash-Next (text) | `qwen38-flash-next-mls2.malleus` (mixed, opt-in) | 95 GB | no | gfx1151 only. Issue #37: routed gate/up at 2 bits (MLS2), down/dense at 4/8; 50.1 GB on the device. Golden 89.45 % all-position against 95.11 % of MLS4 and decode 35.7 against 37.8 tok/s, so it stays an experiment and not a production format. |
+| Qwen4-35B-A3B (text) | `qwen4-35b-a3b-mls4.malleus` | 41.9 GB | no | The Flash-Next graph (`qwen4`) at 40 layers, 256 experts top-8. Plain MLS4, hyper-connection mixers at MLS8, no calibration (issue #222). 20.8 GB on the device, the 20 GB n-gram table read from the file. On gfx1150: golden 14/20, 79.96 % all-position, worst KL 9.36 (`--decode` 15/20, 78.96 %); `spec-exact` green; prefill 329-331 tok/s at 2048, decode 22.8-23.3 tok/s serial. Section below. |
 | Hy4-flash (text + images) | `hy4-flash-mls4-mls8-dense.malleus` | 121.9 GB | **dense only** (406 tensors) | The 1M-window model. 90.5 GB on the device; golden 18/21, 89.95 % all-position, worst KL 1.247. The routed experts have no MLS8 copy: they do not fit. `MALLEUS_PREFILL_WEIGHTS=none` leaves the copies on the host. |
 | Ornith-1.5-35B-A3B-DFlash (draft) | `ornith-15-35b-a3b-dflash-mls4.malleus` | 0.2 GB | no | Speculative draft head (`malleus draft-info`); the MTP head inside the main file covers the common case. |
 | DeepSeek-V4.1-flash (text) | `deepseek-v41-flash-mls2.malleus` + `deepseek-v41-flash-engram.malleus` | 162.5 GB + 99.8 GB | no | Host graph only (issues #83, #121): no kernels yet, so it runs in f32 on the CPU at 6.5-13.6 s a token. 2-bit backbone (MLS2), the two Engram tables at 4 bits a row (`RowI4`). Served, not production. |
@@ -91,6 +92,32 @@ subset is -1.5, -0.5, 0.5, 1.5; the full 16-entry e2m1 table needs four bits per
 before it is bandwidth-bound), and both 2-bit variants lose 5.7-6.6 points of all-position argmax against MLS4. The
 format and kernels stay in the tree, opt-in and off by default (`malleus convert --expert-mls2 family`, plus
 `--mls2-down` for the down projection); MLS4 stays the production format.
+
+## Qwen4-35B-A3B — first file (issue #222, 2026-12-04)
+
+The checkpoint ships the Flash-Next graph under `model_type: qwen4_moe` (transformers 5.26 subclasses `qwen4_exp`
+with no new code): 40 layers `[lin, lin, lin, full] × 10`, hidden 2048, 256 experts top-8 (inter 512) plus a
+shared expert, hyper-connections of 4 streams at rank 256, one PLE layer, the QSA indexer and one MTP layer. The
+tokenizer is the conventional one under `tokenizer-compat/`.
+
+`malleus convert` defaults: one MLS4 copy, hyper-connection mixers at MLS8, no GPTQ. Measured on gfx1150 (the
+production host, its other services running), `feat/qwen4-moe` at `edc388d`, file sha256 `3da94646…fb2d285`.
+Reference: `scripts/ref_layerwise.py --device cpu`, bf16, transformers 5.26.0 (issue #228).
+
+| | |
+|---|---|
+| `golden` (20 prompts, `--ctx 4096`) | last-token top-1 14/20, argmax 722/903 (79.96 %), worst KL 9.36 |
+| `golden --decode` | 15/20, 713/903 (78.96 %), worst KL 8.22 |
+| `spec-exact` (`long-context`, widths 2-6, replay 96) | every verify row and every committed row identical |
+| `bench --prompt 512,2048 --decode 64 --verify 4`, two runs | pp2048 330.6 / 328.6 tok/s, tg64 22.8-23.3 tok/s, a 4-token verify 90-94 ms (2.1 decode steps) |
+| MTP | 46 % of the drafts accepted; 42.4 ms a committed token, so no gain over the serial step yet |
+
+The quality is the class of the other 35B-A3B MoE at 4 bits (Ornith-1.5-35B-A3B: 13/19, 50.65 %). Feeding the
+engine's stream state into each bf16 layer gives a local block error of 7-28 % with no outlier layer, the indexed
+attention layers at the top of the range; keeping every attention projection at 8 bits leaves the score where it is
+(78.85 %; `--int8-attn all` with the Qwen projection names added, which `main` does not match yet), so the routed
+experts at 4 bits are what costs. The levers are calibration and the hyper-connection
+layout (#226), and the 8-bit variants (#227).
 
 ## Qwen3.8-27B
 
