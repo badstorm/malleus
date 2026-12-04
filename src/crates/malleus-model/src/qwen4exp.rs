@@ -22,10 +22,10 @@ const IDX_SEL_PART_INTS: usize = IDX_SEL_GMAX * IDX_SEL_NBIN + 2 * IDX_SEL_GMAX 
 /// single-block kernel is what prefill and verify keep using).
 const IDX_SEL_PAR_MIN: usize = 8192;
 
-/// Qwen3.8-Flash-Next spells `model_type: qwen4_exp_text` under `text_config`; the other families leave the
-/// three shapes below absent.
+/// Qwen3.8-Flash-Next spells `model_type: qwen4_exp_text` under `text_config`, Qwen4-35B-A3B `qwen4_moe_text` (same
+/// graph, smaller); the other families leave the three shapes below absent.
 fn qwen4(t: &Value) -> bool {
-    t["model_type"].as_str() == Some("qwen4_exp_text")
+    matches!(t["model_type"].as_str(), Some("qwen4_exp_text" | "qwen4_moe_text"))
 }
 
 /// The gated hyper-connection streams: how many, and the rank of the mixing.
@@ -333,7 +333,7 @@ pub(crate) fn permute_hc_up(l: &mut Linear, cnt: usize, hidden: usize) -> Result
         Weights::Mls4 { q, sc } => {
             permute_hc_rows(q, sc, l.n, k / 2, 2 * (k / malleus_gguf::quant::BLOCK), cnt, hidden)?
         }
-        // Hyper-connections only exist in Qwen4Exp, whose mixing is MLS4 or MLS8.
+        // Hyper-connections only exist in Qwen4, whose mixing is MLS4 or MLS8.
         Weights::Mls2 { .. } | Weights::Mls3 { .. } | Weights::Bf16(_) => return Ok(false),
     }
     if let Some((q, sc)) = &mut l.prefill {
@@ -354,6 +354,11 @@ pub(crate) fn load_hc(up: &mut Uploader, src: &dyn TensorSource, c: &Config, pre
     let (down, upn) = (format!("{pre}mix_down"), format!("{pre}mix_up"));
     let nd = rows(&format!("{down}.weight"))?;
     let rp = src.info(&format!("{upn}.weight")).map_or(0, |i| i.shape[1]);
+    // The kernels read `mix_up` with K = the rows of `mix_down`: a narrower K would read past the tensor on the GPU.
+    ensure!(
+        rp == nd,
+        "{upn}: K {rp} != {nd} rows of {down}; convert the model again with this build"
+    );
     let mut h = Hc {
         norm: up.tensor(src, &format!("{pre}hc_norm.weight"), &[sd])?,
         down: up.linear(src, &down, nd, sd)?,
@@ -405,8 +410,10 @@ impl Model {
             && sd.is_multiple_of(SPLIT * 512)
             && rp.is_multiple_of(128)
         {
-            // Single token only: with more tokens every block of the fused down kernel normalizes all of them.
-            if t == 1 && hd <= 2560 && rp <= 384 && std::env::var("MALLEUS_HC_FUSED").map_or(true, |v| v != "0") {
+            // Every row count up to GEMV_MAX_T, not only the single token: the fused kernels keep activations in fp16
+            // and sum in their own order, so a verify of t rows must take the same path as the t serial steps it is
+            // checked against (`spec-exact`). Each row is computed independently of t, which makes them identical.
+            if hd <= 2560 && rp <= 384 && std::env::var("MALLEUS_HC_FUSED").map_or(true, |v| v != "0") {
                 // Two kernels: inject + norm + rotation + split-K down per stream; gate + up + mix + state update.
                 let (o, ij) = match inject {
                     Some((o, ij)) => (o.into(), ij.into()),

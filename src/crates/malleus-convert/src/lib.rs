@@ -167,8 +167,9 @@ impl Int8Attn {
 pub enum Family {
     /// Qwen3.5 and Qwen3.5-MoE (`qwen3_5`, `qwen3_5_moe`).
     Qwen35,
-    /// Qwen3.8-Flash-Next (`qwen4_exp`): hyper-connections, PLE n-gram embedding, QSA indexer.
-    Qwen4Exp,
+    /// The Qwen4 graph: Qwen3.8-Flash-Next (`qwen4_exp`) and Qwen4-35B-A3B (`qwen4_moe`). Hyper-connections, PLE
+    /// n-gram embedding, QSA indexer.
+    Qwen4,
     /// Ling-3.0-flash (`bailing_hybrid`, `BailingMoeV3`): KDA + MLA + 512 experts.
     Ling3,
     /// A DFlash speculative draft (`architectures: ["DFlashDraftModel"]`): 6 layers that propose a block of tokens
@@ -193,7 +194,7 @@ impl Family {
     pub fn from_model_type(t: &str) -> Result<Self> {
         Ok(match t {
             "qwen3_5" | "qwen3_5_moe" => Family::Qwen35,
-            "qwen4_exp" => Family::Qwen4Exp,
+            "qwen4_exp" | "qwen4_moe" => Family::Qwen4,
             "bailing_hybrid" => Family::Ling3,
             "hy_v4_flash" => Family::Hy4,
             "inkling2" | "inkling2_loop" | "inkling2_text" | "inkling2_loop_text" => Family::Inkling2,
@@ -220,7 +221,7 @@ impl Family {
     pub fn arch(self) -> &'static str {
         match self {
             Family::Qwen35 => "qwen35",
-            Family::Qwen4Exp => "qwen4exp",
+            Family::Qwen4 => "qwen4",
             Family::Ling3 => "ling3",
             Family::Dflash => "dflash",
             Family::Hy4 => "hy4",
@@ -236,7 +237,7 @@ impl Family {
     fn prefill_copy(self, expert: bool) -> bool {
         match self {
             Family::Qwen35 => true,
-            Family::Qwen4Exp => !expert,
+            Family::Qwen4 => !expert,
             Family::Ling3 => false,
             // 738 MB of draft: it never runs on more than a block of positions, so a prefill copy is dead weight.
             Family::Dflash => false,
@@ -269,7 +270,7 @@ impl Family {
             return Kind::Mls8;
         }
         let mls4 = match self {
-            Family::Qwen35 | Family::Qwen4Exp => QWEN_MLS4_SUFFIXES,
+            Family::Qwen35 | Family::Qwen4 => QWEN_MLS4_SUFFIXES,
             Family::Ling3 => LING3_MLS4_SUFFIXES,
             Family::Dflash => DFLASH_MLS4_SUFFIXES,
             Family::Hy4 => HY4_MLS4_SUFFIXES,
@@ -340,12 +341,9 @@ impl Family {
                 let last = u("num_hidden_layers") + u("num_nextn_predict_layers");
                 last.checked_sub(1 + MLS3_SKIP_LAST_LAYERS).map(|to| (from, to))
             }
-            Family::Qwen35
-            | Family::Qwen4Exp
-            | Family::Dflash
-            | Family::Hy4
-            | Family::Inkling2
-            | Family::Deepseek41 => None,
+            Family::Qwen35 | Family::Qwen4 | Family::Dflash | Family::Hy4 | Family::Inkling2 | Family::Deepseek41 => {
+                None
+            }
         }
     }
 
@@ -353,7 +351,7 @@ impl Family {
     /// checked keeps every expert at 4 bit.
     fn default_mls2(self, cfg: &serde_json::Value) -> Option<(usize, usize)> {
         match self {
-            Family::Qwen4Exp => {
+            Family::Qwen4 => {
                 let t = if cfg["text_config"].is_object() {
                     &cfg["text_config"]
                 } else {
@@ -1000,10 +998,16 @@ fn plan(
                 .info(&format!("{hc}input_mix_weight_down.weight"))
                 .with_context(|| format!("{name} without its input_mix_weight_down"))?;
             ensure!(rows_cols(&down.shape).0 == k, "{name}: K {k} != down rows");
+            // K is padded to the width of `mix_down` (its rows plus the injection rows), not to its own: the prefill
+            // GEMM reads the gated activations [t, mix_down rows] against it. The two only coincide when rank + C
+            // rounds to the same 128 as rank (320 + 4 does, 256 + 4 does not).
+            let inject = st
+                .info(&format!("{hc}block_inject_weight.weight"))
+                .map_or(0, |i| rows_cols(&i.shape).0);
             outs.push(Out {
                 name: format!("{hc}mix_up.weight"),
                 kind: if opts.hc_mls4 { Kind::Mls4 } else { Kind::Mls8 },
-                shape: vec![n, pad128(k)],
+                shape: vec![n, pad128(k + inject)],
                 parts: vec![Part {
                     src: name.clone(),
                     row0: 0,
@@ -1139,7 +1143,7 @@ pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str))
         Family::Inkling2 => None,
         // DeepSeek-V4.1 returns above, before the generic planner runs.
         Family::Deepseek41 => None,
-        Family::Qwen35 | Family::Qwen4Exp => {
+        Family::Qwen35 | Family::Qwen4 => {
             let t = if cfg["text_config"].is_object() {
                 &cfg["text_config"]
             } else {
@@ -1175,7 +1179,10 @@ pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str))
     }
     // A speculative draft has no tokenizer of its own (it borrows the target's), so its absence is expected there
     // and fatal everywhere else: a model file that cannot tokenize is not a model.
-    match (read("tokenizer.json"), read("chat_template.jinja")) {
+    // Qwen4 ships its own tokenizer at the root and the conventional `tokenizer.json` + Jinja template under
+    // `tokenizer-compat/` (same BPE vocabulary).
+    let tok_file = |f: &str| read(f).or_else(|e| read(&format!("tokenizer-compat/{f}")).map_err(|_| e));
+    match (tok_file("tokenizer.json"), tok_file("chat_template.jinja")) {
         (Ok(tok), Ok(tpl)) => {
             w.meta("tokenizer.huggingface.json", Value::Str(tok));
             w.meta("tokenizer.chat_template", Value::Str(tpl));
@@ -1492,15 +1499,16 @@ mod tests {
         let f = |t: &str| Family::from_model_type(t).unwrap();
         assert_eq!(f("qwen3_5"), Family::Qwen35);
         assert_eq!(f("qwen3_5_moe"), Family::Qwen35);
-        assert_eq!(f("qwen4_exp"), Family::Qwen4Exp);
+        assert_eq!(f("qwen4_exp"), Family::Qwen4);
+        assert_eq!(f("qwen4_moe"), Family::Qwen4);
         assert_eq!(f("bailing_hybrid"), Family::Ling3);
         assert_eq!(f("hy_v4_flash"), Family::Hy4);
         assert_eq!(Family::Hy4.arch(), "hy4");
         assert!(!Family::Hy4.prefill_copy(true) && Family::Hy4.prefill_copy(false));
         assert_eq!(Family::Ling3.arch(), "ling3");
-        assert_eq!(Family::Qwen4Exp.arch(), "qwen4exp");
+        assert_eq!(Family::Qwen4.arch(), "qwen4");
         assert!(Family::Qwen35.prefill_copy(true) && !Family::Ling3.prefill_copy(true));
-        assert!(Family::Qwen4Exp.prefill_copy(false) && !Family::Qwen4Exp.prefill_copy(true));
+        assert!(Family::Qwen4.prefill_copy(false) && !Family::Qwen4.prefill_copy(true));
         assert!(Family::from_model_type("llama").is_err());
     }
 
@@ -1761,7 +1769,7 @@ mod tests {
         });
         assert_eq!(Family::Ling3.default_mls3(&cfg), Some((2, 34)));
         assert_eq!(Family::Qwen35.default_mls3(&cfg), None);
-        assert_eq!(Family::Qwen4Exp.default_mls3(&cfg), None);
+        assert_eq!(Family::Qwen4.default_mls3(&cfg), None);
         // A model with fewer layers than the promoted tail keeps everything at 4 bit instead of underflowing.
         let small = serde_json::json!({"first_k_dense_replace": 2, "num_hidden_layers": 6});
         assert_eq!(Family::Ling3.default_mls3(&small), None);
@@ -1799,13 +1807,13 @@ mod tests {
     #[test]
     fn mls2_covers_both_routed_projections_and_nothing_else() {
         let cfg = serde_json::json!({"text_config": {"num_hidden_layers": 48}});
-        assert_eq!(Family::Qwen4Exp.default_mls2(&cfg), Some((0, 47)));
+        assert_eq!(Family::Qwen4.default_mls2(&cfg), Some((0, 47)));
         assert_eq!(Family::Qwen35.default_mls2(&cfg), None);
         assert_eq!(Family::Ling3.default_mls2(&cfg), None);
 
         let o = opts();
         let m2 = Some((0, 47));
-        let c = |name: &str, shape: &[usize]| Family::Qwen4Exp.classify(name, shape, &o, None, m2);
+        let c = |name: &str, shape: &[usize]| Family::Qwen4.classify(name, shape, &o, None, m2);
         let gu = &[512, 1280, 2560][..];
         let dn = &[512, 2560, 640][..];
         assert_eq!(
@@ -1844,7 +1852,7 @@ mod tests {
             mls2_down: true,
             ..opts()
         };
-        let c2 = |name: &str, shape: &[usize]| Family::Qwen4Exp.classify(name, shape, &both, None, m2);
+        let c2 = |name: &str, shape: &[usize]| Family::Qwen4.classify(name, shape, &both, None, m2);
         assert_eq!(
             c2("model.language_model.layers.47.mlp.experts.down_proj", dn),
             Kind::Mls2
@@ -1863,7 +1871,7 @@ mod tests {
         assert_eq!(c("mtp.layers.0.mlp.experts.gate_up_proj", gu), Kind::Mls4);
         assert_eq!(c("mtp.layers.0.mlp.experts.down_proj", dn), Kind::Mls4);
         // An explicit range is inclusive, and an empty one turns MLS2 off.
-        let one = |name: &str| Family::Qwen4Exp.classify(name, gu, &o, None, Some((3, 3)));
+        let one = |name: &str| Family::Qwen4.classify(name, gu, &o, None, Some((3, 3)));
         assert_eq!(
             one("model.language_model.layers.3.mlp.experts.gate_up_proj"),
             Kind::Mls2
@@ -1872,7 +1880,7 @@ mod tests {
             one("model.language_model.layers.4.mlp.experts.gate_up_proj"),
             Kind::Mls4
         );
-        let none = |name: &str| Family::Qwen4Exp.classify(name, gu, &o, None, Some((1, 0)));
+        let none = |name: &str| Family::Qwen4.classify(name, gu, &o, None, Some((1, 0)));
         assert_eq!(
             none("model.language_model.layers.3.mlp.experts.gate_up_proj"),
             Kind::Mls4
