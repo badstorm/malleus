@@ -1988,8 +1988,8 @@ mod tests {
             .unwrap_or(0);
         let g = malleus_gguf::gguf::Gguf::open(std::path::Path::new(&file)).unwrap();
         let c = Config::from_json(
-            g.meta_str("openmalleus.hf_config").unwrap(),
-            g.meta_str("openmalleus.generation_config").ok(),
+            g.meta_str("malleus.hf_config").unwrap(),
+            g.meta_str("malleus.generation_config").ok(),
         )
         .unwrap();
         let t: usize = std::env::var("DEEPSEEK_T")
@@ -2116,8 +2116,8 @@ mod tests {
             .unwrap_or(0);
         let g = malleus_gguf::gguf::Gguf::open(std::path::Path::new(&file)).unwrap();
         let c = Config::from_json(
-            g.meta_str("openmalleus.hf_config").unwrap(),
-            g.meta_str("openmalleus.generation_config").ok(),
+            g.meta_str("malleus.hf_config").unwrap(),
+            g.meta_str("malleus.generation_config").ok(),
         )
         .unwrap();
         let d = c.deepseek.as_ref().unwrap();
@@ -2248,8 +2248,8 @@ mod tests {
         let file = std::env::var("DEEPSEEK_FILE").expect("DEEPSEEK_FILE");
         let g = malleus_gguf::gguf::Gguf::open(std::path::Path::new(&file)).unwrap();
         let c = Config::from_json(
-            g.meta_str("openmalleus.hf_config").unwrap(),
-            g.meta_str("openmalleus.generation_config").ok(),
+            g.meta_str("malleus.hf_config").unwrap(),
+            g.meta_str("malleus.generation_config").ok(),
         )
         .unwrap();
         let d = c.deepseek.as_ref().unwrap();
@@ -2387,8 +2387,8 @@ mod tests {
             .unwrap_or(2);
         let g = malleus_gguf::gguf::Gguf::open(std::path::Path::new(&file)).unwrap();
         let c = Config::from_json(
-            g.meta_str("openmalleus.hf_config").unwrap(),
-            g.meta_str("openmalleus.generation_config").ok(),
+            g.meta_str("malleus.hf_config").unwrap(),
+            g.meta_str("malleus.generation_config").ok(),
         )
         .unwrap();
         let d = c.deepseek.as_ref().unwrap().clone();
@@ -2453,8 +2453,8 @@ mod tests {
             .unwrap_or(2);
         let g = malleus_gguf::gguf::Gguf::open(std::path::Path::new(&file)).unwrap();
         let c = Config::from_json(
-            g.meta_str("openmalleus.hf_config").unwrap(),
-            g.meta_str("openmalleus.generation_config").ok(),
+            g.meta_str("malleus.hf_config").unwrap(),
+            g.meta_str("malleus.generation_config").ok(),
         )
         .unwrap();
         let d = c.deepseek.as_ref().unwrap().clone();
@@ -2576,8 +2576,8 @@ mod tests {
         let file = std::env::var("DEEPSEEK_FILE").expect("DEEPSEEK_FILE");
         let g = malleus_gguf::gguf::Gguf::open(std::path::Path::new(&file)).unwrap();
         let c = Config::from_json(
-            g.meta_str("openmalleus.hf_config").unwrap(),
-            g.meta_str("openmalleus.generation_config").ok(),
+            g.meta_str("malleus.hf_config").unwrap(),
+            g.meta_str("malleus.generation_config").ok(),
         )
         .unwrap();
         let name = "layers.0.ffn.experts.0.w1.weight";
@@ -2638,8 +2638,8 @@ mod tests {
         let state = std::env::var("DEEPSEEK_ENGRAM_STATE").expect("DEEPSEEK_ENGRAM_STATE");
         let g = malleus_gguf::gguf::Gguf::open(std::path::Path::new(&file)).unwrap();
         let c = Config::from_json(
-            g.meta_str("openmalleus.hf_config").unwrap(),
-            g.meta_str("openmalleus.generation_config").ok(),
+            g.meta_str("malleus.hf_config").unwrap(),
+            g.meta_str("malleus.generation_config").ok(),
         )
         .unwrap();
         let ids: Vec<u32> = std::env::var("DEEPSEEK_IDS")

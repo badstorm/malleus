@@ -216,7 +216,7 @@ impl Family {
         Self::from_model_type(cfg["model_type"].as_str().context("config.json has no model_type")?)
     }
 
-    /// Value of `general.architecture` without the `openmalleus.` prefix; `malleus-model` dispatches on it.
+    /// Value of `general.architecture` without the `malleus.` prefix; `malleus-model` dispatches on it.
     pub fn arch(self) -> &'static str {
         match self {
             Family::Qwen35 => "qwen35",
@@ -1164,14 +1164,14 @@ pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str))
         "general.name",
         Value::Str(model_dir.file_name().and_then(|s| s.to_str()).unwrap_or("model").into()),
     );
-    w.meta("openmalleus.layout_version", Value::U32(LAYOUT_VERSION));
-    w.meta("openmalleus.hadamard_seed", Value::U64(HADAMARD_SEED));
-    w.meta("openmalleus.hf_config", Value::Str(config));
+    w.meta("malleus.layout_version", Value::U32(LAYOUT_VERSION));
+    w.meta("malleus.hadamard_seed", Value::U64(HADAMARD_SEED));
+    w.meta("malleus.hf_config", Value::Str(config));
     if let Ok(g) = read("generation_config.json") {
-        w.meta("openmalleus.generation_config", Value::Str(g));
+        w.meta("malleus.generation_config", Value::Str(g));
     }
     if let Ok(p) = read("preprocessor_config.json") {
-        w.meta("openmalleus.preprocessor_config", Value::Str(p));
+        w.meta("malleus.preprocessor_config", Value::Str(p));
     }
     // A speculative draft has no tokenizer of its own (it borrows the target's), so its absence is expected there
     // and fatal everywhere else: a model file that cannot tokenize is not a model.
@@ -1298,7 +1298,7 @@ pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str))
         log(&format!(
             "calibrated MLS4: {calibrated}/{total} tensors, the rest round-to-nearest"
         ));
-        w.meta("openmalleus.mls4_calibrated", Value::U32(calibrated));
+        w.meta("malleus.mls4_calibrated", Value::U32(calibrated));
     }
     let mut sink = w.begin(out)?;
     let total = plan.len();
