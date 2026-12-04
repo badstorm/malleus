@@ -278,7 +278,7 @@ impl Model {
             None => None,
         };
         let mut lm_head = up.linear(src, "lm_head", c.vocab, c.hidden)?;
-        if std::env::var("MALLEUS_LMHEAD_W4").is_ok_and(|v| v == "1")
+        if std::env::var("MALLEUS_LMHEAD_W4").map_or(true, |v| v != "0")
             && let Weights::Mls8 { q, sc } = &lm_head.w
         {
             lm_head = mls8_to_mls4(q, sc, c.vocab, c.hidden)?;
