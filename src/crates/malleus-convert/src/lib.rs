@@ -998,10 +998,16 @@ fn plan(
                 .info(&format!("{hc}input_mix_weight_down.weight"))
                 .with_context(|| format!("{name} without its input_mix_weight_down"))?;
             ensure!(rows_cols(&down.shape).0 == k, "{name}: K {k} != down rows");
+            // K is padded to the width of `mix_down` (its rows plus the injection rows), not to its own: the prefill
+            // GEMM reads the gated activations [t, mix_down rows] against it. The two only coincide when rank + C
+            // rounds to the same 128 as rank (320 + 4 does, 256 + 4 does not).
+            let inject = st
+                .info(&format!("{hc}block_inject_weight.weight"))
+                .map_or(0, |i| rows_cols(&i.shape).0);
             outs.push(Out {
                 name: format!("{hc}mix_up.weight"),
                 kind: if opts.hc_mls4 { Kind::Mls4 } else { Kind::Mls8 },
-                shape: vec![n, pad128(k)],
+                shape: vec![n, pad128(k + inject)],
                 parts: vec![Part {
                     src: name.clone(),
                     row0: 0,

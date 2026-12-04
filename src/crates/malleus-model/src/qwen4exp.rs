@@ -354,6 +354,11 @@ pub(crate) fn load_hc(up: &mut Uploader, src: &dyn TensorSource, c: &Config, pre
     let (down, upn) = (format!("{pre}mix_down"), format!("{pre}mix_up"));
     let nd = rows(&format!("{down}.weight"))?;
     let rp = src.info(&format!("{upn}.weight")).map_or(0, |i| i.shape[1]);
+    // The kernels read `mix_up` with K = the rows of `mix_down`: a narrower K would read past the tensor on the GPU.
+    ensure!(
+        rp == nd,
+        "{upn}: K {rp} != {nd} rows of {down}; convert the model again with this build"
+    );
     let mut h = Hc {
         norm: up.tensor(src, &format!("{pre}hc_norm.weight"), &[sd])?,
         down: up.linear(src, &down, nd, sd)?,
