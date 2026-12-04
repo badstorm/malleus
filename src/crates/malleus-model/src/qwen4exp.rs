@@ -410,8 +410,10 @@ impl Model {
             && sd.is_multiple_of(SPLIT * 512)
             && rp.is_multiple_of(128)
         {
-            // Single token only: with more tokens every block of the fused down kernel normalizes all of them.
-            if t == 1 && hd <= 2560 && rp <= 384 && std::env::var("MALLEUS_HC_FUSED").map_or(true, |v| v != "0") {
+            // Every row count up to GEMV_MAX_T, not only the single token: the fused kernels keep activations in fp16
+            // and sum in their own order, so a verify of t rows must take the same path as the t serial steps it is
+            // checked against (`spec-exact`). Each row is computed independently of t, which makes them identical.
+            if hd <= 2560 && rp <= 384 && std::env::var("MALLEUS_HC_FUSED").map_or(true, |v| v != "0") {
                 // Two kernels: inject + norm + rotation + split-K down per stream; gate + up + mix + state update.
                 let (o, ij) = match inject {
                     Some((o, ij)) => (o.into(), ij.into()),
