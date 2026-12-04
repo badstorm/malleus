@@ -15,6 +15,35 @@ use crate::config::{Config, DeepseekConfig};
 use crate::deepseek_engram::EngramState;
 use crate::hostmath::{dot, linear, parallel_chunks, rmsnorm, silu};
 
+/// `MALLEUS_DEEPSEEK_DUMP=ffn`: write the MoE's input (`ffn_premix{layer}`) and the routing
+/// (`ffn_ids{layer}`) to `MALLEUS_DUMP_DIR` for the layers in `MALLEUS_DEEPSEEK_DUMP_LAYERS` (default
+/// `0,2`). The per-expert calibration of #128 needs the activations the routed experts really see, and the
+/// served path was the one real-text path with no hook; `MALLEUS_DEEPSEEK_LAYERS=<n>` makes the capture cheap
+/// because layers 0 and 2 only depend on the layers before them.
+fn dump_stage(name: &str, values: &[f32]) -> anyhow::Result<()> {
+    if std::env::var("MALLEUS_DEEPSEEK_DUMP").as_deref() != Ok("ffn") {
+        return Ok(());
+    }
+    let Some(rest) = name.strip_prefix("ffn_premix").or_else(|| name.strip_prefix("ffn_ids")) else {
+        return Ok(());
+    };
+    let Ok(layer) = rest.parse::<usize>() else {
+        return Ok(());
+    };
+    let want = std::env::var("MALLEUS_DEEPSEEK_DUMP_LAYERS").unwrap_or_else(|_| "0,2".to_string());
+    if !want.split(',').any(|s| s.trim().parse::<usize>() == Ok(layer)) {
+        return Ok(());
+    }
+    let dir = std::env::var("MALLEUS_DUMP_DIR").unwrap_or_else(|_| "/tmp/ds-dump".to_string());
+    std::fs::create_dir_all(&dir)?;
+    use std::io::Write;
+    let mut f = std::fs::File::create(format!("{dir}/{name}.f32"))?;
+    for v in values {
+        f.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
 /// A linear weight, row-major `[n, k]`, applied as `y = x · wᵀ`.
 pub struct Lin {
     pub n: usize,
@@ -2012,7 +2041,7 @@ impl Streamer {
                 read: &mut cache.experts_read,
                 held: &mut cache.experts[layer],
             };
-            let mut hook = |_: &str, _: &[f32]| Ok(());
+            let mut hook = |name: &str, values: &[f32]| dump_stage(name, values);
             self.graph.block(
                 l,
                 layer,
