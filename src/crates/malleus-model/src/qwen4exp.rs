@@ -22,10 +22,10 @@ const IDX_SEL_PART_INTS: usize = IDX_SEL_GMAX * IDX_SEL_NBIN + 2 * IDX_SEL_GMAX 
 /// single-block kernel is what prefill and verify keep using).
 const IDX_SEL_PAR_MIN: usize = 8192;
 
-/// Qwen3.8-Flash-Next spells `model_type: qwen4_exp_text` under `text_config`; the other families leave the
-/// three shapes below absent.
+/// Qwen3.8-Flash-Next spells `model_type: qwen4_exp_text` under `text_config`, Qwen4-35B-A3B `qwen4_moe_text` (same
+/// graph, smaller); the other families leave the three shapes below absent.
 fn qwen4(t: &Value) -> bool {
-    t["model_type"].as_str() == Some("qwen4_exp_text")
+    matches!(t["model_type"].as_str(), Some("qwen4_exp_text" | "qwen4_moe_text"))
 }
 
 /// The gated hyper-connection streams: how many, and the rank of the mixing.

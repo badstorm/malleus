@@ -193,7 +193,7 @@ impl Family {
     pub fn from_model_type(t: &str) -> Result<Self> {
         Ok(match t {
             "qwen3_5" | "qwen3_5_moe" => Family::Qwen35,
-            "qwen4_exp" => Family::Qwen4Exp,
+            "qwen4_exp" | "qwen4_moe" => Family::Qwen4Exp,
             "bailing_hybrid" => Family::Ling3,
             "hy_v4_flash" => Family::Hy4,
             "inkling2" | "inkling2_loop" | "inkling2_text" | "inkling2_loop_text" => Family::Inkling2,
@@ -1493,6 +1493,7 @@ mod tests {
         assert_eq!(f("qwen3_5"), Family::Qwen35);
         assert_eq!(f("qwen3_5_moe"), Family::Qwen35);
         assert_eq!(f("qwen4_exp"), Family::Qwen4Exp);
+        assert_eq!(f("qwen4_moe"), Family::Qwen4Exp);
         assert_eq!(f("bailing_hybrid"), Family::Ling3);
         assert_eq!(f("hy_v4_flash"), Family::Hy4);
         assert_eq!(Family::Hy4.arch(), "hy4");
