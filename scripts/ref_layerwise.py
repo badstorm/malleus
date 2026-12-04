@@ -9,7 +9,8 @@ Writes golden/<name>/golden.json (input ids, argmax at every position, top-10 of
 format of scripts/golden.py, the last-position logits to --blob-dir/text/<id>/logits_last.f32 and, for --dump,
 the hyper-connection state after every layer to --blob-dir/layers/<id>/L<i>.f32 ([T, hc * hidden] f32).
 
-Supported: qwen4_exp (Qwen3.8-Flash-Next) and hy_v4_flash (Hy4-flash, text path: no image or video input yet).
+Supported: qwen4_exp (Qwen3.8-Flash-Next), qwen4_moe (Qwen4-35B-A3B: the same modules, smaller) and hy_v4_flash
+(Hy4-flash, text path: no image or video input yet). `--device cpu` runs the Qwen4 path without a GPU.
 Run in an image with torch (ROCm) and transformers >= 5.17 (hy4 needs the `models/hy_v4_flash` of #50903).
 """
 import argparse
@@ -687,19 +688,23 @@ def main():
     ap.add_argument("--only", default="", help="comma-separated prompt ids to run (default: all)")
     ap.add_argument("--vision", default=None, help="run only the vision tower on this image (hy4)")
     ap.add_argument("--ask", default=None, help="with --vision: run the whole model on the image and this question")
+    ap.add_argument("--device", default="cuda", help="torch device; `cpu` runs the Qwen4 path without a GPU")
     args = ap.parse_args()
 
     import transformers
     from transformers import AutoConfig, AutoTokenizer
     from transformers.models.qwen4_exp import modeling_qwen4_exp as M
 
-    dev = "cuda"
+    dev = args.device
     model_dir = Path(args.model)
     out, blob = Path(args.out), Path(args.blob_dir)
     out.mkdir(parents=True, exist_ok=True)
     cfg = AutoConfig.from_pretrained(args.model).text_config
     cfg._attn_implementation = args.attn
-    tok = AutoTokenizer.from_pretrained(args.model)
+    # Qwen4 ships a remote-code tokenizer at the root and the conventional one under tokenizer-compat/ (same
+    # vocabulary), which is also what `malleus convert` stores in the model file.
+    compat = not (model_dir / "tokenizer.json").exists() and (model_dir / "tokenizer-compat").is_dir()
+    tok = AutoTokenizer.from_pretrained(args.model, subfolder="tokenizer-compat" if compat else "")
     shards = Shards(model_dir, dev)
     pre = "model.language_model."
     dump = set(args.dump.split(",")) if args.dump else set()
@@ -729,7 +734,12 @@ def main():
             T = len(ids)
             pos = torch.arange(T, device=dev).view(1, 1, -1).expand(3, 1, -1)
             pe = rot(h, pos)
-            mask = torch.ones(T, T, dtype=torch.bool, device=dev).tril().view(1, 1, T, T)
+            if hasattr(M, "create_compression_mask"):
+                # transformers >= 5.26: the indexed layers take the cumulative valid-token counts [0, 1, ..., T]
+                # (no padding, no cache), and the causal mask is built inside from the selection.
+                mask = torch.arange(T + 1, device=dev).view(1, -1)
+            else:
+                mask = torch.ones(T, T, dtype=torch.bool, device=dev).tril().view(1, 1, T, T)
             state[pid] = {"ids": x, "h": h.repeat(1, 1, cfg.hc_count), "pe": pe, "mask": mask}
         del emb
         n_layers = args.layers or cfg.num_hidden_layers
@@ -759,7 +769,8 @@ def main():
                 if pid in dump:
                     save_f32(blob / "layers" / pid / f"L{i}.f32", s["h"][0])
             del layer
-            torch.cuda.empty_cache()
+            if dev == "cuda":
+                torch.cuda.empty_cache()
             rss = int(open("/proc/self/statm").read().split()[1]) * 4096 >> 30
             print(f"layer {i} done, {time.time() - t0:.0f}s, rss {rss} GiB", flush=True)
 
