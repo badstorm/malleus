@@ -4505,7 +4505,10 @@ fn main() -> Result<()> {
             set,
             blobs,
             chunk,
-        } => eval(&model, &set, &blobs, chunk)?,
+        } => {
+            apply_profile(&model)?;
+            eval(&model, &set, &blobs, chunk)?
+        }
         Cmd::Golden {
             model,
             golden: g,
@@ -4516,7 +4519,10 @@ fn main() -> Result<()> {
             decode,
             chunk,
             pad,
-        } => golden(&model, &g, &blobs, ctx, greedy, only.as_deref(), decode, chunk, pad)?,
+        } => {
+            apply_profile(&model)?;
+            golden(&model, &g, &blobs, ctx, greedy, only.as_deref(), decode, chunk, pad)?
+        }
         Cmd::SpecExact {
             model,
             golden: g,
@@ -4526,7 +4532,10 @@ fn main() -> Result<()> {
             replay,
             pad,
             ctx,
-        } => spec_exact(&model, &g, &only, &prefix, width, replay, pad, ctx)?,
+        } => {
+            apply_profile(&model)?;
+            spec_exact(&model, &g, &only, &prefix, width, replay, pad, ctx)?
+        }
         Cmd::BatchExact {
             model,
             golden: g,
@@ -4535,7 +4544,10 @@ fn main() -> Result<()> {
             steps,
             limit,
             ctx,
-        } => batch_exact(&model, &g, &only, sessions, steps, limit, ctx)?,
+        } => {
+            apply_profile(&model)?;
+            batch_exact(&model, &g, &only, sessions, steps, limit, ctx)?
+        }
     }
     Ok(())
 }
