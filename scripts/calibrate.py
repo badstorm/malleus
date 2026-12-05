@@ -459,9 +459,15 @@ class Layerwise:
                 h = emb[x]
                 n = len(ids)
                 pos = torch.arange(n, device=self.dev).view(1, 1, -1).expand(3, 1, -1)
+                if hasattr(self.M, "create_compression_mask"):
+                    # transformers >= 5.26: the indexed layers take the cumulative valid-token counts [0, 1, ..., n]
+                    # and build the causal mask inside (as in scripts/ref_layerwise.py).
+                    mask = torch.arange(n + 1, device=self.dev).view(1, -1)
+                else:
+                    mask = torch.ones(n, n, dtype=torch.bool, device=self.dev).tril().view(1, 1, n, n)
                 call = {
                     "position_embeddings": rot(h, pos),
-                    "attention_mask": torch.ones(n, n, dtype=torch.bool, device=self.dev).tril().view(1, 1, n, n),
+                    "attention_mask": mask,
                     "conv_mask": None,
                     "ple_input_ids": x,
                 }
@@ -869,6 +875,8 @@ def main():
     ap.add_argument("--no-engram", action="store_true",
                     help="hy4: skip the Engram memory during calibration (it stays round-to-nearest) instead of "
                          "reading ~1M random table rows per layer")
+    ap.add_argument("--device", default="cuda",
+                    help="torch device; `cpu` calibrates a Qwen4 checkpoint layer by layer without a GPU")
     ap.add_argument("--hc", action="store_true",
                     help="also calibrate the hyper-connection mixing (input_mix_weight_down/up, "
                          "block_inject_weight) of every layer, but not the final hyper_connection_mixer")
@@ -879,17 +887,20 @@ def main():
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
     from transformers import AutoTokenizer
 
-    dev = "cuda"
+    dev = args.device
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    tok = AutoTokenizer.from_pretrained(args.model)
+    # Qwen4 ships a remote-code tokenizer at the root and the conventional one under tokenizer-compat/.
+    compat = not (Path(args.model) / "tokenizer.json").exists() and (Path(args.model) / "tokenizer-compat").is_dir()
+    tok = AutoTokenizer.from_pretrained(args.model, subfolder="tokenizer-compat" if compat else "")
     src = load_sources(Path(args.corpus), Path(__file__).resolve().parents[1])
     samples = build_samples(tok, src, args.samples, args.length, args.seed)
     print(f"{len(samples)} samples, {sum(map(len, samples))} tokens", flush=True)
 
     t0 = time.time()
     size = checkpoint_bytes(args.model)
-    layerwise = args.layerwise == "yes" or (args.layerwise == "auto" and size > LAYERWISE_BYTES)
+    # The whole-model backend loads onto the GPU, so a CPU run always goes layer by layer.
+    layerwise = args.layerwise == "yes" or (args.layerwise == "auto" and (size > LAYERWISE_BYTES or dev == "cpu"))
     family = json.loads((Path(args.model) / "config.json").read_text()).get("model_type", "")
     is_hy4 = family.startswith("hy_v4")
     if is_hy4 and not layerwise:
@@ -957,9 +968,14 @@ def main():
                 if (pad := kpad[name] - x.shape[1]):
                     x = torch.cat([x, x.new_zeros(x.shape[0], pad)], 1)
                 x = rotate(x, rot)
-                c = (16384.0 / (x * x).sum(0).max().clamp_min(1e-20)).sqrt()
-                xh = (x * c).half()
-                hh = (xh.T @ xh).float() / (c * c)
+                if x.is_cuda:
+                    c = (16384.0 / (x * x).sum(0).max().clamp_min(1e-20)).sqrt()
+                    xh = (x * c).half()
+                    hh = (xh.T @ xh).float() / (c * c)
+                else:
+                    # A CPU has no fast fp16 GEMM: accumulate in fp32, which is also exact where the scaled fp16
+                    # product rounds.
+                    hh = x.T @ x
                 hmat[key] = hh if hmat[key] is None else hmat[key] + hh
                 count[key] += x.shape[0]
             return hook
