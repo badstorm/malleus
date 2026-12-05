@@ -91,6 +91,6 @@ on gfx1151 at 543K and 1 028 200 tokens (Italian; the three 1M requests take 793
 - Decode (gfx1150): the two hyper-connection mixers are 12 ms of a 44.6 ms step (27 %), the dense GEMVs 16 ms, the
   MoE 9.4 ms. The 4-bit step reads ~1.6 GB, so on gfx1151 (231 GB/s) it runs at a third of the bandwidth.
 
-Open: [prefill #232](https://github.com/duckpage/malleus/issues/232), [calibration and hc-mls4
-#226](https://github.com/duckpage/malleus/issues/226), [MLS8 variant #227](https://github.com/duckpage/malleus/issues/227),
-[`--int8-attn` names #231](https://github.com/duckpage/malleus/issues/231).
+Open: [decode and prefill efficiency on gfx115x #259](https://github.com/duckpage/malleus/issues/259), [MLS8 variant
+#227](https://github.com/duckpage/malleus/issues/227), [`--int8-attn` names #231](https://github.com/duckpage/malleus/issues/231).
+Done: prefill on gfx1150 (#232), GPTQ and the mixers at MLS4 (#226).
