@@ -388,6 +388,9 @@ class Whole:
     def free(self):
         """The whole model stays resident, so there is nothing to release between layers."""
 
+    def out_name(self, key):
+        return key
+
     def capture(self, samples):
         """Runs the forward up to the first layer of every type and returns (hidden, kw): the input of layer 0 per
         sample, and the call arguments per sample and layer type. Those arguments depend only on the positions and
@@ -499,6 +502,9 @@ class Layerwise:
     def free(self):
         self.cur = (-1, None)
         torch.cuda.empty_cache()
+
+    def out_name(self, key):
+        return key
 
 
 class Hy4Layerwise:
