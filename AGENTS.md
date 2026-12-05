@@ -117,6 +117,10 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
   `docs/models/<model>.draft.md`, listed under "In development" in the index. A draft page says what is
   missing (kernels, a measurement, a publication), and nothing in it is a download promise. A variant
   documented inside a page (a GPTQ build, an MLS2 file) says on the page whether it is published.
+- **Every model page covers every supported platform**: today gfx1150 and gfx1151, the CPU when it lands. For each
+  one the page says whether the model runs there and with what numbers, which file format fits that hardware best
+  (MLS4, MLS2, an MLS8 prefill copy, ...), and, when the model does not fit that platform's memory, that it does not
+  and why. No platform is left unmentioned: a model goes public on Hugging Face only once its page covers them all.
 - **Clear but concise.** A page a reader can finish: tables over prose, no duplicated numbers, no two
   versions of the same measurement. If a number is stale, fix it or delete it. Every published number
   names the file, the engine version, the flags and the machine.
