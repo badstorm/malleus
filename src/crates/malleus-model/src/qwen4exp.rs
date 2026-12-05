@@ -1005,8 +1005,10 @@ impl Model {
                 for q0 in (0..t).step_by(IDX_SUB) {
                     let nq = IDX_SUB.min(t - q0);
                     let maxb = (len + q0 + nq) / r;
-                    let sel12 = std::env::var("MALLEUS_IDX_SELECT")
-                        .map_or(self.k.arch == "gfx1151" && maxb >= 12288, |v| v == "12");
+                    // The 12/12/8 select, the four-row groups and the score tile are the default on both gfx11
+                    // targets: at 128K on gfx1150 they take the prefill from 330-344 to 622 tok/s with the same
+                    // golden and `spec-exact` (issue #225).
+                    let sel12 = std::env::var("MALLEUS_IDX_SELECT").map_or(maxb >= 12288, |v| v == "12");
                     // One score/selection per group of four query rows: the representative is the last row, and
                     // the gather masks the future keys it may name for the earlier rows. At 256K this is 232 -> 185 s
                     // and makes the 32K-256K curve flat (1 453 -> 1 422 tok/s); MALLEUS_IDX_GROUP=1 restores
@@ -1015,7 +1017,7 @@ impl Model {
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
                         .filter(|&v| (1..=16).contains(&v))
-                        .unwrap_or(if self.k.arch == "gfx1151" { 4 } else { 1 });
+                        .unwrap_or(4);
                     // Decode and verify have nq = 1..6: there is no group to share, and the score tile's
                     // representative rows would not even be written. The group is a prefill-only shape and must
                     // divide the sub-batch exactly, so the partial last sub-batch also falls back to per-query.
@@ -1024,8 +1026,7 @@ impl Model {
                     } else {
                         1
                     };
-                    let tiled = std::env::var("MALLEUS_IDX_SCORE_TILE").map_or(self.k.arch == "gfx1151", |v| v == "1")
-                        && ic.heads == 4;
+                    let tiled = std::env::var("MALLEUS_IDX_SCORE_TILE").map_or(true, |v| v == "1") && ic.heads == 4;
                     if tiled {
                         // 16 query rows read each 64-key tile once: 7.95 -> 5.27 s at 98K tokens, scores bit-identical
                         // to `idx_score` (same (c, e) order per score). Prefill reuses the q tile over 8 key tiles;
