@@ -2372,7 +2372,21 @@ fn serve(
         );
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
+                // In a container the server is PID 1, which ignores a SIGTERM it has no handler for: without this
+                // every `podman stop` / `systemctl stop` ran into its timeout and ended in SIGKILL.
+                use tokio::signal::unix::{SignalKind, signal};
+                match signal(SignalKind::terminate()) {
+                    Ok(mut term) => {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = term.recv() => {}
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
+                eprintln!("shutting down");
             })
             .await?;
         Ok(())
