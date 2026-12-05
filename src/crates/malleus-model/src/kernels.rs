@@ -53,6 +53,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "gemm_i8_glu_m128",
             "gemm_i8_sk",
             "gemm_i8_hcmix",
+            "gemm_i8_hcmix_s",
             "rot_quant_row",
             "rot_quant_i4_row",
             "rot_quant_i8_row",

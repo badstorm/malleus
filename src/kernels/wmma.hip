@@ -744,7 +744,15 @@ __device__ __forceinline__ void gemm_i8_impl(float* out0, float* out1, float* ou
                                              const uint16_t* mw = nullptr, int mc = 0, int mh = 0) {
     if (ldk == 0) ldk = K;
     if (bid < 0) bid = blockIdx.x;
-    const auto wrow = [gluh](int v) { return gluh ? (v >> 5) * 16 + (v & 15) + ((v >> 4) & 1) * gluh : v; };
+    // SEG = 3 (stream-major hyper-connection mix): a BN2 column tile covers BN2 / mc outputs j and all mc streams,
+    // tile column c = s * (BN2 / mc) + jj, while the weight rows stay interleaved (row j * mc + s).
+    const auto wrow = [gluh, mc](int v) {
+        if (SEG == 3) {
+            const int jt = BN2 / mc, c = v % BN2;
+            return ((v / BN2) * jt + c % jt) * mc + c / jt;
+        }
+        return gluh ? (v >> 5) * 16 + (v & 15) + ((v >> 4) & 1) * gluh : v;
+    };
     constexpr int WAVES_N = NW / WAVES_T, WT = BM / WAVES_T, WN = BN2 / WAVES_N, FA = WT / 16, FB = WN / 16;
     constexpr int STR = BK2 + I8_PAD, ROWS = BM + BN2, CH = BK2 / 16, PER = (ROWS * CH + NW * 32 - 1) / (NW * 32);
     __shared__ __attribute__((aligned(16))) int8_t sm[2][ROWS][STR];
@@ -826,6 +834,40 @@ __device__ __forceinline__ void gemm_i8_impl(float* out0, float* out1, float* ou
                         const float x = xs[tt], gv = (float)acc[a][b][i] * sg * x, uv = (float)acc[a][b + 1][i] * su * x;
                         out0[(size_t)tt * (N / 2) + col] = gv / (1.f + __expf(-gv)) * uv;
                     }
+                }
+        }
+        return;
+    }
+    if constexpr (SEG == 3) {
+        // The SEG = 2 mix with a stream-major tile (one wave owns 16 rows and the whole tile: WAVES_T = NW). Fragment
+        // b holds stream s = b / (FB / mc) of 16 consecutive outputs j, so the state mx[t, s, j] is read 64 bytes at
+        // a time instead of four cache lines per 16 values, and the stream sum is in registers. The sum keeps the
+        // order of SEG = 2's butterfly, (s0 + s1) + (s2 + s3), and the same per-element arithmetic: bit-identical.
+        static_assert(WAVES_N == 1 && FB % 4 == 0, "one wave per row block, four streams of fragments");
+        constexpr int FS = FB / 4;
+        const int jt = BN2 / 4, jb = (n0 / BN2) * jt;
+#pragma unroll
+        for (int h = 0; h < FS; ++h) {
+            const int j = jb + h * 16 + lane % 16;
+            float sw[4], wsj[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                sw[s] = ws[min(j * 4 + s, N - 1)];
+                wsj[s] = j < mh ? __uint_as_float(((uint32_t)mw[s * mh + j]) << 16) + 1.f : 0.f;
+            }
+#pragma unroll
+            for (int a = 0; a < FA; ++a)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int tt = t0 + wt + a * 16 + 2 * i + lane / 16;
+                    if (tt >= T || j >= mh) continue;
+                    float v[4];
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        const float u = (float)acc[a][s * FS + h][i] * sw[s] * xs[tt];
+                        v[s] = mx[((size_t)tt * 4 + s) * mh + j] * minv[tt * 4 + s] * wsj[s] / (1.f + __expf(-u));
+                    }
+                    out0[(size_t)tt * mh + j] = ((v[0] + v[1]) + (v[2] + v[3])) / 4.f;
                 }
         }
         return;
@@ -912,6 +954,13 @@ extern "C" __global__ void __launch_bounds__(256) gemm_i8_hcmix(float* out, cons
                                                                const float* x, const float* inv, const uint16_t* w,
                                                                int C, int H) {
     gemm_i8_impl<128, 128, 4, 64, 8, 1, 2>(out, out, out, 0, 0, xq, xs, q, ws, T, N, K, 0, -1, 0, 0, x, inv, w, C, H);
+}
+// The same with the stream-major tile (SEG = 3): coalesced reads of the stream state in the epilogue. C = 4 only.
+extern "C" __global__ void __launch_bounds__(256) gemm_i8_hcmix_s(float* out, const int8_t* xq, const float* xs,
+                                                                 const int8_t* q, const float* ws, int T, int N, int K,
+                                                                 const float* x, const float* inv, const uint16_t* w,
+                                                                 int C, int H) {
+    gemm_i8_impl<128, 128, 8, 64, 8, 1, 3>(out, out, out, 0, 0, xq, xs, q, ws, T, N, K, 0, -1, 0, 0, x, inv, w, C, H);
 }
 GEMM_I8G(gemm_i8_m128, 128, 128, 4, 64, 8, 1, 0)
 GEMM_I8G(gemm_i8_glu, 256, 64, 8, 64, 8, 1, 1)
