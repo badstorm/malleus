@@ -626,7 +626,16 @@ impl Model {
             )?;
             self.quant_row(st, &sc.xh, &sc.xsc, Act::X(&hs.ha), rp, t)?;
             ensure!(h.up_inter, "hyper-connection up rows not reordered");
-            self.k.get("gemm_i8_hcmix").launch(
+            // The stream-major tile reads the stream state coalesced in the mix epilogue (four streams only),
+            // bit-identical to the interleaved tile: prefill +7 % on gfx1150 (Qwen4-35B-A3B at 8K) and +6 % on
+            // gfx1151 (Flash-Next at 8K). MALLEUS_HCMIX_S=0 keeps the interleaved one for an A/B.
+            let stream_major = cnt == 4 && std::env::var("MALLEUS_HCMIX_S").map_or(true, |v| v != "0");
+            let mix = if stream_major {
+                "gemm_i8_hcmix_s"
+            } else {
+                "gemm_i8_hcmix"
+            };
+            self.k.get(mix).launch(
                 ((sd.div_ceil(128) * t.div_ceil(128)) as u32, 1, 1),
                 (256, 1, 1),
                 0,
