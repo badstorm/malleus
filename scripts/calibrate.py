@@ -959,10 +959,19 @@ def main():
         if routed is not None:
             moe = expert_stats(routed, rot, mls2_levels if args.mls2_report else None)
         mods = {name: layer.get_submodule(name) for g in groups for name in g}
-        # K rounded up to the 128-group grid: `input_mix_weight_up` is [10240, 320] and the converter stores it
-        # padded to 384 columns, so the rotated grid and the Hessian have to agree with that. The padded columns
+        # K rounded up to the 128-group grid the converter stores: `input_mix_weight_up` is padded to the width of
+        # `mix_down`, i.e. its rank plus the `block_inject_weight` rows (Flash-Next 320 + 4 -> 384, Qwen4-35B-A3B
+        # 256 + 4 -> 384, not 256), so the rotated grid and the Hessian have to agree with that. The padded columns
         # get a zero diagonal in H, which inverse_factor marks dead and gptq zeroes, so they stay zero.
-        kpad = {g[0]: -(-mods[g[0]].weight.shape[1] // BLOCK) * BLOCK for g in groups}
+        def k_of(name):
+            k = mods[name].weight.shape[1]
+            if name.endswith("input_mix_weight_up"):
+                inject = name.replace("input_mix_weight_up", "block_inject_weight")
+                with contextlib.suppress(AttributeError):
+                    k += layer.get_submodule(inject).weight.shape[0]
+            return -(-k // BLOCK) * BLOCK
+
+        kpad = {g[0]: k_of(g[0]) for g in groups}
         hmat = {(g[0], v): None for g in groups for v in (0, 1)}
         count = {k: 0 for k in hmat}
         cur = [0]
