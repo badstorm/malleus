@@ -115,6 +115,9 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
   with the version, the machine and the numbers.
 - Numbers published under the name are reproducible numbers: version, model file, prompt set, flags
   and machine (see `MODELS.md` for the shape of it).
+- The README's opening names the **five newest models that run on the GPU**, newest first. A pull
+  request that adds a model to `MODELS.md` updates that line in the same change; a model that runs only
+  as an experiment (on the CPU, or without its kernels) is not named there.
 
 ## Build
 
