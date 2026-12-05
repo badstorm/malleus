@@ -16,7 +16,7 @@ We put AI on the machines people already own — your computer, your server, you
 third-party cloud, no sharing, the control stays with you. Malleus is how we push that to the limit on consumer
 hardware. It is the engine we run in production, and it is public because it is the concrete proof of the work.
 
-**Models:** Qwen4-35B-A3B, Hy4-flash, Inkling-2-Mini, Qwen3.8-Flash-Next and Ornith-1.5, newest first; the files,
+**Models:** Qwen4-35B-A3B, Hy4-flash, Inkling-2-Mini, Qwen3.8-Flash-Next and Ornith-1.5; the files,
 their sizes and their numbers are in [MODELS.md](MODELS.md).
 
 **The advantage today is prompt processing.** Strix APUs share 96–128 GB of memory with the GPU — cheap capacity
