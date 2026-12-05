@@ -5,12 +5,11 @@ below. A difference under the noise is not a difference.
 
 ## Machines
 
-| | gfx1150 (Strix Point, development) | gfx1151 (Strix Halo) |
+| | gfx1150 (Strix Point) | gfx1151 (Strix Halo) |
 |---|---|---|
 | GPU | Radeon 890M, 16 CU | Radeon 8060S, **40 CU** |
 | Memory | 93.4 GiB of GTT reported by the driver (the GPU reads the model from GTT, not from the host) | **128 GB** shared |
 | Bandwidth | ~80 GB/s measured read (`malleus bench-bw`) | nominal ~256 GB/s; **231 GB/s measured read** (`malleus bench-bw`, `amd_iommu=off`) |
-| Host | LXC, 32 GB of RAM visible | LXC guest on a Proxmox host, `amd_iommu=off` |
 | Stack | ROCm 7.14.1; `llama.cpp` build 12407 (`e574a17b0`) from `ghcr.io/ggml-org/llama.cpp:full-rocm` for the comparisons | same |
 | Noise | ~±8 % run to run on a single run | same |
 
