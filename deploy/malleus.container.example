@@ -52,6 +52,7 @@ Environment=MALLEUS_MODELS_DIR=/models
 # ---- Context and memory ----
 
 # Tokens. Ornith-1.5 native window is 262144; beyond it use MALLEUS_ROPE_YARN, not just a bigger value.
+# Or `auto`: the largest context that fits the memory, up to the default model's native window.
 Environment=MALLEUS_CTX=262144
 
 # The pre-flight refuses a model that does not fit. On an LXC it sees the container's RAM, not the GTT:

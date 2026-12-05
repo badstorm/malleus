@@ -131,6 +131,13 @@ deletes a file it did not pull, and refuses a model a running `serve` or `run` h
 it does not work across a network mount). Per [AGENTS.md](AGENTS.md) pull onto the big disk and let a release move
 the one model production needs onto the fast one: `pull` inside the production container is not the workflow.
 
+**Run profile.** A model's repo can publish `malleus.json` next to the weights: the settings measured for that model,
+one section per GPU target (for example the number of MTP drafts on gfx1150 and gfx1151). `pull` stores it in the
+sidecar at the weights' revision, and `serve`, `run` and `bench` apply the section of the GPU they run on as
+defaults, with any variable already set taking precedence; the start-up log prints each one. A profile may only set
+tuning knobs, and nothing is fetched at run time. `MALLEUS_CTX=auto` sizes the context to the memory: the largest
+that the pre-flight accepts with a 5 % margin, up to the default model's native window.
+
 The same port serves two API surfaces. Under `/v1` it is OpenAI- and Anthropic-compatible (`/v1/models`,
 `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`). At the root it serves the
 router shape that model-management clients speak:
