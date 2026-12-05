@@ -81,7 +81,8 @@ fn penalized(logits: &[f32], s: &Sampling, history: &[u32], tail: &[u32]) -> Opt
         return None;
     }
     let mut counts: Vec<(u32, u32)> = Vec::with_capacity(s.repeat_last_n.min(64));
-    for &id in history.iter().rev().chain(tail.iter().rev()).take(s.repeat_last_n) {
+    // Newest first: the tail is the end of the sequence, so it is the first thing the window takes.
+    for &id in tail.iter().rev().chain(history.iter().rev()).take(s.repeat_last_n) {
         match counts.iter_mut().find(|(t, _)| *t == id) {
             Some((_, c)) => *c += 1,
             None => counts.push((id, 1)),
@@ -2164,6 +2165,18 @@ mod tests {
             ..Default::default()
         };
         assert!(penalized(&logits, &s, &[7], &[3]).is_some());
+        // ... and the window is the end of `history ++ tail`, the same one the serial step sees: with a window of 1
+        // only the accepted draft (3) counts, not the last committed token (7).
+        let narrow = Sampling {
+            repeat_penalty: 1.5,
+            repeat_last_n: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            penalized(&logits, &narrow, &[7], &[3]),
+            penalized(&logits, &narrow, &[7, 3], &[]),
+            "a speculative round and the serial step penalize the same tokens"
+        );
     }
 
     #[test]
