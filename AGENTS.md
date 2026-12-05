@@ -121,6 +121,11 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
   one the page says whether the model runs there and with what numbers, which file format fits that hardware best
   (MLS4, MLS2, an MLS8 prefill copy, ...), and, when the model does not fit that platform's memory, that it does not
   and why. No platform is left unmentioned: a model goes public on Hugging Face only once its page covers them all.
+- **Every model page and the index say how the model degrades as the context grows.** Long context is the project's
+  objective, and keeping the slowdown small is half of it: a page gives prefill and decode at a short context and at
+  the deepest one measured (as a share of the short one), and the recall at depth (`bench/needle.py`), with the
+  machine. The `docs/models/README.md` table carries the summary in its "At depth" column; what is not measured
+  says "not measured", never nothing.
 - **Clear but concise.** A page a reader can finish: tables over prose, no duplicated numbers, no two
   versions of the same measurement. If a number is stale, fix it or delete it. Every published number
   names the file, the engine version, the flags and the machine.
@@ -170,6 +175,10 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
 - For performance changes: measure **interleaved A/B** (off/on/off/on), remembering that on this
   machine single-run variance is ~±8% (power-limited clocks). One number before and one after,
   same machine, same thermal window.
+- **Measure at depth, not only at a short prompt.** The objective is the smallest slowdown as the context grows:
+  a performance change is measured at a short and at a long depth (at least 128K where the model has it), and one
+  that wins at 8K but loses at depth is a regression unless the pull request argues the trade. The method is in
+  [docs/benchmarks.md](docs/benchmarks.md#degradation-with-context).
 
 ## Working with the GPU
 
