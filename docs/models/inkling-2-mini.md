@@ -1,12 +1,14 @@
 # Inkling-2-Mini
 
+**Hardware:** gfx1150 and gfx1151.
+**Quantization:** MLS4 with the attention projections at MLS8 (`--int8-attn out`).
+
 A **looped** transformer: 24 physical layers of which the middle 12 (`6..18`) run three passes, so a token costs 48
 layer visits. 128 experts / 8 active, a sliding window of 1024, relative-position bias over the last 1024 positions,
 an 8-bit head over a 201 024-token vocabulary. Text and images, native window 256K, 15.43 GB of MLS4 file with the
 attention projections at 8 bits (`convert --int8-attn out`).
 
-**In production since 2026-11-24**, at `MALLEUS_CTX=131072` since 2026-11-27 (18.7 GiB live; image
-`localhost/malleus:inkling2-256k` from `main` db4766e). The 8-bit attention is what the eval asks for: **+6.50 % of
+**In production since 2026-11-24**, at `MALLEUS_CTX=131072` since 2026-11-27 (18.7 GiB live). The 8-bit attention is what the eval asks for: **+6.50 % of
 perplexity and 91.10 % top-1**, against +12.32 % and 89.86 % with every linear at 4 bits.
 
 ## Quality

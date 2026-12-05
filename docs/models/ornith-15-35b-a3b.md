@@ -1,11 +1,14 @@
 # Ornith-1.5-35B-A3B
 
+**Hardware:** gfx1150 and gfx1151.
+**Quantization:** MLS4 RTN; the MTP head is in the file, the DFlash draft is separate.
+
 The model the project exists for: **the prefill of a long prompt on one APU**. A 35B-A3B hybrid MoE (40 layers, full
 attention every 4th, 256 experts / 8 active, native window 262 144), 20.3 GB of MLS4 weights against the 20.21 GiB
 `Q4_K_M` GGUF of the same checkpoint, text and images. The MTP head lives in the file; a separate 0.2 GB DFlash
 draft is also carried ([draft page](ornith-15-35b-a3b-dflash.draft.md)).
 
-Production until 2026-11-24, still served from the same `/models` as the fallback: **21.0 GB live**, 5.6 GiB of
+Production until 2026-11-24, still the fallback: **21.0 GB live**, 5.6 GiB of
 session state and 5.3 GiB of working set at 262 144 tokens (28.7 GiB on the 93.4 GiB GTT).
 
 ## Prefill and decode against the depth of the session

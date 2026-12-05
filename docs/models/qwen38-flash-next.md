@@ -1,5 +1,8 @@
 # Qwen3.8-Flash-Next
 
+**Hardware:** gfx1151.
+**Quantization:** MLS4 with MLS8 dense prefill copies; an MLS2 file (routed gate/up at 2 bits) is opt-in and not published.
+
 The production model since 2026-11-28, served at **`MALLEUS_CTX=524288`**. Text only. 124.6 GB of file: 73.5 GB of
 weights on the device and a 49 GiB n-gram table read by row from the file, never warmed (it would evict itself out
 of the 8 GiB reserved for it).
@@ -14,7 +17,7 @@ x2. Most traffic is short, and that is what makes the window affordable.
 103.6 GiB planned of 117.1 available: 67.1 weights + 20.0 state (39 KiB a position) + 8.4 working set (8192-token
 chunk) + 8.0 left to the table's page cache; **95.9 GiB live** after the warm-up. During a 524 129-token fill
 `MemAvailable` never fell below 124.8 GiB and the process was not killed. A 16 384 chunk would ask 110 GiB, and the
-live figure has run above the estimate on this host before (#8), so 8192 is the ceiling.
+live figure has run above the estimate before (#8), so 8192 is the ceiling.
 
 ## Speed
 
