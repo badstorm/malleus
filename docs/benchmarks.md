@@ -16,6 +16,25 @@ below. A difference under the noise is not a difference.
 The per-architecture defaults switch with the machine (see [architecture](architecture.md#kernels)); a page that
 needs an override says so, for example `MALLEUS_MOE_W4A4=0` for Qwen4-35B-A3B on gfx1151.
 
+## Degradation with context
+
+Malleus is built for long context, and a long context is only worth having if the model is still fast and still
+right at the end of it. **Every model is measured for how much it keeps as the context grows**, not only at a short
+prompt:
+
+- **Speed at depth.** `malleus bench --depth` on one session grown in place, at a short depth and at every power of
+  two the machine fits up to the native window (for example `--depth 8192,32768,131072,262144,524288,1048576`, the
+  same `--chunk` throughout). Report prefill and decode at each depth, the fill time, and the deepest point as a
+  share of the short one: that share is the number the model page and the "At depth" column of the
+  [index](models/README.md) carry.
+- **Recall at depth.** `bench/needle.py` at the same depths, the fact planted at 10 %, 50 % and 90 % of the text
+  (`--pos 0.1,0.5,0.9`, the default), through the server. A model that is fast at 1M but does not recall the fact
+  there has not passed.
+- **Changes are judged at depth too.** A performance change is measured interleaved at a short and at a long depth
+  (at least 128K where the model has it). A change that wins at 8K and loses at depth is a regression, unless the
+  pull request says so and why the trade is worth it. A change to the attention, the KV cache, the indexer or the
+  memory plan is measured at the deepest context the machine fits.
+
 ## How these numbers are produced
 
 The reference tensors the quality gates compare against are published next to the model files, with the same layout

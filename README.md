@@ -10,7 +10,9 @@
 
 **Malleus** is DuckPage's open-source LLM inference engine for AMD RDNA 3.5 APUs (**gfx1150** Strix Point, **gfx1151**
 Strix Halo): a Rust host and hand-written HIP kernels, built for one objective — **context windows of 256K and up**,
-where the prefill dominates and a general engine pays the most. It runs on hardware people already own, with no data
+where the prefill dominates and a general engine pays the most, **with as little slowdown as the context grows** as
+the kernels can give: every model page says how much prefill and decode speed, and how much recall, a model keeps at
+depth. It runs on hardware people already own, with no data
 leaving the machine; it is the engine we run in production and public as proof of the work, and its host, kernels and
 weight formats come from public sources.
 
