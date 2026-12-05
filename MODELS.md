@@ -119,6 +119,30 @@ attention layers at the top of the range; keeping every attention projection at 
 experts at 4 bits are what costs. The levers are calibration and the hyper-connection
 layout (#226), and the 8-bit variants (#227).
 
+### Long context and gfx1151 (issue #237, 2026-12-05)
+
+`malleus bench --prompt 512 --decode 16 --chunk 8192 --depth N` (pp8192 / tg16 at that depth, and the time to fill
+it), and `bench/needle.py --neutral` against `serve` (a fact planted at 0.1, 0.5 and 0.9 of the text). gfx1150 with
+the indexer defaults of #225; gfx1151 at `main` `efde637` with **`MALLEUS_MOE_W4A4=0`**.
+
+| depth | gfx1150 pp / tg, fill | gfx1151 pp / tg, fill |
+|---|---|---|
+| 8K | 565 / 23.6 tok/s | 2001 / 45.2 tok/s |
+| 128K | 615 / 23.4 tok/s, 232 s | 1813 / 45.9 tok/s, 74 s |
+| 256K | ~600 tok/s (needle), 422 s | 1714 / 45.0 tok/s, 145 s (W4A4 on) |
+| 512K | — | 1294 / 44.5 tok/s, 340 s |
+| 1M | not measured (fits a 96 GB GTT, not a 48.7 GB one) | 942 / 43.1 tok/s, 828 s |
+
+The window is native: `max_position_embeddings` 1 048 576, rope theta 1e7, no YaRN. Needle: **6/6** on gfx1150 at
+124K and 253K tokens (English filler), **4/4** on gfx1151 at 543K and 1 028 200 tokens (Italian filler; the three
+1M requests 793 s each, decode 36-54 tok/s). A 1M session is 33.7 GiB of state: `serve` at `MALLEUS_CTX=1048576`
+holds 59.4 GiB on the device.
+
+On gfx1151 the gates are those of gfx1150 (`golden` 79.96 %, `--decode` 78.96 %, `spec-exact` identical) **only with
+`MALLEUS_MOE_W4A4=0`**: the int4-activation expert prefill, the gfx1151 default, gives `golden` 15/20, 676/903
+(74.86 %) for 6 % of prefill (2125 against 2001 tok/s at 8K, 1914 against 1813 at 128K, interleaved). Flash-Next
+keeps the default (94.40 % with it).
+
 ## Qwen3.8-27B
 
 Tokens/s, same machine and conditions. Malleus 4-bit decode + 8-bit prefill against llama.cpp Q4_K_M with
