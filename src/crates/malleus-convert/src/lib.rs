@@ -980,7 +980,9 @@ fn plan(
                 kind: if opts.hc_mls4 { Kind::Mls4 } else { Kind::Mls8 },
                 shape: vec![pad128(rows), k],
                 parts,
-                prefill: opts.hc_mls4 && opts.prefill_int8,
+                // The hyper-connection prefill GEMMs (`gemm_i8_hcmix`, `gemm_i8_sk`) have no int4 form, so the MLS8
+                // copy stays whatever `--prefill-int8` says: without it the file cannot prefill.
+                prefill: opts.hc_mls4,
             });
             continue;
         }
@@ -1014,7 +1016,7 @@ fn plan(
                     rows: n,
                     k,
                 }],
-                prefill: opts.hc_mls4 && opts.prefill_int8,
+                prefill: opts.hc_mls4,
             });
             continue;
         }
