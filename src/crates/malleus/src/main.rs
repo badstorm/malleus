@@ -235,7 +235,9 @@ enum Cmd {
         port: u16,
         #[arg(long, env = "MALLEUS_API_KEY")]
         api_key: Option<String>,
-        #[arg(long, env = "MALLEUS_CTX", default_value_t = 32768)]
+        /// Context in tokens shared by the sessions, or `auto`: the largest that fits the memory, up to the default
+        /// model's native window
+        #[arg(long, env = "MALLEUS_CTX", default_value = "32768", value_parser = parse_ctx)]
         ctx: usize,
         /// Reasoning default when the request does not say (Qwen default: on)
         #[arg(long, env = "MALLEUS_DEFAULT_THINKING", default_value_t = true, action = clap::ArgAction::Set)]
@@ -518,58 +520,10 @@ fn open_converted(path: &Path) -> Result<Gguf> {
 ///
 /// `chunk` is the largest forward call the run makes (`None`: the scheduler's prefill chunk).
 fn preflight(path: &Path, ctx: usize, chunk: Option<usize>) -> Result<()> {
-    let prefill_int8 = std::env::var("MALLEUS_PREFILL_WEIGHTS").map_or(true, |v| v != "none");
-    let mut tables = 0;
-    let (cfg, weights) = if is_converted(path) {
-        let g = open_converted(path)?;
-        let cfg = Config::from_json(
-            g.meta_str("malleus.hf_config")?,
-            g.meta_str("malleus.generation_config").ok(),
-        )?;
-        // DeepSeek-V4.1 runs on the host: nothing of it goes on the device, so the device plan does not apply.
-        if cfg.family == Family::Deepseek41 {
-            eprintln!(
-                "memory: deepseek_v41 runs on the host (the backbone is streamed, the Engram tables are read by \
-                 row); it needs the host, not the device"
-            );
-            return Ok(());
-        }
-        let weights = malleus_model::memplan::weights_on_device(&g, prefill_int8);
-        tables = malleus_model::memplan::tables_on_disk(&g);
-        eprintln!(
-            "memory: {:.1} GiB of the {:.1} GiB file go on the device (the hashed tables stay on disk)",
-            weights as f64 / (1u64 << 30) as f64,
-            std::fs::metadata(path)?.len() as f64 / (1u64 << 30) as f64
-        );
-        (cfg, weights)
-    } else {
-        let mut bytes = 0u64;
-        for e in std::fs::read_dir(path)? {
-            let e = e?;
-            if e.file_type()?.is_file() {
-                bytes += e.metadata()?.len();
-            }
-        }
-        (Config::from_hf(path)?, bytes)
+    let Some((cfg, weights, tables)) = plan_model(path)? else {
+        return Ok(());
     };
-    let mtp = std::env::var("MALLEUS_MTP").map_or(true, |v| v != "0");
-    // The context is the budget of all the sessions together, as it is for a batched server: every session holds
-    // `ctx / slots` of it.
-    let sessions = malleus_model::memplan::sessions();
-    let per_slot = (ctx / sessions).max(1);
-    let usage = malleus_model::memplan::Usage {
-        weights,
-        session: malleus_model::memplan::session_bytes(&cfg, per_slot, mtp),
-        sessions,
-        reserve: malleus_model::memplan::reserve_bytes(
-            &cfg,
-            chunk
-                .unwrap_or_else(|| malleus_model::memplan::prefill_chunk(&cfg))
-                .min(ctx),
-            std::env::var("MALLEUS_MOE_Y_HALF").is_ok_and(|v| v != "0"),
-        ),
-        host: malleus_model::memplan::host_reserve_bytes(tables),
-    };
+    let usage = plan_usage(&cfg, weights, tables, ctx, chunk);
     let info = malleus_model::memplan::MemInfo::read();
     // GTT in use with nobody holding the GPU: memory a process that ended did not give back. The bytes can still
     // add up and the allocations fail later, and a restart cannot fix it, so say it once and do not retry.
@@ -583,7 +537,195 @@ fn preflight(path: &Path, ctx: usize, chunk: Option<usize>) -> Result<()> {
         );
         std::process::exit(0);
     }
+    let per_slot = (ctx / usage.sessions).max(1);
     malleus_model::memplan::check(&path.display().to_string(), per_slot, &usage, info)
+}
+
+/// The model's side of the plan: its config, the bytes it puts on the device and the tables it reads from disk.
+/// `None` for a model that runs on the host (DeepSeek-V4.1), where the device plan does not apply.
+fn plan_model(path: &Path) -> Result<Option<(Config, u64, u64)>> {
+    let prefill_int8 = std::env::var("MALLEUS_PREFILL_WEIGHTS").map_or(true, |v| v != "none");
+    if !is_converted(path) {
+        let mut bytes = 0u64;
+        for e in std::fs::read_dir(path)? {
+            let e = e?;
+            if e.file_type()?.is_file() {
+                bytes += e.metadata()?.len();
+            }
+        }
+        return Ok(Some((Config::from_hf(path)?, bytes, 0)));
+    }
+    let g = open_converted(path)?;
+    let cfg = Config::from_json(
+        g.meta_str("malleus.hf_config")?,
+        g.meta_str("malleus.generation_config").ok(),
+    )?;
+    if cfg.family == Family::Deepseek41 {
+        eprintln!(
+            "memory: deepseek_v41 runs on the host (the backbone is streamed, the Engram tables are read by \
+             row); it needs the host, not the device"
+        );
+        return Ok(None);
+    }
+    let weights = malleus_model::memplan::weights_on_device(&g, prefill_int8);
+    let tables = malleus_model::memplan::tables_on_disk(&g);
+    eprintln!(
+        "memory: {:.1} GiB of the {:.1} GiB file go on the device (the hashed tables stay on disk)",
+        weights as f64 / (1u64 << 30) as f64,
+        std::fs::metadata(path)?.len() as f64 / (1u64 << 30) as f64
+    );
+    Ok(Some((cfg, weights, tables)))
+}
+
+/// What a run of `ctx` tokens asks: the weights, one session of `ctx / slots` per slot (the context is the budget of
+/// all the sessions together, as for a batched server), the working set of a chunk, and the page cache of the tables.
+fn plan_usage(
+    cfg: &Config,
+    weights: u64,
+    tables: u64,
+    ctx: usize,
+    chunk: Option<usize>,
+) -> malleus_model::memplan::Usage {
+    let mtp = std::env::var("MALLEUS_MTP").map_or(true, |v| v != "0");
+    let sessions = malleus_model::memplan::sessions();
+    let per_slot = (ctx / sessions).max(1);
+    malleus_model::memplan::Usage {
+        weights,
+        session: malleus_model::memplan::session_bytes(cfg, per_slot, mtp),
+        sessions,
+        reserve: malleus_model::memplan::reserve_bytes(
+            cfg,
+            chunk
+                .unwrap_or_else(|| malleus_model::memplan::prefill_chunk(cfg))
+                .min(ctx),
+            std::env::var("MALLEUS_MOE_Y_HALF").is_ok_and(|v| v != "0"),
+        ),
+        host: malleus_model::memplan::host_reserve_bytes(tables),
+    }
+}
+
+/// `MALLEUS_CTX=auto`: the largest context, a multiple of 1024 and at most the model's native window, whose plan
+/// fits what the host has. Beyond the native window a model needs `MALLEUS_ROPE_YARN`, which is a choice, not a size.
+fn auto_ctx(path: &Path, chunk: Option<usize>) -> Result<usize> {
+    let (cfg, weights, tables) =
+        plan_model(path)?.context("MALLEUS_CTX=auto plans the device memory; this model runs on the host")?;
+    let info = malleus_model::memplan::MemInfo::read()
+        .context("MALLEUS_CTX=auto needs the memory figures (the GTT window or /proc/meminfo)")?;
+    // 5 % of what is free stays out of the plan: the free memory moves between this choice and the pre-flight of
+    // the load (the file's first reads go to the page cache), and a context sized to the last megabyte is refused.
+    let avail = malleus_model::memplan::available_for_a_run(info) / 20 * 19;
+    let fits = |ctx: usize| plan_usage(&cfg, weights, tables, ctx, chunk).total() <= avail;
+    let native = cfg.max_positions;
+    let ctx = if fits(native) {
+        native
+    } else {
+        ensure!(
+            fits(1024),
+            "MALLEUS_CTX=auto: not even 1024 tokens fit next to the weights ({:.1} GiB to plan with)",
+            avail as f64 / (1u64 << 30) as f64
+        );
+        // fits(lo * 1024) holds, fits(hi * 1024) does not.
+        let (mut lo, mut hi) = (1usize, native.div_ceil(1024));
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if fits(mid * 1024) { lo = mid } else { hi = mid }
+        }
+        lo * 1024
+    };
+    eprintln!(
+        "context: auto, {ctx} tokens (native window {native}, {:.1} GiB to plan with)",
+        avail as f64 / (1u64 << 30) as f64
+    );
+    Ok(ctx)
+}
+
+/// `MALLEUS_CTX`: a number of tokens, or `auto` (0 here, resolved against the memory when the model is known).
+fn parse_ctx(s: &str) -> std::result::Result<usize, String> {
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(0);
+    }
+    match s.parse::<usize>() {
+        Ok(0) => Err("the context must be at least 1 token, or `auto`".into()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(format!("`{s}`: {e} (a number of tokens, or `auto`)")),
+    }
+}
+
+/// The GPU target as the kernel driver reports it (`gfx_target_version` 110500 is gfx1150), read from sysfs so that
+/// the profile can be applied before HIP starts its own threads. `None` unless exactly one supported GPU is there.
+fn gpu_arch() -> Option<String> {
+    let mut found = Vec::new();
+    for e in std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes").ok()?.flatten() {
+        let Ok(props) = std::fs::read_to_string(e.path().join("properties")) else {
+            continue;
+        };
+        let Some(v) = props
+            .lines()
+            .find_map(|l| l.strip_prefix("gfx_target_version "))
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let arch = gfx_name(v);
+        if malleus_model::kernels::SUPPORTED_ARCHS.contains(&arch.as_str()) {
+            found.push(arch);
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
+}
+
+/// `gfx_target_version` (major * 10000 + minor * 100 + stepping) as a target name: 110500 is gfx1150.
+fn gfx_name(v: u32) -> String {
+    format!("gfx{}{}{:x}", v / 10000, (v / 100) % 100, v % 100)
+}
+
+/// Applies the run profile of `model` (`models::profile_env`) for this GPU: each variable becomes a default, and one
+/// already in the environment is kept. The variables are given to a fresh image of this process (`exec`, same pid,
+/// same arguments) rather than set in place: the engine reads the environment from many threads, and this crate has
+/// no `unsafe`. `MALLEUS_PROFILE_APPLIED` marks the second image, which only reports.
+fn apply_profile(model: &Path) -> Result<()> {
+    let Some(arch) = gpu_arch() else {
+        return Ok(());
+    };
+    let Some(models::Profile { repo, vars }) = models::profile_env(model, &arch)? else {
+        return Ok(());
+    };
+    let applied = std::env::var_os("MALLEUS_PROFILE_APPLIED").is_some();
+    let mut add = Vec::new();
+    for (k, v) in vars {
+        match std::env::var(&k) {
+            Ok(set) if set == v => eprintln!("profile: {k}={v} ({repo}, {arch})"),
+            Ok(set) => eprintln!("profile: {k}={set} from the environment (the {repo} profile says {v})"),
+            Err(_) => add.push((k, v)),
+        }
+    }
+    if add.is_empty() || applied {
+        return Ok(());
+    }
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .envs(add)
+        .env("MALLEUS_PROFILE_APPLIED", "1")
+        .exec();
+    Err(err).context("starting again with the run profile")
+}
+
+/// The file the server loads first: `MALLEUS_DEFAULT_MODEL`, or the only model in the directory.
+fn default_model_path(dir: &Path, default_model: Option<&str>) -> Option<PathBuf> {
+    if let Some(id) = default_model {
+        let p = dir.join(format!("{id}.malleus"));
+        return p.exists().then_some(p);
+    }
+    let mut files = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "malleus"));
+    match (files.next(), files.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    }
 }
 
 fn load_model(path: &Path) -> Result<Model> {
@@ -1914,6 +2056,7 @@ fn run(
     // is reading it.
     let _in_use = models::lock_shared(&model).ok();
     let model = model.as_path();
+    apply_profile(model)?;
     preflight(model, ctx, None)?;
     let spec = max_drafts > 0;
     let pmin: f32 = std::env::var("MALLEUS_DRAFT_PMIN")
@@ -2338,6 +2481,20 @@ fn serve(
     max_tokens: usize,
 ) -> Result<()> {
     let models_dir = models::Layout::resolve(models_dir.as_deref())?;
+    // The default model's run profile and the automatic context are settled here, before the catalog, the engine
+    // and the runtime read the environment.
+    let first = default_model_path(models_dir.dir(), default_model.as_deref());
+    if let Some(p) = &first {
+        apply_profile(p)?;
+    }
+    let ctx = if ctx == 0 {
+        let p = first
+            .as_ref()
+            .context("MALLEUS_CTX=auto sizes the context for the default model: set MALLEUS_DEFAULT_MODEL")?;
+        auto_ctx(p, None)?
+    } else {
+        ctx
+    };
     let (catalog, chats) = build_catalog(models_dir.dir(), ctx, default_model)?;
     // Shared locks on every model of the directory, held for as long as this process serves: `malleus remove` and a
     // `pull` that would replace a file take the same lock exclusively and so refuse one that is loaded.
@@ -2409,6 +2566,7 @@ fn health(port: u16) -> Result<()> {
 }
 
 fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: Option<usize>) -> Result<()> {
+    apply_profile(model)?;
     let ctx = prompts.iter().copied().max().unwrap_or(512) + decode * (1 + verify.unwrap_or(1)) + 1;
     preflight(model, ctx, Some(chunk))?;
     let m = load_model(model)?;
@@ -2456,6 +2614,7 @@ fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: O
 }
 
 fn bench_depth(model: &Path, depths: &[usize], decode: usize, chunk: usize) -> Result<()> {
+    apply_profile(model)?;
     let m = load_model(model)?;
     let max = depths.iter().copied().max().unwrap_or(0) + depths.len() * (chunk + decode) + 1;
     let mut sess = m.new_session(max)?;
@@ -4379,4 +4538,25 @@ fn main() -> Result<()> {
         } => batch_exact(&model, &g, &only, sessions, steps, limit, ctx)?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gfx_name, parse_ctx};
+
+    #[test]
+    fn the_driver_version_names_the_target() {
+        assert_eq!(gfx_name(110500), "gfx1150");
+        assert_eq!(gfx_name(110501), "gfx1151");
+        assert_eq!(gfx_name(90012), "gfx90c");
+    }
+
+    #[test]
+    fn the_context_is_a_number_or_auto() {
+        assert_eq!(parse_ctx("auto"), Ok(0));
+        assert_eq!(parse_ctx("AUTO"), Ok(0));
+        assert_eq!(parse_ctx("262144"), Ok(262144));
+        assert!(parse_ctx("0").is_err());
+        assert!(parse_ctx("256k").is_err());
+    }
 }

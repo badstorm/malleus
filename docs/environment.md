@@ -12,7 +12,7 @@ engine behaves as if the variable were unset. Defaults that depend on the model 
 | `MALLEUS_HOST` | `0.0.0.0` | Address the API listens on. |
 | `MALLEUS_PORT` | `8090` | Port for the API (Chat Completions, Messages, `/health`). |
 | `MALLEUS_API_KEY` | string (off) | When set, every request needs `Authorization: Bearer <key>`. |
-| `MALLEUS_CTX` | tokens, default `32768` | Maximum context. Sizes the KV state, so it is the main memory dial. |
+| `MALLEUS_CTX` | tokens or `auto`, default `32768` | Maximum context. Sizes the KV state, so it is the main memory dial. `auto` takes the largest context the memory pre-flight accepts with a 5 % margin, up to the default model's native window, and prints it at start-up. |
 | `MALLEUS_MAX_TOKENS` | tokens, default `8192` | Default reply budget when the request does not set `max_tokens`. |
 | `MALLEUS_DEFAULT_THINKING` | `true` / `false` (default `true`) | Reasoning on/off when the request does not say. |
 | `MALLEUS_TEMPERATURE`, `MALLEUS_TOP_P`, `MALLEUS_TOP_K`, `MALLEUS_MIN_P` | numbers (off) | Sampling when the request does not set it, for every model served. Without them a model gets what its own `generation_config` declares (a truncation it does not name is off), and a file that declares none gets temperature 0.6 / top-p 0.95 / top-k 20 (0.7 / 0.8 / 20 without reasoning). The startup log prints each model's values. |

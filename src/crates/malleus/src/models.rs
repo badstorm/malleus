@@ -182,6 +182,10 @@ pub struct Provenance {
     pub size: u64,
     /// When it was pulled, UTC, ISO 8601 to the second.
     pub pulled: String,
+    /// The run profile the channel publishes next to the weights (`malleus.json`), at the same revision: see
+    /// `profile_env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<serde_json::Value>,
 }
 
 impl Provenance {
@@ -200,6 +204,104 @@ impl Provenance {
     fn of(layout: &Layout, file: &Path) -> Option<Self> {
         Self::read(&layout.sidecar(file)).ok()
     }
+}
+
+// ---- the run profile ----
+
+/// The file a model's repo may carry next to its weights: the settings measured for it, one section per GPU target,
+/// e.g. `{"gfx1150": {"MALLEUS_SPEC_DRAFTS": "1"}, "gfx1151": {"MALLEUS_SPEC_DRAFTS": "2"}}`. `pull` stores it in
+/// the sidecar; `serve`, `run` and `bench` apply the section of their GPU as defaults, under any variable already
+/// set. Top-level keys that are not a `gfx*` section (a note, a date) are kept and ignored.
+pub const PROFILE_FILE: &str = "malleus.json";
+
+/// The variables a profile may set: tuning knobs only, measured per model. Nothing that opens a port, names a
+/// path or a key, sizes the deployment (context, sessions) or skips a safety check.
+const PROFILE_KEYS: &[&str] = &[
+    "MALLEUS_SPEC_DRAFTS",
+    "MALLEUS_DRAFT_PMIN",
+    "MALLEUS_MTP",
+    "MALLEUS_MOE_W4A4",
+    "MALLEUS_MOE_Y_HALF",
+    "MALLEUS_LMHEAD_W4",
+    "MALLEUS_DENSE_W4A4",
+    "MALLEUS_DENSE_W4A8_ACTS",
+    "MALLEUS_DENSE_A4_SHAPES",
+    "MALLEUS_PREFILL_GEMM",
+    "MALLEUS_PREFILL_CHUNK",
+    "MALLEUS_W4_MAX_T",
+    "MALLEUS_D16",
+    "MALLEUS_IDX_SCORE_TILE",
+    "MALLEUS_IDX_SELECT",
+    "MALLEUS_IDX_GROUP",
+    "MALLEUS_IDX_SEL_PAR",
+    "MALLEUS_GATHER_Q1",
+    "MALLEUS_HCMIX_S",
+    "MALLEUS_STEP_ARGMAX",
+    "MALLEUS_LOOKUP",
+];
+
+/// Refuses a profile that is not an object of `gfx*` sections of known keys with scalar values.
+pub fn check_profile(v: &serde_json::Value) -> Result<()> {
+    let obj = v.as_object().context("the profile is not a JSON object")?;
+    for (arch, sect) in obj {
+        if !arch.starts_with("gfx") {
+            continue;
+        }
+        let sect = sect
+            .as_object()
+            .with_context(|| format!("profile section `{arch}` is not an object"))?;
+        for (k, val) in sect {
+            ensure!(
+                PROFILE_KEYS.contains(&k.as_str()),
+                "profile section `{arch}` sets `{k}`, which a profile may not set (tuning knobs only)"
+            );
+            ensure!(
+                val.is_string() || val.is_number() || val.is_boolean(),
+                "profile `{arch}.{k}` is not a scalar"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One GPU target's section of a run profile.
+pub struct Profile {
+    /// The channel's repo the profile came from.
+    pub repo: String,
+    /// `(variable, value)` pairs.
+    pub vars: Vec<(String, String)>,
+}
+
+/// The profile of a model file for one GPU target, from its sidecar, or `None` for a file without a sidecar, a
+/// sidecar without a profile, or no section for `arch`.
+pub fn profile_env(model: &Path, arch: &str) -> Result<Option<Profile>> {
+    let side = with_suffix(model, "json");
+    if !side.exists() {
+        return Ok(None);
+    }
+    let p = Provenance::read(&side)?;
+    let Some(profile) = p.profile else {
+        return Ok(None);
+    };
+    check_profile(&profile).with_context(|| side.display().to_string())?;
+    let Some(sect) = profile.get(arch).and_then(|s| s.as_object()) else {
+        return Ok(None);
+    };
+    let pairs = sect
+        .iter()
+        .map(|(k, v)| {
+            let v = match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                other => other.to_string(),
+            };
+            (k.clone(), v)
+        })
+        .collect();
+    Ok(Some(Profile {
+        repo: p.repo,
+        vars: pairs,
+    }))
 }
 
 // ---- huggingface.co ----
@@ -223,6 +325,8 @@ pub struct RemoteModel {
     /// The commit the repo's `main` points at.
     pub revision: String,
     pub files: Vec<RemoteFile>,
+    /// Whether the repo publishes a run profile (`PROFILE_FILE`) next to the weights.
+    pub profile: bool,
 }
 
 impl RemoteModel {
@@ -319,6 +423,7 @@ impl Hub {
                 published: published_date(m["lastModified"].as_str()),
                 revision: m["sha"].as_str().unwrap_or_default().to_string(),
                 files: Vec::new(),
+                profile: false,
             });
         }
         out.sort_by(|a, b| b.published.cmp(&a.published).then(a.repo.cmp(&b.repo)));
@@ -339,10 +444,15 @@ impl Hub {
             bail!("{repo} has no commit id: is the repository empty?");
         }
         let mut files = Vec::new();
+        let mut profile = false;
         for f in m["siblings"].as_array().into_iter().flatten() {
             let Some(name) = f["rfilename"].as_str() else {
                 continue;
             };
+            if name == PROFILE_FILE {
+                profile = true;
+                continue;
+            }
             if !name.ends_with(&format!(".{EXT}")) {
                 continue;
             }
@@ -358,6 +468,7 @@ impl Hub {
             published: published_date(m["lastModified"].as_str()),
             revision,
             files,
+            profile,
         })
     }
 
@@ -627,14 +738,33 @@ pub fn pull(layout: &Layout, said: &str, revision: Option<&str>, force: bool) ->
         .context("the channel publishes no sha256 for these weights: refusing to download blind")?;
     let dest = layout.path(&id)?;
     layout.create()?;
+    // The run profile, at the same revision as the weights: checked before anything is downloaded.
+    let profile = if model.profile {
+        let v = hub.json(&resolve_url(&hub.base, &model.repo, &revision, PROFILE_FILE))?;
+        check_profile(&v).with_context(|| format!("{}/{PROFILE_FILE}", model.repo))?;
+        Some(v)
+    } else {
+        None
+    };
 
-    // Already there, byte for byte? Then there is nothing to do, and nothing to overwrite.
+    // Already there, byte for byte? Then there is nothing to download; only the profile may have changed.
     if dest.exists()
         && !force
-        && let Some(p) = Provenance::of(layout, &dest)
+        && let Some(mut p) = Provenance::of(layout, &dest)
         && p.sha256 == want
     {
-        println!("{} is already here ({}): nothing to do", dest.display(), human(p.size));
+        if p.profile != profile {
+            p.profile = profile;
+            p.revision = revision.clone();
+            p.write(&layout.sidecar(&dest))?;
+            println!(
+                "{} is already here ({}): run profile updated",
+                dest.display(),
+                human(p.size)
+            );
+        } else {
+            println!("{} is already here ({}): nothing to do", dest.display(), human(p.size));
+        }
         return Ok(());
     }
     ensure_unused(&dest)?;
@@ -726,6 +856,7 @@ pub fn pull(layout: &Layout, said: &str, revision: Option<&str>, force: bool) ->
         sha256: actual,
         size: total,
         pulled: iso_now(),
+        profile,
     }
     .write(&layout.sidecar(&dest))?;
     println!("{} ({}): pulled", dest.display(), human(total));
@@ -1174,6 +1305,7 @@ mod tests {
                 published: published_date(m["lastModified"].as_str()),
                 revision: m["sha"].as_str().unwrap_or_default().to_string(),
                 files: Vec::new(),
+                profile: false,
             });
         }
         assert_eq!(out.len(), 1, "only our own repos are listed");
@@ -1199,6 +1331,7 @@ mod tests {
                     sha256: Some("ab".into()),
                 },
             ],
+            profile: false,
         };
         assert_eq!(one.weights().unwrap().name, "m.malleus");
         let two = RemoteModel {
@@ -1220,6 +1353,54 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_gives_the_section_of_the_gpu() {
+        let dir = std::env::temp_dir().join(format!("malleus-profile-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let l = Layout::from_values(None, Some(dir.to_string_lossy().to_string()), None, None).unwrap();
+        let file = l.path("m2").unwrap();
+        let profile = serde_json::json!({
+            "gfx1150": {"MALLEUS_SPEC_DRAFTS": "1"},
+            "gfx1151": {"MALLEUS_SPEC_DRAFTS": 2, "MALLEUS_MOE_W4A4": false},
+            "note": "measured 2026-12-05"
+        });
+        check_profile(&profile).unwrap();
+        Provenance {
+            repo: "duckpage/m2".into(),
+            file: "m2.malleus".into(),
+            revision: "r".into(),
+            sha256: "cd".repeat(32),
+            size: 1,
+            pulled: iso_now(),
+            profile: Some(profile),
+        }
+        .write(&l.sidecar(&file))
+        .unwrap();
+        let Profile { repo, vars: pairs } = profile_env(&file, "gfx1151").unwrap().unwrap();
+        assert_eq!(repo, "duckpage/m2");
+        assert!(pairs.contains(&("MALLEUS_SPEC_DRAFTS".into(), "2".into())));
+        assert!(pairs.contains(&("MALLEUS_MOE_W4A4".into(), "0".into())));
+        assert_eq!(profile_env(&file, "gfx1150").unwrap().unwrap().vars.len(), 1);
+        assert!(profile_env(&file, "gfx90c").unwrap().is_none());
+        assert!(profile_env(&l.path("none").unwrap(), "gfx1150").unwrap().is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_profile_may_not_set_what_is_not_a_tuning_knob() {
+        for bad in [
+            serde_json::json!({"gfx1150": {"MALLEUS_MEM_IGNORE": "1"}}),
+            serde_json::json!({"gfx1150": {"MALLEUS_API_KEY": "x"}}),
+            serde_json::json!({"gfx1150": {"LD_PRELOAD": "/tmp/x.so"}}),
+            serde_json::json!({"gfx1150": {"MALLEUS_CTX": "1048576"}}),
+            serde_json::json!({"gfx1150": {"MALLEUS_SPEC_DRAFTS": ["1"]}}),
+            serde_json::json!({"gfx1150": "MALLEUS_SPEC_DRAFTS=1"}),
+            serde_json::json!(["gfx1150"]),
+        ] {
+            assert!(check_profile(&bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
     fn a_provenance_sidecar_round_trips() {
         let dir = std::env::temp_dir().join(format!("malleus-sidecar-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -1232,6 +1413,7 @@ mod tests {
             sha256: "ab".repeat(32),
             size: 42,
             pulled: iso_now(),
+            profile: None,
         };
         p.write(&l.sidecar(&file)).unwrap();
         let back = Provenance::read(&l.sidecar(&file)).unwrap();
