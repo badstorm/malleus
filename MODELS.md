@@ -15,11 +15,12 @@ both Strix APUs; the two machines differ almost only in what the silicon offers 
 | Stack | ROCm 7.14.1; `llama.cpp` build 12407 (`e574a17b0`) from `ghcr.io/ggml-org/llama.cpp:full-rocm` for the comparisons | same |
 | Noise | ~±8 % run to run on a single run; a difference under that is not a difference | same |
 
-The per-architecture defaults switch with the machine: int4 experts and the one-query-per-block gather, the
-tiled indexer and the 12/12/8 select, and the 4-query selection groups are the gfx1151 defaults (`MALLEUS_MOE_W4A4`,
-`MALLEUS_GATHER_Q1`, `MALLEUS_IDX_SCORE_TILE`, `MALLEUS_IDX_SELECT`, `MALLEUS_IDX_GROUP`); gfx1150 falls back to the
-per-query kernels and the four-query union. The decode is bandwidth bound on both, so the 4-bit number per model
-below is the same: the richer difference is in the prefill, where 40 CU and 2.9x the bandwidth change the answer.
+The per-architecture defaults switch with the machine: int4 experts and the one-query-per-block gather are the
+gfx1151 defaults (`MALLEUS_MOE_W4A4`, `MALLEUS_GATHER_Q1`), gfx1150 keeps int8 experts and the per-query gather. The
+tiled indexer, the 12/12/8 select and the 4-query selection groups (`MALLEUS_IDX_SCORE_TILE`, `MALLEUS_IDX_SELECT`,
+`MALLEUS_IDX_GROUP`) are the default on both (#225). The decode is bandwidth bound on both, so the 4-bit number per
+model below is the same: the richer difference is in the prefill, where 40 CU and 2.9x the bandwidth change the
+answer.
 
 ## Carried models
 
