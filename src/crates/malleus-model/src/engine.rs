@@ -1192,7 +1192,9 @@ impl Model {
                 Some(h) => {
                     let (sd, rp) = (c.stream_dim(), pad128(h.rank + h.count));
                     Some(HcScratch {
-                        hc: f32s(cap * sd)?,
+                        // The stream state is bf16 (the reference's precision): half the traffic of the passes
+                        // over it, which bound the prefill mixers.
+                        hc: DeviceBuffer::alloc(cap * sd * 2)?,
                         hcn: f32s(cap * sd)?,
                         hd: f32s(cap * rp)?,
                         ha: f32s(cap * rp)?,
@@ -2345,14 +2347,9 @@ impl Model {
     pub fn mtp_chain(&self, sess: &mut Session, draft: u32) -> Result<(u32, f32)> {
         let c = &self.cfg;
         let st = Stream::null();
-        let mut sc = self.take_scratch(c.stream_dim() / c.hidden)?;
-        sc.mh.copy_from(
-            0,
-            sess.mtp_out.as_ref().context("no MTP state")?,
-            0,
-            c.stream_dim() * 4,
-            &st,
-        )?;
+        let sc = self.take_scratch(c.stream_dim() / c.hidden)?;
+        self.state_rows_f32(&st, &sc.mh, 0, sess.mtp_out.as_ref().context("no MTP state")?, 0, 1)?;
+        let mut sc = sc;
         let pos = sess.mtp_out_pos.map(|p| p + 1);
         let logits = self.mtp_rows(sess, &mut sc, &[draft], &pos, Some(true), &st)?;
         *self.scratch_cache.lock().unwrap() = Some(sc);
@@ -2416,7 +2413,7 @@ impl Model {
                 &sc.xr,
                 &sc.xh,
                 &sc.xsc,
-                &hs.hc,
+                &hs.hu,
                 Act::X(&hs.hcn),
                 fc_h,
                 r * cnt,
@@ -2428,6 +2425,7 @@ impl Model {
                 r * sd,
                 &[
                     (&hs.hc).into(),
+                    (&hs.hu).into(),
                     (&sc.small1).into(),
                     r.into(),
                     cnt.into(),
@@ -2474,7 +2472,7 @@ impl Model {
                 return Ok(None);
             }
             let out_h = sess.mtp_out.as_mut().context("no MTP state")?;
-            out_h.copy_from(0, &hs.hc, (r - 1) * sd * 4, sd * 4, st)?;
+            out_h.copy_from(0, &hs.hc, (r - 1) * sd * 2, sd * 2, st)?;
             sess.mtp_out_pos = [pos[3 * (r - 1)], pos[3 * (r - 1) + 1], pos[3 * (r - 1) + 2]];
             let out_ro: &DeviceBuffer = out_h;
             self.hc_mix(st, sc, mixer, out_ro, &normed, None, 1, None)?;
@@ -2652,7 +2650,7 @@ impl Model {
         if let (Some(hcfg), Some(hs)) = (&c.hc, &sc.hc) {
             self.ew(
                 st,
-                "hc_expand",
+                "hc_expand_bf",
                 t * c.stream_dim(),
                 &[
                     (&hs.hc).into(),
@@ -2718,8 +2716,8 @@ impl Model {
             }
             (None, Some(hf), Some(hs)) => {
                 let sd = c.stream_dim();
-                let mut last = f32s(n_logits * sd)?;
-                last.copy_from(0, &hs.hc, first * sd * 4, n_logits * sd * 4, st)?;
+                let mut last = DeviceBuffer::alloc(n_logits * sd * 2)?;
+                last.copy_from(0, &hs.hc, first * sd * 2, n_logits * sd * 2, st)?;
                 self.hc_mix(st, &sc, hf, &last, &normed, None, n_logits, None)?;
             }
             _ => bail!("no final norm"),
@@ -2792,6 +2790,29 @@ impl Model {
         Ok(logits.download(n_logits * c.vocab)?)
     }
 
+    /// Copies `rows` rows of the main model's output state from `src` (from row `s0`) into the fp32 rows of `dst`
+    /// (from row `d0`): the hyper-connection streams are bf16 and are widened, the residual is copied.
+    pub(crate) fn state_rows_f32(
+        &self,
+        st: &Stream,
+        dst: &DeviceBuffer,
+        d0: usize,
+        src: &DeviceBuffer,
+        s0: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let sd = self.cfg.stream_dim();
+        if self.cfg.hc.is_some() {
+            let n = rows * sd;
+            let d = Arg::U64(dst.addr() + (d0 * sd * 4) as u64);
+            let s = Arg::U64(src.addr() + (s0 * sd * 2) as u64);
+            self.ew(st, "hc_to_f32", n, &[d, s, n.into()])
+        } else {
+            dst.copy_from_shared(d0 * sd * 4, src, s0 * sd * 4, rows * sd * 4, st)?;
+            Ok(())
+        }
+    }
+
     /// After a forward (hidden rows in sc.x): a verify keeps all rows pending; otherwise the rows whose next token
     /// is known (the previous pending row and all but the last new one) go through the MTP head, the last waits.
     pub(crate) fn mtp_after_forward(
@@ -2814,7 +2835,7 @@ impl Model {
             // The main model's output rows: its streams with hyper-connections, else the residual.
             let out_rows: &DeviceBuffer = sc.hc.as_ref().map_or(&sc.x, |hs| &hs.hc);
             if verify {
-                mtp_h.copy_from(0, out_rows, 0, t * row, st)?;
+                self.state_rows_f32(st, &mtp_h, 0, out_rows, 0, t)?;
                 sess.mtp_pos = rows_pos(0, t).collect();
                 return Ok(());
             }
@@ -2825,26 +2846,30 @@ impl Model {
             let n = ids.len();
             // MTP input row j: the pending row, then the new rows but the last. The MTP layer overwrites the
             // streams, so with several calls the rows are copied first.
+            // `main` holds the rows widened to fp32 (the streams are bf16).
             let main = if n > per {
-                let mut b = DeviceBuffer::alloc(t * row)?;
-                b.copy_from(0, out_rows, 0, t * row, st)?;
+                let b = DeviceBuffer::alloc(t * row)?;
+                self.state_rows_f32(st, &b, 0, out_rows, 0, t)?;
                 Some(b)
             } else {
                 None
             };
             let j1 = per.min(n);
             {
-                let src_rows: &DeviceBuffer = match &main {
-                    Some(b) => b,
-                    None => sc.hc.as_ref().map_or(&sc.x, |hs| &hs.hc),
-                };
                 if pend == 1 {
                     sc.mh.copy_from(0, &mtp_h, 0, row, st)?;
                 }
+                let src_rows = sc.hc.as_ref().map_or(&sc.x, |hs| &hs.hc);
                 if j1 > pend {
-                    sc.mh.copy_from(pend * row, src_rows, 0, (j1 - pend) * row, st)?;
+                    match &main {
+                        Some(b) => sc.mh.copy_from_shared(pend * row, b, 0, (j1 - pend) * row, st)?,
+                        None => self.state_rows_f32(st, &sc.mh, pend, src_rows, 0, j1 - pend)?,
+                    }
                 }
-                mtp_h.copy_from(0, src_rows, (t - 1) * row, row, st)?;
+                match &main {
+                    Some(b) => mtp_h.copy_from(0, b, (t - 1) * row, row, st)?,
+                    None => self.state_rows_f32(st, &mtp_h, 0, src_rows, t - 1, 1)?,
+                }
             }
             sess.mtp_pos = rows_pos(t - 1, t).collect();
             if n == 0 {
@@ -3566,8 +3591,11 @@ impl Model {
                     pending = false;
                     // Debug: the stream state after every layer, as scripts/ref_layerwise.py --dump writes it.
                     st.synchronize()?;
-                    let v: Vec<f32> = hs.hc.download(t * c.stream_dim())?;
-                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let v: Vec<u16> = hs.hc.download(t * c.stream_dim())?;
+                    let bytes: Vec<u8> = v
+                        .iter()
+                        .flat_map(|&x| f32::from_bits(u32::from(x) << 16).to_le_bytes())
+                        .collect();
                     std::fs::write(std::path::Path::new(dir).join(format!("L{}.f32", ai + di - 1)), bytes)?;
                 }
                 continue;
