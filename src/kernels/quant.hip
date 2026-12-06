@@ -188,12 +188,168 @@ typedef _Float16 q_h2 __attribute__((ext_vector_type(2)));
 // [T, rows of the segment] (projections sharing an input, merged into one matrix).
 // rs != null: xr is not rotated yet; the randomized Hadamard of every 128-block (signs rs) is applied while staging
 // (16 lanes per block: 8 elements each, then 4 shuffle stages), saving the separate rotation kernel.
+// Block barrier for a hand-off through LDS only. __syncthreads() also orders global memory, and in WGP mode that
+// makes every wave wait for all its outstanding global loads (s_waitcnt vmcnt(0)) before it may arrive, weights
+// requested for later work included. The GEMV stages its inputs in LDS; its global reads need no ordering.
+__device__ __forceinline__ void lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// Eight input values at w * 8 .. w * 8 + 7, rotated by the randomized 128-point Hadamard when `rs` is set (lanes
+// 16c .. 16c + 15 hold block c: w % 16 == lane % 16), packed for fdot2 as {lo[j], hi[j]} pairs. Every lane of the
+// 16-lane group must call it.
+// `sg` holds the 8 signs rs[8 * (w % 16) ..] as bytes, loaded by the caller with its other inputs.
+__device__ __forceinline__ q_u4 pack_input(q_f4 lo, q_f4 hi, int w, bool rot, uint2 sg) {
+    if (rot) {
+        float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] *= (float)(int8_t)((j < 4 ? sg.x : sg.y) >> (8 * (j % 4)));
+#pragma unroll
+        for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (!(j & h)) {
+                    const float x0 = v[j], x1 = v[j + h];
+                    v[j] = x0 + x1;
+                    v[j + h] = x0 - x1;
+                }
+#pragma unroll
+        for (int m = 1; m < 16; m <<= 1) {
+            const bool upper = w & m;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float o = __shfl_xor(v[j], m, 32);
+                v[j] = upper ? o - v[j] : v[j] + o;
+            }
+        }
+        constexpr float S = 0.08838834764831845f;
+        lo = (q_f4){v[0] * S, v[1] * S, v[2] * S, v[3] * S};
+        hi = (q_f4){v[4] * S, v[5] * S, v[6] * S, v[7] * S};
+    }
+    const q_h2 p0 = {(_Float16)lo.x, (_Float16)hi.x}, p1 = {(_Float16)lo.y, (_Float16)hi.y};
+    const q_h2 p2 = {(_Float16)lo.z, (_Float16)hi.z}, p3 = {(_Float16)lo.w, (_Float16)hi.w};
+    q_u4 u;
+    u.x = __builtin_bit_cast(unsigned, p0);
+    u.y = __builtin_bit_cast(unsigned, p1);
+    u.z = __builtin_bit_cast(unsigned, p2);
+    u.w = __builtin_bit_cast(unsigned, p3);
+    return u;
+}
+
+// One token, K <= GEMV1_KMAX: a decode row is only K / 1024 loads of 16 bytes per lane, so the warp issues all of
+// them before it waits for anything, and the whole input is staged once behind a single barrier. Global loads
+// complete in order, so the input goes first: waiting for it does not wait for the weights. Each acc[r] sums the
+// same terms in the same order as the chunked loop of gemv4_hl, so the result is bit-identical.
+#define GEMV1_KMAX 4096
+template <int R>
+__device__ __forceinline__ void gemv4_one(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N,
+                                          int K, int accumulate, float* o1, float* o2, float* o3, int b1, int b2,
+                                          int b3, const int8_t* rs, const int* xrow, const int* orow) {
+    constexpr int C = GEMV1_KMAX / 1024, NI = GEMV1_KMAX / 8 / 256;
+    __shared__ __attribute__((aligned(16))) q_u4 xs[GEMV1_KMAX / 8];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int n0 = (blockIdx.x * 8 + warp) * R;
+    const int G = K / 128;
+    const float* x = xr + (size_t)(xrow ? xrow[0] : 0) * K;
+    q_f4 lo[NI], hi[NI];
+    uint2 sg[NI];
+#pragma unroll
+    for (int i = 0; i < NI; ++i) {
+        const int w = threadIdx.x + 256 * i;
+        const q_f4* xp = (const q_f4*)(x + min(8 * w, K - 8));
+        lo[i] = xp[0];
+        hi[i] = xp[1];
+        // Without rotation the signs are unused: read any valid address rather than branch around the load.
+        sg[i] = *(const uint2*)((rs ? rs : (const int8_t*)x) + 8 * (w % 16));
+    }
+    // The input loads stay ahead of the weight loads in the instruction stream (see above).
+    __builtin_amdgcn_sched_barrier(0);
+    // Unconditional loads at clamped addresses, the scale kept as a half until it is used: a load under a branch, or
+    // one whose value is converted right away, makes the wave wait for it before it issues the next one.
+    q_u4 v[C][R];
+    __half s[C][R];
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const int k = min(c * 1024 + lane * 32, K - 32);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int n = min(n0 + r, N - 1);
+            v[c][r] = *(const q_u4*)(q + (size_t)n * (K / 2) + k / 2);
+            s[c][r] = sc[(size_t)n * G + k / 128];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < NI; ++i) {
+        const int w = threadIdx.x + 256 * i;
+        const q_u4 u = pack_input(lo[i], hi[i], w, rs != nullptr, sg[i]);
+        if (8 * w < K) xs[w] = u;
+    }
+    lds_barrier();
+    if (n0 >= N) return;
+    const q_h2 bias = {(_Float16)1032.f, (_Float16)1032.f};
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.f;
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        if (c * 1024 + lane * 32 >= K) break;
+        float part[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) part[r] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q_h2 wh[R][4];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const unsigned w = v[c][r][i] ^ 0x88888888u;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const unsigned bits = ((w >> (4 * p)) & 0x000F000Fu) | 0x64006400u;
+                    wh[r][p] = __builtin_bit_cast(q_h2, bits) - bias;
+                }
+            }
+            const q_u4 xw = xs[c * 128 + lane * 4 + i];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const unsigned xp = xw[p];
+                    part[r] = __builtin_amdgcn_fdot2(wh[r][p], __builtin_bit_cast(q_h2, xp), part[r], false);
+                }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] += part[r] * __half2float(s[c][r]);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float v = warp_sum(acc[r]);
+        if (lane == 0 && 0 < T && n0 + r < N) {
+            const int n = n0 + r;
+            float* o;
+            if (!o1) o = out + (size_t)(orow ? orow[0] : 0) * N + n;
+            else if (n < b1) o = out + n;
+            else if (n < b2) o = o1 + n - b1;
+            else if (n < b3) o = o2 + n - b2;
+            else o = o3 + n - b3;
+            *o = accumulate ? *o + v : v;
+        }
+    }
+}
+
 template <int TT, int R, bool EXT = false>
 __device__ __forceinline__ void gemv4_hl(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N,
                                          int K, int accumulate, float* o1 = nullptr, float* o2 = nullptr,
                                          float* o3 = nullptr, int b1 = 0, int b2 = 0, int b3 = 0,
                                          const int8_t* rs = nullptr, const int* xrow = nullptr,
                                          const int* orow = nullptr, q_u4* xs_ext = nullptr) {
+    if constexpr (TT == 1 && !EXT) {
+        if (K <= GEMV1_KMAX) {
+            gemv4_one<R>(out, xr, q, sc, T, N, K, accumulate, o1, o2, o3, b1, b2, b3, rs, xrow, orow);
+            return;
+        }
+    }
     // EXT: the staging buffer is the caller's, so a kernel that picks TT at run time pays for one buffer, not for
     // the sum of all its instantiations.
     q_u4 (*xs)[128];
@@ -213,7 +369,7 @@ __device__ __forceinline__ void gemv4_hl(float* out, const float* xr, const uint
         for (int r = 0; r < R; ++r) acc[a][r] = 0.f;
     const q_h2 bias = {(_Float16)1032.f, (_Float16)1032.f};
     for (int kc = 0; kc < K; kc += 1024) {
-        __syncthreads();
+        lds_barrier();
         for (int it = threadIdx.x; it < TT * 128; it += 256) {
             const int a = it / 128, w = it % 128;
             const bool in = kc + 8 * w < K;
@@ -259,7 +415,7 @@ __device__ __forceinline__ void gemv4_hl(float* out, const float* xr, const uint
             u.w = __builtin_bit_cast(unsigned, p3);
             xs[a][w] = u;
         }
-        __syncthreads();
+        lds_barrier();
         const int k = kc + lane * 32;
         if (n0 >= N || k >= K) continue;
         q_u4 v[R];
