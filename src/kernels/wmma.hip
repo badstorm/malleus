@@ -740,7 +740,7 @@ template <int BM, int BN2, int WAVES_T, int BK2, int NW, int GS, int SEG>
 __device__ __forceinline__ void gemm_i8_impl(float* out0, float* out1, float* out2, int n0s, int n1s,
                                              const int8_t* xq, const float* xs, const int8_t* q, const float* ws,
                                              int T, int N, int K, int accumulate, int bid = -1, int gluh = 0,
-                                             int ldk = 0, const float* mx = nullptr, const float* minv = nullptr,
+                                             int ldk = 0, const uint16_t* mx = nullptr, const float* minv = nullptr,
                                              const uint16_t* mw = nullptr, int mc = 0, int mh = 0) {
     if (ldk == 0) ldk = K;
     if (bid < 0) bid = blockIdx.x;
@@ -865,7 +865,8 @@ __device__ __forceinline__ void gemm_i8_impl(float* out0, float* out1, float* ou
 #pragma unroll
                     for (int s = 0; s < 4; ++s) {
                         const float u = (float)acc[a][s * FS + h][i] * sw[s] * xs[tt];
-                        v[s] = mx[((size_t)tt * 4 + s) * mh + j] * minv[tt * 4 + s] * wsj[s] / (1.f + __expf(-u));
+                        const float xv = __uint_as_float(((uint32_t)mx[((size_t)tt * 4 + s) * mh + j]) << 16);
+                        v[s] = xv * minv[tt * 4 + s] * wsj[s] / (1.f + __expf(-u));
                     }
                     out0[(size_t)tt * mh + j] = ((v[0] + v[1]) + (v[2] + v[3])) / 4.f;
                 }
@@ -889,7 +890,8 @@ __device__ __forceinline__ void gemm_i8_impl(float* out0, float* out1, float* ou
                     float v = 0.f;
                     if (tt < T && nn < N) {
                         const float u = (float)acc[a][b][i] * sw * xs[tt];
-                        v = mx[((size_t)tt * mc + st) * mh + j] * minv[tt * mc + st] * wsj / (1.f + __expf(-u));
+                        const float xv = __uint_as_float(((uint32_t)mx[((size_t)tt * mc + st) * mh + j]) << 16);
+                        v = xv * minv[tt * mc + st] * wsj / (1.f + __expf(-u));
                     }
                     for (int o = 1; o < mc; o <<= 1) v += __shfl_xor(v, o, 32);
                     if (tt < T && nn < N && st == 0) out0[(size_t)tt * mh + j] = v / (float)mc;
@@ -951,14 +953,14 @@ extern "C" __global__ void __launch_bounds__(256) gemm_i8_sk(float* out, const i
 // Hyper-connection mix_up with the mix in the epilogue (rows ordered j * C + s): out [T, H].
 extern "C" __global__ void __launch_bounds__(256) gemm_i8_hcmix(float* out, const int8_t* xq, const float* xs,
                                                                const int8_t* q, const float* ws, int T, int N, int K,
-                                                               const float* x, const float* inv, const uint16_t* w,
+                                                               const uint16_t* x, const float* inv, const uint16_t* w,
                                                                int C, int H) {
     gemm_i8_impl<128, 128, 4, 64, 8, 1, 2>(out, out, out, 0, 0, xq, xs, q, ws, T, N, K, 0, -1, 0, 0, x, inv, w, C, H);
 }
 // The same with the stream-major tile (SEG = 3): coalesced reads of the stream state in the epilogue. C = 4 only.
 extern "C" __global__ void __launch_bounds__(256) gemm_i8_hcmix_s(float* out, const int8_t* xq, const float* xs,
                                                                  const int8_t* q, const float* ws, int T, int N, int K,
-                                                                 const float* x, const float* inv, const uint16_t* w,
+                                                                 const uint16_t* x, const float* inv, const uint16_t* w,
                                                                  int C, int H) {
     gemm_i8_impl<128, 128, 8, 64, 8, 1, 3>(out, out, out, 0, 0, xq, xs, q, ws, T, N, K, 0, -1, 0, 0, x, inv, w, C, H);
 }

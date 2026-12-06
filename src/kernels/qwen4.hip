@@ -1,6 +1,6 @@
 //
 // Qwen3.8-Flash-Next (qwen4_exp): gated hyper-connections (C residual streams of H), the PLE n-gram layer.
-// Layouts: stream state [T, C * H] (stream outer); RMSNorm weights are (1 + w), one weight per element of C * H.
+// Layouts: stream state [T, C * H] (stream outer, bf16); RMSNorm weights are (1 + w), one weight per element of C * H.
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -8,6 +8,22 @@
 typedef uint16_t bf16_t;
 
 __device__ __forceinline__ float bf2f(bf16_t v) { return __uint_as_float(((uint32_t)v) << 16); }
+__device__ __forceinline__ uint16_t f2bf(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+// The stream state is bf16, as the reference keeps it: every kernel that adds to it rounds the sum once
+// (rnd_bf) and goes on with the rounded value, so a reader of the stored state sees what the writer used.
+__device__ __forceinline__ float rnd_bf(float v) { return bf2f(f2bf(v)); }
+__device__ __forceinline__ float4 ld_bf4(const bf16_t* p) {
+    const uint2 u = *(const uint2*)p;
+    return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16),
+                       __uint_as_float(u.y & 0xffff0000u));
+}
+__device__ __forceinline__ void st_bf4(bf16_t* p, float4 v) {
+    *(uint2*)p = make_uint2((uint32_t)f2bf(v.x) | ((uint32_t)f2bf(v.y) << 16),
+                            (uint32_t)f2bf(v.z) | ((uint32_t)f2bf(v.w) << 16));
+}
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + __expf(-x)); }
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
@@ -29,16 +45,16 @@ __device__ __forceinline__ float block_sum256(float v, float* sh) {
 }
 
 // Per-stream RMSNorm: out[r] = x[r] / rms(x[r]) * (1 + w[(r % C) * H ..]), r = t * C + s; one 256-thread block per row.
-extern "C" __global__ void __launch_bounds__(256) hc_norm(float* out, const float* x, const bf16_t* w, int C, int H,
+extern "C" __global__ void __launch_bounds__(256) hc_norm(float* out, const bf16_t* x, const bf16_t* w, int C, int H,
                                                          float eps) {
     __shared__ float sh[8];
     const size_t r = blockIdx.x;
-    const float* xr = x + r * H;
+    const bf16_t* xr = x + r * H;
     const bf16_t* wr = w + (r % C) * H;
     float ss = 0.f;
-    for (int i = threadIdx.x; i < H; i += 256) ss += xr[i] * xr[i];
+    for (int i = threadIdx.x; i < H; i += 256) ss += bf2f(xr[i]) * bf2f(xr[i]);
     const float inv = rsqrtf(block_sum256(ss, sh) / H + eps);
-    for (int i = threadIdx.x; i < H; i += 256) out[r * H + i] = xr[i] * inv * (bf2f(wr[i]) + 1.f);
+    for (int i = threadIdx.x; i < H; i += 256) out[r * H + i] = bf2f(xr[i]) * inv * (bf2f(wr[i]) + 1.f);
 }
 
 // Low-rank gate of the mix and the injection weights from d = mix_down(normed) [T, RP] (the sum of S split-K
@@ -81,20 +97,20 @@ extern "C" __global__ void hc_mix(float* mixed, const float* u, const float* xn,
 
 // Injection and the per-stream RMSNorm in one pass over x: x += o * inj, then out = norm(x) * (1 + w). The
 // generic hyper-connection path otherwise launches hc_inject and hc_norm back to back.
-extern "C" __global__ void __launch_bounds__(256) hc_inject_norm(float* out, float* x, const float* o, const float* inj,
+extern "C" __global__ void __launch_bounds__(256) hc_inject_norm(float* out, bf16_t* x, const float* o, const float* inj,
                                                                const bf16_t* w, int C, int H, float eps) {
     __shared__ float sh[8];
     const size_t r = blockIdx.x;
     const int s = r % C;
     const size_t t = r / C;
-    float* xr = x + r * H;
+    bf16_t* xr = x + r * H;
     const bf16_t* wr = w + (size_t)s * H;
     const float* orow = o + t * H;
     const float f = inj[r];
     float ss = 0.f;
     for (int i = threadIdx.x; i < H; i += 256) {
-        const float v = xr[i] + orow[i] * f;
-        xr[i] = v;
+        const float v = rnd_bf(bf2f(xr[i]) + orow[i] * f);
+        xr[i] = f2bf(v);
         ss += v * v;
     }
     float vv = warp_sum(ss);
@@ -107,16 +123,16 @@ extern "C" __global__ void __launch_bounds__(256) hc_inject_norm(float* out, flo
     for (int i = 0; i < 8; ++i) sum += sh[i];
     const float inv = rsqrtf(sum / H + eps);
     for (int i = threadIdx.x; i < H; i += 256)
-        out[r * H + i] = xr[i] * inv * (bf2f(wr[i]) + 1.f);
+        out[r * H + i] = bf2f(xr[i]) * inv * (bf2f(wr[i]) + 1.f);
 }
 
 // x[t, s, j] += o[t, j] * inj[t, s].
-extern "C" __global__ void hc_inject(float* x, const float* o, const float* inj, int T, int C, int H) {
+extern "C" __global__ void hc_inject(bf16_t* x, const float* o, const float* inj, int T, int C, int H) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)T * C * H) return;
     const int j = i % H;
     const int ts = i / H, t = ts / C;
-    x[i] += o[(size_t)t * H + j] * inj[ts];
+    x[i] = f2bf(bf2f(x[i]) + o[(size_t)t * H + j] * inj[ts]);
 }
 
 // x[t, s, j] = e[t, j]: the embedding copied to every stream.
@@ -127,23 +143,31 @@ extern "C" __global__ void hc_expand(float* x, const float* e, int T, int C, int
     x[i] = e[(size_t)t * H + j];
 }
 
+// The same into the bf16 stream state.
+extern "C" __global__ void hc_expand_bf(bf16_t* x, const float* e, int T, int C, int H) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)T * C * H) return;
+    const int j = i % H, t = i / ((size_t)C * H);
+    x[i] = f2bf(e[(size_t)t * H + j]);
+}
+
 // PLE gate of every stream: g = <RMSNorm(key_s) (1 + wk_s), RMSNorm(x_s) (1 + wq_s)> / sqrt(H), signed square root,
 // gv[t, s] = sigmoid(g) * value[t]. One 256-thread block per (t, s).
-extern "C" __global__ void __launch_bounds__(256) ple_gate(float* gv, const float* key, const float* x, const float* value,
+extern "C" __global__ void __launch_bounds__(256) ple_gate(float* gv, const float* key, const bf16_t* x, const float* value,
                                                           const bf16_t* wk, const bf16_t* wq, int C, int H, float eps) {
     __shared__ float sh[8];
     const size_t r = blockIdx.x;
     const int s = r % C;
     const size_t t = r / C;
     const float* kr = key + r * H;
-    const float* xr = x + r * H;
+    const bf16_t* xr = x + r * H;
     float sk = 0.f, sx = 0.f;
-    for (int i = threadIdx.x; i < H; i += 256) sk += kr[i] * kr[i], sx += xr[i] * xr[i];
+    for (int i = threadIdx.x; i < H; i += 256) sk += kr[i] * kr[i], sx += bf2f(xr[i]) * bf2f(xr[i]);
     const float ik = rsqrtf(block_sum256(sk, sh) / H + eps);
     const float ix = rsqrtf(block_sum256(sx, sh) / H + eps);
     float dot = 0.f;
     for (int i = threadIdx.x; i < H; i += 256)
-        dot += kr[i] * ik * (bf2f(wk[s * H + i]) + 1.f) * xr[i] * ix * (bf2f(wq[s * H + i]) + 1.f);
+        dot += kr[i] * ik * (bf2f(wk[s * H + i]) + 1.f) * bf2f(xr[i]) * ix * (bf2f(wq[s * H + i]) + 1.f);
     float g = block_sum256(dot, sh) * rsqrtf((float)H);
     g = g == 0.f ? 0.f : copysignf(sqrtf(fmaxf(fabsf(g), 1e-6f)), g);
     const float sg = sigmoidf(g);
@@ -151,7 +175,7 @@ extern "C" __global__ void __launch_bounds__(256) ple_gate(float* gv, const floa
 }
 
 // PLE gate and the per-stream norm of its output in one pass: gv = sigmoid(gate) * value, n = norm(gv) * (1 + wn).
-extern "C" __global__ void __launch_bounds__(256) ple_gate_norm(float* gv, float* n, const float* key, const float* x,
+extern "C" __global__ void __launch_bounds__(256) ple_gate_norm(float* gv, float* n, const float* key, const bf16_t* x,
                                                               const float* value, const bf16_t* wk, const bf16_t* wq,
                                                               const bf16_t* wn, int C, int H, float eps) {
     __shared__ float sh[8];
@@ -159,14 +183,14 @@ extern "C" __global__ void __launch_bounds__(256) ple_gate_norm(float* gv, float
     const int s = r % C;
     const size_t t = r / C;
     const float* kr = key + r * H;
-    const float* xr = x + r * H;
+    const bf16_t* xr = x + r * H;
     float sk = 0.f, sx = 0.f;
-    for (int i = threadIdx.x; i < H; i += 256) sk += kr[i] * kr[i], sx += xr[i] * xr[i];
+    for (int i = threadIdx.x; i < H; i += 256) sk += kr[i] * kr[i], sx += bf2f(xr[i]) * bf2f(xr[i]);
     const float ik = rsqrtf(block_sum256(sk, sh) / H + eps);
     const float ix = rsqrtf(block_sum256(sx, sh) / H + eps);
     float dot = 0.f;
     for (int i = threadIdx.x; i < H; i += 256)
-        dot += kr[i] * ik * (bf2f(wk[s * H + i]) + 1.f) * xr[i] * ix * (bf2f(wq[s * H + i]) + 1.f);
+        dot += kr[i] * ik * (bf2f(wk[s * H + i]) + 1.f) * bf2f(xr[i]) * ix * (bf2f(wq[s * H + i]) + 1.f);
     float g = block_sum256(dot, sh) * rsqrtf((float)H);
     g = g == 0.f ? 0.f : copysignf(sqrtf(fmaxf(fabsf(g), 1e-6f)), g);
     const float sg = sigmoidf(g);
@@ -183,7 +207,7 @@ extern "C" __global__ void __launch_bounds__(256) ple_gate_norm(float* gv, float
 
 // PLE short conv: x[t, c] += gv[t, c] + silu(sum_j w[c, j] * n[t - (KS - 1 - j) * DIL, c]), n = normed gv; positions
 // before the input read the state (the last (KS - 1) * DIL normed rows of the previous call, oldest first).
-extern "C" __global__ void ple_conv(float* x, const float* gv, const float* n, const float* state, const bf16_t* w, int T,
+extern "C" __global__ void ple_conv(bf16_t* x, const float* gv, const float* n, const float* state, const bf16_t* w, int T,
                                     int CH, int KS, int DIL) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)T * CH) return;
@@ -195,7 +219,7 @@ extern "C" __global__ void ple_conv(float* x, const float* gv, const float* n, c
         const float v = tau >= 0 ? n[(size_t)tau * CH + c] : state[(size_t)(SL + tau) * CH + c];
         y += bf2f(w[c * KS + j]) * v;
     }
-    x[i] += gv[i] + silu(y);
+    x[i] = f2bf(bf2f(x[i]) + (gv[i] + silu(y)));
 }
 
 // state <- the last SL rows of [state; n]; one thread per channel, ascending rows (the shift reads ahead).
@@ -848,12 +872,18 @@ extern "C" __global__ void idx_union(uint32_t* uni, const uint32_t* sel, int T, 
     uni[(size_t)tile * W + w] = u;
 }
 
-// x[t, s, j] += e[t, j] (MTP: the embedding projection added to every stream).
-extern "C" __global__ void hc_bcast_add(float* x, const float* e, int T, int C, int H) {
+// x[t, s, j] = b[t, s, j] + e[t, j] (MTP: the embedding projection added to every stream of fc_hidden's output).
+extern "C" __global__ void hc_bcast_add(bf16_t* x, const float* b, const float* e, int T, int C, int H) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)T * C * H) return;
     const int j = i % H, t = i / ((size_t)C * H);
-    x[i] += e[(size_t)t * H + j];
+    x[i] = f2bf(b[i] + e[(size_t)t * H + j]);
+}
+
+// dst[i] = x[i]: rows of the bf16 stream state widened for an fp32 reader (the MTP head's input rows).
+extern "C" __global__ void hc_to_f32(float* dst, const bf16_t* x, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = bf2f(x[i]);
 }
 
 // dst[i] = src[i] for n floats (copies into buffers the caller only borrows).
@@ -878,19 +908,19 @@ __device__ __forceinline__ float fwht128(float* s, int i) {
 }
 
 // xn = per-stream RMSNorm (1 + w) of x, xr = its rotation per 128-chunk. Grid T * C * (H / 128), block 128.
-extern "C" __global__ void __launch_bounds__(128) hc_pre_dec(float* xr, float* xn, const float* x, const bf16_t* w,
+extern "C" __global__ void __launch_bounds__(128) hc_pre_dec(float* xr, float* xn, const bf16_t* x, const bf16_t* w,
                                                             const int8_t* signs, int C, int H, float eps) {
     __shared__ float sh[4], s[128];
     const int nch = H / 128, row = blockIdx.x / nch, ch = blockIdx.x % nch, i = threadIdx.x;
-    const float* xs = x + (size_t)row * H;
+    const bf16_t* xs = x + (size_t)row * H;
     float ss = 0.f;
-    for (int k = i; k < H; k += 128) ss += xs[k] * xs[k];
+    for (int k = i; k < H; k += 128) ss += bf2f(xs[k]) * bf2f(xs[k]);
     ss = warp_sum(ss);
     if (i % 32 == 0) sh[i / 32] = ss;
     __syncthreads();
     const float inv = rsqrtf((sh[0] + sh[1] + sh[2] + sh[3]) / H + eps);
     const int k = ch * 128 + i;
-    const float n = xs[k] * inv * (bf2f(w[(row % C) * H + k]) + 1.f);
+    const float n = bf2f(xs[k]) * inv * (bf2f(w[(row % C) * H + k]) + 1.f);
     xn[(size_t)row * H + k] = n;
     s[i] = n * (float)signs[i];
     __syncthreads();
@@ -1008,7 +1038,7 @@ typedef float hq_f4 __attribute__((ext_vector_type(4)));
 // x += o * inj (written back); then per-stream RMSNorm (1 + w), the randomized Hadamard of every 128-chunk and int8
 // quantization with one scale per row (q [T, C * H], xs [T]), as rot_quant_row; inv [T, C] keeps 1 / rms. With pg,
 // one scale per 128-chunk instead (xs [T, C * H / 128], the layout of the a8 GEMMs).
-extern "C" __global__ void __launch_bounds__(256) hc_quant_row(int8_t* q, float* xs, float* inv, float* x,
+extern "C" __global__ void __launch_bounds__(256) hc_quant_row(int8_t* q, float* xs, float* inv, bf16_t* x,
                                                               const float* o, const float* inj, const bf16_t* w,
                                                               const int8_t* signs, int C, int H, float eps, int pg) {
     constexpr int CPW = 10;
@@ -1022,13 +1052,14 @@ extern "C" __global__ void __launch_bounds__(256) hc_quant_row(int8_t* q, float*
     for (int i = 0; i < CPW; ++i) {
         const int c = wave + 8 * i;
         if (c < G) {
-            hq_f4 a = *(const hq_f4*)(x + row + c * 128 + 4 * lane);
+            const float4 xv = ld_bf4(x + row + c * 128 + 4 * lane);
+            hq_f4 a = {xv.x, xv.y, xv.z, xv.w};
             if (o) {
                 const float g = inj[(size_t)blockIdx.x * C + c / GS];
                 const hq_f4 b = *(const hq_f4*)(o + (size_t)blockIdx.x * H + (c % GS) * 128 + 4 * lane);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) a[j] += b[j] * g;
-                *(hq_f4*)(x + row + c * 128 + 4 * lane) = a;
+                for (int j = 0; j < 4; ++j) a[j] = rnd_bf(a[j] + b[j] * g);
+                st_bf4(x + row + c * 128 + 4 * lane, make_float4(a[0], a[1], a[2], a[3]));
             }
             v[i] = a;
             const float s2 = a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3];
@@ -1125,7 +1156,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_quant_row(int8_t* q, float*
 }
 
 // mixed[t, j] = mean_s sigmoid(u[t, s, j]) * x[t, s, j] * inv[t, s] * (1 + w[s, j]) (normalization of hc_quant_row).
-extern "C" __global__ void hc_mix_inv(float* mixed, const float* u, const float* x, const float* inv, const bf16_t* w,
+extern "C" __global__ void hc_mix_inv(float* mixed, const float* u, const bf16_t* x, const float* inv, const bf16_t* w,
                                       int T, int C, int H) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * H) return;
@@ -1133,7 +1164,7 @@ extern "C" __global__ void hc_mix_inv(float* mixed, const float* u, const float*
     const size_t b = (size_t)t * C * H + j;
     float acc = 0.f;
     for (int s = 0; s < C; ++s)
-        acc += sigmoidf(u[b + (size_t)s * H]) * x[b + (size_t)s * H] * inv[t * C + s] * (bf2f(w[s * H + j]) + 1.f);
+        acc += sigmoidf(u[b + (size_t)s * H]) * bf2f(x[b + (size_t)s * H]) * inv[t * C + s] * (bf2f(w[s * H + j]) + 1.f);
     mixed[i] = acc / (float)C;
 }
 
@@ -1141,11 +1172,6 @@ extern "C" __global__ void hc_mix_inv(float* mixed, const float* u, const float*
 // 8 waves of 16 x 32, K staged 32 at a time. K a multiple of 32.
 typedef short bf16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
-
-__device__ __forceinline__ uint16_t f2bf(float f) {
-    const uint32_t u = __float_as_uint(f);
-    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
 
 // `ldx`/`ldo` are the row strides of the input and the output (K and N for a plain GEMM) and `blockIdx.z` walks a
 // batch, each member `K` columns into x, `N` into out and `wld` rows into W plus `woff` rows: one launch for the 32
@@ -1348,7 +1374,7 @@ __device__ __forceinline__ void wave_fwht(float (&a)[4], int lane) {
 // Split-K slice s = stream s: every block takes stream s of the T inputs (x + o * inj when o is given, not written),
 // RMSNorm (1 + w), rotates it into LDS (fp16) and runs 8 rows of mix_down (q [RP, C H] int8, sc [RP]) on it:
 // part[s, t, r]. Blocks with blockIdx.x == 0 write 1 / rms to inv [T, C]. Grid (RP / 8, C), block 256.
-extern "C" __global__ void __launch_bounds__(256) hc_down_fused(float* part, float* inv, const float* x, const float* o,
+extern "C" __global__ void __launch_bounds__(256) hc_down_fused(float* part, float* inv, const bf16_t* x, const float* o,
                                                                const float* inj, const bf16_t* w, const int8_t* q,
                                                                const float* sc, const int8_t* signs, int T, int RP,
                                                                int C, int H, float eps) {
@@ -1358,11 +1384,11 @@ extern "C" __global__ void __launch_bounds__(256) hc_down_fused(float* part, flo
     auto xh = [&](int a, int k) -> _Float16& { return xh_dyn[a * H + k]; };
     const char4 sg = *(const char4*)(signs + 4 * lane);
     for (int a = 0; a < T; ++a) {
-        const float* xr = x + (size_t)a * K + (size_t)s * H;
+        const bf16_t* xr = x + (size_t)a * K + (size_t)s * H;
         const float g = o ? inj[a * C + s] : 0.f;
         float ss = 0.f;
         for (int k = tid; k < H; k += 256) {
-            const float v = xr[k] + (o ? o[(size_t)a * H + k] * g : 0.f);
+            const float v = o ? rnd_bf(bf2f(xr[k]) + o[(size_t)a * H + k] * g) : bf2f(xr[k]);
             ss += v * v;
         }
         ss = warp_sum(ss);
@@ -1378,7 +1404,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_down_fused(float* part, flo
             float v[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float xv = xr[k0 + j] + (o ? o[(size_t)a * H + k0 + j] * g : 0.f);
+                const float xv = o ? rnd_bf(bf2f(xr[k0 + j]) + o[(size_t)a * H + k0 + j] * g) : bf2f(xr[k0 + j]);
                 v[j] = xv * iv * (bf2f(w[s * H + k0 + j]) + 1.f);
             }
             v[0] *= sg.x, v[1] *= sg.y, v[2] *= sg.z, v[3] *= sg.w;
@@ -1421,7 +1447,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_down_fused(float* part, flo
 // partials, then warp per output column j: u_s = mix_up row j C + s . a, mixed[t, j] = mean_s sigmoid(u_s) *
 // xs * inv[t, s] * (1 + w[s, j]) with xs = x + o * inj_old, written back to the streams when o is given.
 // Grid H / 8, block 256.
-extern "C" __global__ void __launch_bounds__(256) hc_up_fused(float* mixed, float* x, const float* o,
+extern "C" __global__ void __launch_bounds__(256) hc_up_fused(float* mixed, bf16_t* x, const float* o,
                                                              const float* inj_old, float* inj_new, const float* part,
                                                              const int8_t* q, const float* sc, const bf16_t* w,
                                                              const float* inv, const int8_t* signs, int T, int R,
@@ -1485,9 +1511,9 @@ extern "C" __global__ void __launch_bounds__(256) hc_up_fused(float* mixed, floa
             if (s >= C) break;
             const float u = warp_sum(acc[a][s]) * sc[j * C + s];
             const size_t xi = (size_t)a * C * H + (size_t)s * H + j;
-            const float xs = x[xi] + (o ? o[(size_t)a * H + j] * inj_old[a * C + s] : 0.f);
+            const float xs = o ? rnd_bf(bf2f(x[xi]) + o[(size_t)a * H + j] * inj_old[a * C + s]) : bf2f(x[xi]);
             m += sigmoidf(u) * xs * inv[a * C + s] * (bf2f(w[s * H + j]) + 1.f);
-            if (o && lane == 0) x[xi] = xs;
+            if (o && lane == 0) x[xi] = f2bf(xs);
         }
         if (lane == 0) mixed[(size_t)a * H + j] = m / (float)C;
     }
@@ -1521,7 +1547,7 @@ __device__ __forceinline__ int hc4_pad_f(int k) { return k + (k / 32) * 4; }  //
 // them; then part[s, t, r]. INJ adds o * inj to the stream. Blocks with blockIdx.x == 0 write 1 / rms to inv [T, C].
 // Grid (RP / 8, C). No load sits under a branch: a load whose use is conditional makes the wave wait for it.
 template <int CH, bool INJ>
-__device__ __forceinline__ void hc_down4_body(float* part, float* inv, const float* x, const float* o, const float* inj,
+__device__ __forceinline__ void hc_down4_body(float* part, float* inv, const bf16_t* x, const float* o, const float* inj,
                                               const bf16_t* w, const uint8_t* q, const _Float16* sc,
                                               const int8_t* signs, int T, int R, int RP, int C, int H, float eps) {
     // H <= 1024 CH, a multiple of 128: a lane's last chunk, and a wave's last 128-chunk, can fall past H. Their loads
@@ -1549,16 +1575,17 @@ __device__ __forceinline__ void hc_down4_body(float* part, float* inv, const flo
                             __uint_as_float(wb.y << 16) + 1.f, __uint_as_float(wb.y & 0xffff0000u) + 1.f);
     }
     for (int a = 0; a < T; ++a) {
-        const float* xr = x + (size_t)a * K + (size_t)s * H;
+        const bf16_t* xr = x + (size_t)a * K + (size_t)s * H;
         float4 v[CH];
 #pragma unroll
-        for (int c = 0; c < CH; ++c) v[c] = *(const float4*)(xr + min(wave + 8 * c, NC - 1) * 128 + 4 * lane);
+        for (int c = 0; c < CH; ++c) v[c] = ld_bf4(xr + min(wave + 8 * c, NC - 1) * 128 + 4 * lane);
         if constexpr (INJ) {
             const float g = inj[a * C + s];
 #pragma unroll
             for (int c = 0; c < CH; ++c) {
                 const float4 ov = *(const float4*)(o + (size_t)a * H + min(wave + 8 * c, NC - 1) * 128 + 4 * lane);
-                v[c].x += ov.x * g, v[c].y += ov.y * g, v[c].z += ov.z * g, v[c].w += ov.w * g;
+                v[c].x = rnd_bf(v[c].x + ov.x * g), v[c].y = rnd_bf(v[c].y + ov.y * g);
+                v[c].z = rnd_bf(v[c].z + ov.z * g), v[c].w = rnd_bf(v[c].w + ov.w * g);
             }
         }
         float ss = 0.f;
@@ -1627,7 +1654,7 @@ __device__ __forceinline__ void hc_down4_body(float* part, float* inv, const flo
 
 #define HC_DOWN4(CH)                                                                                                  \
     extern "C" __global__ void __launch_bounds__(256)                                                                 \
-        hc_down4_##CH(float* part, float* inv, const float* x, const float* o, const float* inj, const bf16_t* w,     \
+        hc_down4_##CH(float* part, float* inv, const bf16_t* x, const float* o, const float* inj, const bf16_t* w,    \
                       const uint8_t* q, const _Float16* sc, const int8_t* signs, int T, int R, int RP, int C,         \
                       int H, float eps) {                                                                             \
         if (o)                                                                                                        \
@@ -1644,7 +1671,7 @@ HC_DOWN4(4)
 // mixed[t, j] = mean_s sigmoid(u_s) * xs * inv[t, s] * (1 + w[s, j]) with xs = x + o * inj_old (INJ), written back
 // to the streams. The epilogue's operands of a token are loaded together, none under a branch. Grid H / 8.
 template <bool INJ>
-__device__ __forceinline__ void hc_up4_body(float* mixed, float* x, const float* o, const float* inj_old,
+__device__ __forceinline__ void hc_up4_body(float* mixed, bf16_t* x, const float* o, const float* inj_old,
                                             const uint8_t* q, const _Float16* sc, const bf16_t* w, const float* inv,
                                             const float* ar_in, int T, int R, int RP, int C, int H, float* ar) {
     const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
@@ -1706,7 +1733,7 @@ __device__ __forceinline__ void hc_up4_body(float* mixed, float* x, const float*
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int sc_ = min(s, C - 1);
-            xs[s] = x[(size_t)a * C * H + (size_t)sc_ * H + j];
+            xs[s] = bf2f(x[(size_t)a * C * H + (size_t)sc_ * H + j]);
             iv[s] = inv[a * C + sc_];
             g[s] = INJ ? inj_old[a * C + sc_] : 0.f;
         }
@@ -1716,15 +1743,15 @@ __device__ __forceinline__ void hc_up4_body(float* mixed, float* x, const float*
         for (int s = 0; s < 4; ++s) {
             if (s >= C) break;
             const float u = warp_sum(acc[a][s]);
-            const float xv = INJ ? xs[s] + ov * g[s] : xs[s];
+            const float xv = INJ ? rnd_bf(xs[s] + ov * g[s]) : xs[s];
             m += sigmoidf(u) * xv * iv[s] * wj[s];
-            if (INJ && lane == 0) x[(size_t)a * C * H + (size_t)s * H + j] = xv;
+            if (INJ && lane == 0) x[(size_t)a * C * H + (size_t)s * H + j] = f2bf(xv);
         }
         if (lane == 0) mixed[(size_t)a * H + j] = m / (float)C;
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256) hc_up4(float* mixed, float* x, const float* o, const float* inj_old,
+extern "C" __global__ void __launch_bounds__(256) hc_up4(float* mixed, bf16_t* x, const float* o, const float* inj_old,
                                                         const uint8_t* q, const _Float16* sc, const bf16_t* w,
                                                         const float* inv, const float* ar_in, int T, int R, int RP,
                                                         int C, int H) {
