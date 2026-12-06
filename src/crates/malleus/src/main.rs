@@ -2576,6 +2576,7 @@ fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: O
     for &n in prompts {
         m.reset_session(&mut sess)?;
         let ids: Vec<u32> = (0..n as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
+        malleus_hip::ktime::section(&format!("pp{n}"), 1)?;
         let t0 = Instant::now();
         let mut l = vec![];
         for c in ids.chunks(chunk) {
@@ -2583,6 +2584,7 @@ fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: O
         }
         let pp = t0.elapsed().as_secs_f64();
         let mut next = argmax(&l) as u32;
+        malleus_hip::ktime::section(&format!("tg{decode} after pp{n}"), decode)?;
         let t1 = Instant::now();
         for _ in 0..decode {
             next = if gpu_argmax {
@@ -2598,6 +2600,7 @@ fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: O
             decode as f64 / tg
         );
         if let Some(v) = verify {
+            malleus_hip::ktime::section(&format!("verify {v} after pp{n}"), decode)?;
             let toks = vec![next; v];
             let t2 = Instant::now();
             for _ in 0..decode {
@@ -2610,6 +2613,8 @@ fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: O
             );
         }
     }
+    malleus_hip::ktime::section("end", 1)?;
+    malleus_hip::ktime::report(30)?;
     Ok(())
 }
 

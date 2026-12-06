@@ -796,6 +796,10 @@ pub struct Event {
     raw: ffi::Event,
 }
 
+// SAFETY: an event handle is an opaque runtime object that HIP lets any thread record and query; the ktime timer
+// keeps its events behind a mutex.
+unsafe impl Send for Event {}
+
 impl Event {
     pub fn new() -> Result<Self> {
         let mut raw = std::ptr::null_mut();
@@ -947,8 +951,9 @@ impl Kernel {
             })
             .collect();
         let mut ptrs: Vec<*mut c_void> = slots.iter_mut().map(|s| (s as *mut u64).cast()).collect();
+        let timer = ktime::begin(s)?;
         // SAFETY: each param pointer refers to a little-endian slot at least as large as the argument.
-        check(
+        let launched = check(
             unsafe {
                 ffi::hipModuleLaunchKernel(
                     self.raw,
@@ -965,6 +970,194 @@ impl Kernel {
                 )
             },
             &self.name,
-        )
+        );
+        if let Some(t) = timer {
+            ktime::end(t, &self.name, s)?;
+        }
+        launched
+    }
+}
+
+/// `MALLEUS_KTIME=1`: the GPU time of every kernel launch, measured with a HIP event recorded before and after it on
+/// the launch stream, without synchronizing. A debug and measurement mode for the machines where the ROCm profiler
+/// does not run: the events add a little to the launch path, so the wall time it reports is not the served one, but
+/// each kernel's own duration and the gap in front of it are. Off, the launch path is the plain one.
+pub mod ktime {
+    use super::{Event, Result, Stream};
+    use std::collections::BTreeMap;
+    use std::sync::{LazyLock, Mutex};
+
+    struct Stamp {
+        name: String,
+        a: Event,
+        b: Event,
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct Stat {
+        n: u64,
+        busy_ms: f64,
+        gap_ms: f64,
+    }
+
+    struct Section {
+        name: String,
+        steps: usize,
+        kernels: BTreeMap<String, Stat>,
+    }
+
+    struct Timer {
+        pending: Vec<Stamp>,
+        free: Vec<Event>,
+        prev_end: Option<Event>,
+        sections: Vec<Section>,
+    }
+
+    static TIMER: LazyLock<Option<Mutex<Timer>>> = LazyLock::new(|| {
+        std::env::var("MALLEUS_KTIME").is_ok_and(|v| v != "0").then(|| {
+            Mutex::new(Timer {
+                pending: Vec::new(),
+                free: Vec::new(),
+                prev_end: None,
+                sections: vec![Section {
+                    name: "start".into(),
+                    steps: 1,
+                    kernels: BTreeMap::new(),
+                }],
+            })
+        })
+    });
+
+    pub fn enabled() -> bool {
+        TIMER.is_some()
+    }
+
+    /// The start event of a launch, or `None` when timing is off.
+    pub(crate) fn begin(s: &Stream) -> Result<Option<Event>> {
+        let Some(t) = TIMER.as_ref() else { return Ok(None) };
+        let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+        let a = match t.free.pop() {
+            Some(e) => e,
+            None => Event::new()?,
+        };
+        a.record(s)?;
+        Ok(Some(a))
+    }
+
+    pub(crate) fn end(a: Event, name: &str, s: &Stream) -> Result<()> {
+        let Some(t) = TIMER.as_ref() else { return Ok(()) };
+        let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+        let b = match t.free.pop() {
+            Some(e) => e,
+            None => Event::new()?,
+        };
+        b.record(s)?;
+        t.pending.push(Stamp {
+            name: name.to_string(),
+            a,
+            b,
+        });
+        if t.pending.len() >= 4096 {
+            flush(&mut t)?;
+        }
+        Ok(())
+    }
+
+    fn flush(t: &mut Timer) -> Result<()> {
+        let pending = std::mem::take(&mut t.pending);
+        for st in pending {
+            let busy = st.b.elapsed_ms(&st.a)? as f64;
+            let gap = match &t.prev_end {
+                Some(p) => (st.a.elapsed_ms(p)? as f64).max(0.0),
+                None => 0.0,
+            };
+            let sec = t.sections.last_mut().expect("a section");
+            let k = sec.kernels.entry(st.name).or_default();
+            k.n += 1;
+            k.busy_ms += busy;
+            k.gap_ms += gap;
+            t.free.push(st.a);
+            if let Some(old) = t.prev_end.replace(st.b) {
+                t.free.push(old);
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes the current section and opens `name`, whose totals are reported per `steps` (the decode tokens of a
+    /// decode run; 1 for a prefill). Pending launches are attributed to the section they were issued in.
+    pub fn section(name: &str, steps: usize) -> Result<()> {
+        let Some(t) = TIMER.as_ref() else { return Ok(()) };
+        let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+        flush(&mut t)?;
+        // The gap in front of the first kernel of a section is the host time between sections, not a launch gap.
+        if let Some(old) = t.prev_end.take() {
+            t.free.push(old);
+        }
+        t.sections.push(Section {
+            name: name.to_string(),
+            steps: steps.max(1),
+            kernels: BTreeMap::new(),
+        });
+        Ok(())
+    }
+
+    /// Prints every section that ran a kernel: launches, GPU time and the gap in front of each kernel, per step, the
+    /// heaviest kernels first.
+    pub fn report(top: usize) -> Result<()> {
+        let Some(t) = TIMER.as_ref() else { return Ok(()) };
+        let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+        flush(&mut t)?;
+        for sec in &t.sections {
+            if sec.kernels.is_empty() {
+                continue;
+            }
+            let per = sec.steps as f64;
+            let (n, busy, gap) = sec.kernels.values().fold((0u64, 0f64, 0f64), |(n, b, g), k| {
+                (n + k.n, b + k.busy_ms, g + k.gap_ms)
+            });
+            println!(
+                "ktime {}: per step {:.1} launches, busy {:.3} ms, gaps {:.3} ms ({:.1} %)",
+                sec.name,
+                n as f64 / per,
+                busy / per,
+                gap / per,
+                100.0 * gap / (busy + gap).max(1e-9)
+            );
+            println!(
+                "  {:<34} {:>8} {:>10} {:>6} {:>9} {:>9}",
+                "kernel", "n/step", "ms/step", "%", "avg us", "gap us"
+            );
+            let mut ks: Vec<_> = sec.kernels.iter().collect();
+            ks.sort_by(|a, b| b.1.busy_ms.total_cmp(&a.1.busy_ms));
+            let mut rest = Stat::default();
+            for (i, (name, k)) in ks.iter().enumerate() {
+                if i >= top {
+                    rest.n += k.n;
+                    rest.busy_ms += k.busy_ms;
+                    rest.gap_ms += k.gap_ms;
+                    continue;
+                }
+                println!(
+                    "  {:<34} {:>8.1} {:>10.3} {:>6.1} {:>9.2} {:>9.2}",
+                    name,
+                    k.n as f64 / per,
+                    k.busy_ms / per,
+                    100.0 * k.busy_ms / busy.max(1e-9),
+                    1e3 * k.busy_ms / k.n as f64,
+                    1e3 * k.gap_ms / k.n as f64
+                );
+            }
+            if rest.n > 0 {
+                println!(
+                    "  {:<34} {:>8.1} {:>10.3} {:>6.1}",
+                    "(other kernels)",
+                    rest.n as f64 / per,
+                    rest.busy_ms / per,
+                    100.0 * rest.busy_ms / busy.max(1e-9)
+                );
+            }
+        }
+        Ok(())
     }
 }
