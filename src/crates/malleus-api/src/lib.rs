@@ -1237,16 +1237,13 @@ fn thinking_flag(st: &AppState, body: &Value) -> bool {
         .unwrap_or(st.cfg.default_thinking)
 }
 
+/// The reasoning level the client asked for, as it asked for it: `Chat::render` turns it into one of the levels the
+/// model's own template names.
 fn effort(body: &Value) -> Option<&str> {
     body["chat_template_kwargs"]["reasoning_effort"]
         .as_str()
         .or(body["reasoning_effort"].as_str())
         .or(body["reasoning"]["effort"].as_str())
-        .map(|e| match e {
-            "high" | "xhigh" | "max" => "xhigh",
-            "minimal" | "low" => "low",
-            _ => "medium",
-        })
 }
 
 fn finish_openai(f: &Finish, has_tools: bool) -> &'static str {

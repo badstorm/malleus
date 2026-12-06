@@ -108,6 +108,38 @@ impl Chat {
         Ok(Chat { tok, env, template })
     }
 
+    /// The reasoning level to give the template for the one a client asked for. Clients speak one vocabulary
+    /// (`minimal`, `low`, `medium`, `high`, ...) and every template accepts its own subset, raising on the rest:
+    /// Qwen3.8 takes `xhigh`, `medium`, `low`; Qwen4 takes `xhigh`, `high`, `low`, `off`. The request goes to the
+    /// nearest level the template names on the scale below, a tie going to the higher one; a template that names
+    /// none of them gets the request as it came.
+    pub fn effort_level<'s>(&self, requested: &'s str) -> &'s str {
+        const SCALE: [(&str, i32); 9] = [
+            ("off", 0),
+            ("none", 0),
+            ("minimal", 1),
+            ("low", 2),
+            ("medium", 3),
+            ("high", 4),
+            ("xhigh", 5),
+            ("max", 6),
+            ("no_think", 0),
+        ];
+        let named = |l: &str| self.template.contains(&format!("'{l}'")) || self.template.contains(&format!("\"{l}\""));
+        let Some(want) = SCALE.iter().find(|(n, _)| *n == requested).map(|(_, v)| *v) else {
+            return requested;
+        };
+        if named(requested) {
+            return requested;
+        }
+        // `no_think` is Hy4's switch, not a level to land on from another request.
+        let best = SCALE
+            .iter()
+            .filter(|(n, _)| *n != "no_think" && named(n))
+            .min_by_key(|(_, v)| ((v - want).abs(), -v));
+        best.map_or(requested, |(n, _)| n)
+    }
+
     /// The Jinja template as it was loaded. The API serves it to clients that decide what a model supports from it
     /// (a template with `enable_thinking` takes the reasoning flag, an `image_pad` tokenizer takes images).
     pub fn template(&self) -> &str {
@@ -120,7 +152,7 @@ impl Chat {
             ctx["enable_thinking"] = json!(t);
         }
         if let Some(r) = o.reasoning_effort {
-            ctx["reasoning_effort"] = json!(r);
+            ctx["reasoning_effort"] = json!(self.effort_level(r));
         } else if o.enable_thinking == Some(false) && self.template.contains("'no_think'") {
             // A template that switches reasoning off through `reasoning_effort == 'no_think'` (Hy4) ignores
             // `enable_thinking`: the same request has to reach it as that effort.
@@ -354,6 +386,34 @@ mod tests {
         assert_eq!(render(Some(false)), format!("none{NO_THINK_PREFILL}"));
         assert_eq!(render(Some(true)), "0.9");
         assert_eq!(render(None), "0.9");
+    }
+
+    /// A client's reasoning level reaches the template as the nearest level that template accepts, ties going up:
+    /// Qwen3.8's vocabulary maps as the API always mapped it, Qwen4's no longer receives `medium` (which it rejects)
+    /// nor turns `high` into `xhigh`.
+    #[test]
+    fn reasoning_effort_goes_to_the_nearest_level_the_template_names() {
+        let body = br#"{"version":"1.0","model":{"type":"BPE","vocab":{},"merges":[]},"added_tokens":[]}"#;
+        let chat = |t: &str| Chat::from_parts(body, t.to_string()).unwrap();
+        let qwen38 = chat("{%- if e not in ('xhigh', 'medium', 'low') %}{{ raise_exception('x') }}{%- endif %}");
+        let qwen4 = chat("{%- if e not in ('xhigh', 'high', 'low', 'off') %}{{ raise_exception('x') }}{%- endif %}");
+        let plain = chat("{{ messages }}");
+        for (req, q38, q4) in [
+            ("minimal", "low", "low"),
+            ("low", "low", "low"),
+            ("medium", "medium", "high"),
+            ("high", "xhigh", "high"),
+            ("xhigh", "xhigh", "xhigh"),
+            ("max", "xhigh", "xhigh"),
+            ("none", "low", "off"),
+            ("off", "low", "off"),
+        ] {
+            assert_eq!(qwen38.effort_level(req), q38, "qwen3.8 {req}");
+            assert_eq!(qwen4.effort_level(req), q4, "qwen4 {req}");
+            assert_eq!(plain.effort_level(req), req, "no levels {req}");
+        }
+        // A level outside the scale is passed through for the template to judge.
+        assert_eq!(qwen4.effort_level("turbo"), "turbo");
     }
 
     /// The tokens the renderer appends after the template's own text are the ones the next turn does not reproduce,
