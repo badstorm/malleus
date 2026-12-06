@@ -657,6 +657,10 @@ impl Model {
                 Some((o, ij)) => (o.into(), ij.into()),
                 None => (Arg::U64(0), Arg::U64(0)),
             };
+            // mix_down has few rows: the rank + count rows the gate reads (rounded to 16) as one a8 GEMM, its input
+            // quantized with a scale per 128-chunk. MALLEUS_HC_A8=0 keeps the per-row int8 GEMM split over K.
+            let dp = (hcfg.rank + cnt).div_ceil(16) * 16;
+            let a8 = dp <= rp && std::env::var("MALLEUS_HC_A8").map_or(true, |v| v != "0");
             self.k.get("hc_quant_row").launch(
                 (t as u32, 1, 1),
                 (256, 1, 1),
@@ -674,45 +678,86 @@ impl Model {
                     cnt.into(),
                     hd.into(),
                     c.eps.into(),
+                    i32::from(a8).into(),
                 ],
             )?;
-            // mix_down has few rows: split K over 4 slices (partials in hc.hu, summed by hc_gate).
             let (dq, ds) = mls8_of(&h.down)?;
             let (uq, us) = mls8_of(&h.up)?;
-            const SK: usize = 4;
-            self.k.get("gemm_i8_sk").launch(
-                ((rp.div_ceil(128) * t.div_ceil(256)) as u32, SK as u32, 1),
-                (256, 1, 1),
-                0,
-                st,
-                &[
-                    (&hs.hu).into(),
-                    (&sc.xh).into(),
-                    (&sc.xsc).into(),
-                    dq.into(),
-                    ds.into(),
-                    t.into(),
-                    rp.into(),
-                    (sd / SK).into(),
-                    sd.into(),
-                ],
-            )?;
             let inj_arg: Arg = inj_out.map_or(Arg::U64(0), |b| b.into());
-            self.ew(
-                st,
-                "hc_gate",
-                t * rp,
-                &[
-                    (&hs.ha).into(),
-                    inj_arg,
-                    (&hs.hu).into(),
-                    t.into(),
-                    hcfg.rank.into(),
-                    rp.into(),
-                    cnt.into(),
-                    SK.into(),
-                ],
-            )?;
+            if a8 {
+                let (name, bm) = if t <= 64 {
+                    ("gemm_w8a8_m64", 64)
+                } else {
+                    ("gemm_w8a8", 128)
+                };
+                self.k.get(name).launch(
+                    ((dp.div_ceil(128) * t.div_ceil(bm)) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        (&hs.hu).into(),
+                        (&sc.xh).into(),
+                        (&sc.xsc).into(),
+                        dq.into(),
+                        ds.into(),
+                        t.into(),
+                        dp.into(),
+                        sd.into(),
+                        0i32.into(),
+                    ],
+                )?;
+                self.ew(
+                    st,
+                    "hc_gate_w",
+                    t * rp,
+                    &[
+                        (&hs.ha).into(),
+                        inj_arg,
+                        (&hs.hu).into(),
+                        t.into(),
+                        hcfg.rank.into(),
+                        rp.into(),
+                        cnt.into(),
+                        dp.into(),
+                    ],
+                )?;
+            } else {
+                // Otherwise split K over 4 slices (partials in hc.hu, summed by hc_gate).
+                const SK: usize = 4;
+                self.k.get("gemm_i8_sk").launch(
+                    ((rp.div_ceil(128) * t.div_ceil(256)) as u32, SK as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        (&hs.hu).into(),
+                        (&sc.xh).into(),
+                        (&sc.xsc).into(),
+                        dq.into(),
+                        ds.into(),
+                        t.into(),
+                        rp.into(),
+                        (sd / SK).into(),
+                        sd.into(),
+                    ],
+                )?;
+                self.ew(
+                    st,
+                    "hc_gate",
+                    t * rp,
+                    &[
+                        (&hs.ha).into(),
+                        inj_arg,
+                        (&hs.hu).into(),
+                        t.into(),
+                        hcfg.rank.into(),
+                        rp.into(),
+                        cnt.into(),
+                        SK.into(),
+                    ],
+                )?;
+            }
             self.quant_row(st, &sc.xh, &sc.xsc, Act::X(&hs.ha), rp, t)?;
             ensure!(h.up_inter, "hyper-connection up rows not reordered");
             // The stream-major tile reads the stream state coalesced in the mix epilogue (four streams only),
