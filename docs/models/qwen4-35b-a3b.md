@@ -25,8 +25,8 @@ v0.1.9 loads it and gives the same gates as `main`.
 
 | Platform | Runs | Best file | Notes |
 |---|---|---|---|
-| gfx1150 (Radeon 890M) | yes: 615 tok/s prefill at 128K, 25.4-25.9 tok/s serial decode, ~30 served with MTP | `qwen4-35b-a3b-mls4.malleus` | 1 draft (`MALLEUS_SPEC_DRAFTS=1`, in the run profile). Needs ~21 GB + 33 KB a token of GTT: 256K fits a 48 GB GTT, `MALLEUS_CTX=auto` picks 875 520 tokens on a 96 GB GTT. |
-| gfx1151 (Radeon 8060S) | yes: 1813 tok/s prefill at 128K, 942 at 1M; ~46-48 tok/s serial decode, 66-67 served | `qwen4-35b-a3b-mls4.malleus` | `MALLEUS_MOE_W4A4=0` and 2 drafts (both in the run profile). 1M fits a 128 GB machine. An MLS8 variant would fit too and is open (#227). |
+| gfx1150 (Radeon 890M) | yes: 650 tok/s prefill at 128K, 29.5 tok/s serial decode, 38 with one MTP draft | `qwen4-35b-a3b-mls4.malleus` | 1 draft (`MALLEUS_SPEC_DRAFTS=1`, in the run profile). Needs ~21 GB + 33 KB a token of GTT: 256K fits a 48 GB GTT, `MALLEUS_CTX=auto` picks 875 520 tokens on a 96 GB GTT. |
+| gfx1151 (Radeon 8060S) | yes: 1823 tok/s prefill at 128K, 958 at 1M; 58-63 tok/s serial decode, 92-95 with MTP | `qwen4-35b-a3b-mls4.malleus` | `MALLEUS_MOE_W4A4=0` and 2 drafts (both in the run profile). 1M fits a 128 GB machine. An MLS8 variant would fit too and is open (#227). |
 | CPU | no | — | Malleus has no CPU path for this family. |
 
 ## Quality (gfx1150)
@@ -39,12 +39,15 @@ v0.1.9 loads it and gives the same gates as `main`.
 | `golden` last-token top-1 | 14/20 | 15/20 | — | **15/20** |
 | `golden` all-position argmax | 79.96 % | 81.73 % | — | **753/903 (83.39 %)** |
 | `golden` worst KL | 9.36 | 7.05 | — | **1.06** |
-| `golden --decode` | 78.96 %, KL 8.22 | 82.83 %, KL 5.29 | 79.96 %, KL 3.04 | **744/903 (82.39 %), KL 2.12** |
+| `golden --decode` | 78.96 %, KL 8.22 | 82.83 %, KL 5.29 | 79.96 %, KL 3.04 | **744/903 (82.39 %), KL 2.63** |
 | `spec-exact` | identical | identical | identical | **identical** |
 
-On gfx1151 the gates need **`MALLEUS_MOE_W4A4=0`**: on the RTN file the int4-activation expert prefill, that
-machine's default, gave 15/20 and 74.86 % for +6 % of prefill (2125 against 2001 tok/s at 8K, 1914 against 1813 at
-128K, interleaved). The published file is still to be gated on gfx1151.
+The decode column is `main` after #273 (2026-12-06): the three-kernel MLS4 mixers sum in a new order, so the worst
+single-position KL moved from 2.12 to 2.63 with the same argmax.
+
+On gfx1151 the gates need **`MALLEUS_MOE_W4A4=0`** (in the run profile): on the RTN file the int4-activation expert
+prefill, that machine's default, gave 15/20 and 74.86 % for +6 % of prefill. With the profile the published file gives
+the same gates on gfx1151 as on gfx1150: 753/903, `--decode` 744/903, `spec-exact` identical.
 
 The 4 bits cost more here than on the other 35B-A3B: streaming the engine's state into each bf16 layer gives a local
 block error of 7-28 %, with no outlier layer. Keeping every attention projection at 8 bits leaves the argmax at
@@ -53,28 +56,25 @@ from 9.36 to 1.06; the 8-bit variants (#227) are the open lever.
 
 ## Speed
 
-`malleus bench --prompt 512 --decode 16 --chunk 8192 --depth N` (pp8192 / tg16 at that depth, fill time), gfx1150 with
-the indexer defaults of #225, gfx1151 with `MALLEUS_MOE_W4A4=0`. Measured on the RTN file: the published one has the
-same prefill and a faster decode (mixers at 4 bits, 25.4-25.9 against 22.9-23.5 tok/s serial on gfx1150, same
-commit).
+`malleus bench --prompt 512 --decode 16 --chunk 8192 --depth N` (pp8192 / tg16 at that depth, fill time) on the
+published file, `main` 2f3a2f2 (2026-12-06, after #269, #271, #273), each machine with its run profile.
 
-**As the context grows**: on gfx1151 the decode keeps **95 %** of its 8K speed at 1M (43.1 against 45.2 tok/s) and
-the prefill **47 %** (942 against 2001); on gfx1150 neither drops up to 128K (565 → 615 tok/s prefill, 23.6 → 23.4 decode:
-the sparse indexer selection makes the deep prefill cheaper than the short one). Recall: 6/6 at 253K on gfx1150, 4/4 at 1M on gfx1151.
+**As the context grows**: on gfx1151 the decode keeps **95 %** of its 8K speed at 1M (55.0 against 58.1 tok/s) and
+the prefill **48 %** (958 against 1975); on gfx1150 the decode keeps 98 % at 128K (28.0 against 28.5) and the prefill
+grows (583 → 650 tok/s: the sparse indexer selection makes the deep prefill cheaper than the short one). Recall: 6/6
+at 253K on gfx1150, 4/4 at 1M on gfx1151.
 
 | depth | gfx1150 pp / tg, fill | gfx1151 pp / tg, fill |
 |---|---|---|
-| 8K | 565 / 23.6 tok/s | 2001 / 45.2 tok/s |
-| 128K | 615 / 23.4 tok/s, 232 s | 1813 / 45.9 tok/s, 74 s |
-| 256K | ~600 tok/s (needle), 422 s | 1714 / 45.0 tok/s, 145 s |
-| 512K | — | 1294 / 44.5 tok/s, 340 s |
-| 1M | not measured (needs a 96 GB GTT) | **942 / 43.1 tok/s, 828 s** |
+| 8K | 583 / 28.5 tok/s | 1975 / 58.1 tok/s |
+| 128K | 650 / 28.0 tok/s, 222 s | 1823 / 59.5 tok/s, 74 s |
+| 256K | not measured | 1633 / 58.4 tok/s, 151 s |
+| 512K | — | 1320 / 57.2 tok/s, 331 s |
+| 1M | not measured (needs a 96 GB GTT) | **958 / 55.0 tok/s, 811 s** |
 
-The serial decode is 22.8-23.3 tok/s on gfx1150 and 48.1 on gfx1151. The MTP head is what goes past it: on gfx1151
-`malleus run --spec N` gives 70.8 / 78.2 / **80.1** tok/s on a code prompt (N = 1/2/3) and 59.9 / 60.0 / 61.6 on
-prose; served, the best is **2 drafts, 65.8-67 tok/s** (`MALLEUS_SPEC_DRAFTS`). On gfx1150 the best is 1 draft,
-30.5 against 23.2 serial on code. The first file's MTP was measured at 46 % of drafts accepted. A verify of 1-3 drafts costs 52.7-76.0 ms plus
-4.7-8.9 ms of drafting on gfx1150 (the serial step is 43 ms), and 24.0-29.5 + 2.1-3.8 ms on gfx1151 (serial 20.7 ms).
+`malleus run --spec N` on a code prompt (160 tokens), same build: gfx1151 62.7 / 83.7 / 91.7 / **95.4** tok/s for
+N = 0/1/2/3, gfx1150 29.5 / **38.2** / 37.3 for N = 0/1/2. The run profile serves 2 drafts on gfx1151 and 1 on
+gfx1150 (`MALLEUS_SPEC_DRAFTS`); prose accepts fewer drafts than code.
 
 ## Context and memory
 
@@ -88,9 +88,12 @@ on gfx1151 at 543K and 1 028 200 tokens (Italian; the three 1M requests take 793
   DeltaNet 7.5 %, indexer 2.3 %, 12.7 % idle. The 4-stream residual is f32 `[T, 8192]`, read and written several
   times per layer; the stream-major mix tile (#243) took `gemm_i8_hcmix` from 16.0 to 7.6 ms a launch (+3.2 % on
   gfx1151, +5-13 % on gfx1150).
-- Decode (gfx1150): the two hyper-connection mixers are 12 ms of a 44.6 ms step (27 %), the dense GEMVs 16 ms, the
-  MoE 9.4 ms. The 4-bit step reads ~1.6 GB, so on gfx1151 (231 GB/s) it runs at a third of the bandwidth.
+- Decode (gfx1151, `MALLEUS_KTIME`, after #273), as a share of the kernels' time: dense GEMVs ~43 %, routed MoE
+  ~28 %, the hyper-connection mixers ~16 % (three kernels each, #272; they were five and ~30 %); launch gaps add ~11 %
+  on top. The 4-bit step reads ~1.6 GB: at 62 tok/s that is ~100 GB/s, under half of the 231 GB/s the machine
+  measures.
 
 Open: [decode and prefill efficiency on gfx115x #259](https://github.com/duckpage/malleus/issues/259), [MLS8 variant
 #227](https://github.com/duckpage/malleus/issues/227), [`--int8-attn` names #231](https://github.com/duckpage/malleus/issues/231).
-Done: prefill on gfx1150 (#232), GPTQ and the mixers at MLS4 (#226).
+Done: prefill on gfx1150 (#232), GPTQ and the mixers at MLS4 (#226), decode GEMVs and mixers on gfx115x (#268, #270,
+#272).
