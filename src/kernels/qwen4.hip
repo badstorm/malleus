@@ -55,6 +55,16 @@ extern "C" __global__ void hc_gate(float* a, float* inj, const float* d, int T, 
     if (inj && j >= R && j < R + C) inj[t * C + j - R] = 2.f * sigmoidf(v);
 }
 
+// hc_gate on a down output of DP <= RP columns, unsplit (one a8 GEMM): d [T, DP], columns past DP are zero.
+extern "C" __global__ void hc_gate_w(float* a, float* inj, const float* d, int T, int R, int RP, int C, int DP) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * RP) return;
+    const int t = i / RP, j = i % RP;
+    const float v = j < DP ? d[(size_t)t * DP + j] / (float)C : 0.f;
+    a[i] = j < R ? silu(v) : 0.f;
+    if (inj && j >= R && j < R + C) inj[t * C + j - R] = 2.f * sigmoidf(v);
+}
+
 // mixed[t, j] = mean_s sigmoid(u[t, s, j]) * xn[t, s, j]; u columns are j * C + s when `inter` (reordered mix_up).
 extern "C" __global__ void hc_mix(float* mixed, const float* u, const float* xn, int T, int C, int H, int inter) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -996,10 +1006,11 @@ typedef float hq_f4 __attribute__((ext_vector_type(4)));
 
 // One 256-thread block per token row of the streams x [T, C * H] (C * H <= 8 * 128 * 10): with o, first
 // x += o * inj (written back); then per-stream RMSNorm (1 + w), the randomized Hadamard of every 128-chunk and int8
-// quantization with one scale per row (q [T, C * H], xs [T]), as rot_quant_row; inv [T, C] keeps 1 / rms.
+// quantization with one scale per row (q [T, C * H], xs [T]), as rot_quant_row; inv [T, C] keeps 1 / rms. With pg,
+// one scale per 128-chunk instead (xs [T, C * H / 128], the layout of the a8 GEMMs).
 extern "C" __global__ void __launch_bounds__(256) hc_quant_row(int8_t* q, float* xs, float* inv, float* x,
                                                               const float* o, const float* inj, const bf16_t* w,
-                                                              const int8_t* signs, int C, int H, float eps) {
+                                                              const int8_t* signs, int C, int H, float eps, int pg) {
     constexpr int CPW = 10;
     __shared__ float red[8][4], red2[8];
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -1071,6 +1082,25 @@ extern "C" __global__ void __launch_bounds__(256) hc_quant_row(int8_t* q, float*
             v[i] = (hq_f4){a[0], a[1], a[2], a[3]};
             m = fmaxf(m, fmaxf(fmaxf(fabsf(a[0]), fabsf(a[1])), fmaxf(fabsf(a[2]), fabsf(a[3]))));
         }
+    }
+    if (pg) {
+        // A chunk is one wave: its scale is the wave's max over it.
+#pragma unroll
+        for (int i = 0; i < CPW; ++i) {
+            const int c = wave + 8 * i;
+            if (c >= G) break;
+            float mc = fmaxf(fmaxf(fabsf(v[i][0]), fabsf(v[i][1])), fmaxf(fabsf(v[i][2]), fabsf(v[i][3])));
+            for (int k = 16; k > 0; k >>= 1) mc = fmaxf(mc, __shfl_xor(mc, k, 32));
+            const float sc = mc > 0.f ? mc / 127.f : 1.f, isc = 1.f / sc;
+            char4 o4;
+            o4.x = (int8_t)__float2int_rn(v[i][0] * isc);
+            o4.y = (int8_t)__float2int_rn(v[i][1] * isc);
+            o4.z = (int8_t)__float2int_rn(v[i][2] * isc);
+            o4.w = (int8_t)__float2int_rn(v[i][3] * isc);
+            *(char4*)(q + row + c * 128 + 4 * lane) = o4;
+            if (lane == 0) xs[(size_t)blockIdx.x * G + c] = sc;
+        }
+        return;
     }
     for (int k = 16; k > 0; k >>= 1) m = fmaxf(m, __shfl_xor(m, k, 32));
     if (lane == 0) red2[wave] = m;

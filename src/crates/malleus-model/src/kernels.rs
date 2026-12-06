@@ -111,6 +111,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "hc_norm",
             "hc_inject_norm",
             "hc_gate",
+            "hc_gate_w",
             "hc_mix",
             "hc_inject",
             "hc_expand",
