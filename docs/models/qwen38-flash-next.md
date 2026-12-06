@@ -27,6 +27,10 @@ live figure has run above the estimate before (#8), so 8192 is the ceiling.
 | 262K | 1390 tok/s | 41-65 tok/s |
 | **512K** | **1258 tok/s** | 46-63 tok/s |
 | fresh context / 32K | — | 62.1 / 58.7 tok/s |
+| serial (`bench`, no MTP), 8K / 128K | 1601 / 1479 tok/s | 36.8 / 37.1 tok/s |
+
+The serial row is `malleus bench --prompt 512 --decode 32 --chunk 8192 --depth 8192,131072` on `main` 2f3a2f2
+(2026-12-06, after the MLS4 mixer kernels of #272: 35.3 → 37.0 tok/s at 8K); the other rows are served, with MTP.
 
 ## Retrieval and gates
 
