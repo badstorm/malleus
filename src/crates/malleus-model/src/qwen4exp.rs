@@ -117,6 +117,9 @@ pub(crate) struct NgramTable {
     sizes: Vec<i64>,
     offsets: Vec<i64>,
     cfg: PleConfig,
+    /// Prefill embeds done so far: a `warm` waits for the next one, so the rows it asks for do not compete on the
+    /// drive with the lookup of the piece that is running.
+    embeds: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
 }
 
 impl NgramTable {
@@ -197,6 +200,7 @@ impl NgramTable {
             sizes: i64s("ngram_heads_vocab_sizes", cfg.heads())?,
             offsets: i64s("ngram_heads_offsets", cfg.heads())?,
             cfg: cfg.clone(),
+            embeds: Default::default(),
         };
         ensure!(
             t.sizes
@@ -249,6 +253,32 @@ impl NgramTable {
         }
     }
 
+    /// Starts reading the rows of a prompt piece that a later forward will embed, in a background thread: the
+    /// kernel reads them while the GPU runs the current piece, and `embed` then finds them in the page cache. Cold,
+    /// a piece of 8192 tokens otherwise waits ~200 ms on the drive with the GPU idle at the PLE layer.
+    pub(crate) fn warm(&self, ctx: &[u32], tokens: &[u32]) {
+        let rb = self.dim + 4;
+        let ids = self.row_ids(ctx, tokens);
+        let file = self.file.clone();
+        let embeds = self.embeds.clone();
+        let seen = *embeds.0.lock().unwrap_or_else(|e| e.into_inner());
+        let spawned = std::thread::Builder::new().name("ngram-warm".into()).spawn(move || {
+            // Start once the running piece has its own rows (its PLE layer comes early in the step), or after a
+            // while in any case: a hint must not wait on a forward that failed.
+            let (lock, cv) = &*embeds;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let wait = std::time::Duration::from_secs(2);
+            drop(cv.wait_timeout_while(guard, wait, |n| *n == seen));
+            for id in ids {
+                if let Some((f, offset, len)) = file.range(id * rb, rb) {
+                    malleus_hip::file_hint::will_need(f, offset, len);
+                }
+            }
+        });
+        // Only a hint: without the thread the forward reads the rows itself.
+        drop(spawned);
+    }
+
     /// Dequantized embeddings [tokens, heads * dim] (f32).
     pub(crate) fn embed(&self, ctx: &[u32], tokens: &[u32]) -> Result<Vec<f32>> {
         use rayon::prelude::*;
@@ -288,6 +318,9 @@ impl NgramTable {
                     },
                 )
         })?;
+        let (lock, cv) = &*self.embeds;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        cv.notify_all();
         Ok(out)
     }
 }

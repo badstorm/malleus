@@ -2010,6 +2010,20 @@ impl Model {
         self.forward_mm(sess, tokens, positions, n_logits, &[])
     }
 
+    /// A chunked prefill calls this before the forward of `piece`, with `next` the piece that follows it: the n-gram
+    /// rows `next` will look up are read in the background while `piece` runs. No effect without an n-gram table.
+    pub fn prefetch_next_piece(&self, sess: &Session, piece: &[u32], next: &[u32]) {
+        let Some(ng) = &self.ngram else { return };
+        if next.is_empty() {
+            return;
+        }
+        // The context `next` will see: the tail of the session's context followed by `piece`, as `forward` keeps it.
+        let keep = sess.ngram_ctx.len();
+        let mut ctx = sess.ngram_ctx.clone();
+        ctx.extend_from_slice(piece);
+        ng.warm(&ctx[ctx.len() - keep..], next);
+    }
+
     /// Like `forward`, with rows `[start, start + n)` of the input embeddings replaced by `buf` ([n, hidden] f32).
     pub fn forward_mm(
         &self,

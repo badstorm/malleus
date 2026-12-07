@@ -1253,6 +1253,10 @@ impl Worker {
                     .collect();
                 model.forward_mm(sess, &act.req.prompt[start..start + len], pos, 1, &ins)?
             } else {
+                if let Some(&(ns, nl)) = act.pieces.get(act.piece + 1) {
+                    let p = &act.req.prompt;
+                    model.prefetch_next_piece(sess, &p[start..start + len], &p[ns..ns + nl]);
+                }
                 model.forward(sess, &act.req.prompt[start..start + len], None, 1)?
             };
             let key = act.key.as_deref().unwrap_or(&act.req.prompt);
