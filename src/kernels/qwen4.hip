@@ -366,7 +366,9 @@ extern "C" __global__ void __launch_bounds__(256) idx_score(float* scores, const
 // keys are read once per 16 query rows instead of once per 4, and q is loaded once per block. 1024 threads map to
 // (query, key) pairs, each one accumulates the four heads of one score over the same (c, e) order as `idx_score`,
 // so the scores are bit-identical. The host picks `kt` key tiles per block: large in prefill (reuse q), 1 in
-// decode (parallelism over keys).
+// decode (parallelism over keys). With a selection group of G rows only the representative (the last row of each
+// group) is scored, so the tile holds 16 representatives, rows qbase + G * i + G - 1: a tile of 16 consecutive rows
+// left 15/16 of the threads idle at G = 16 and 3/4 at G = 4.
 constexpr int IDX_Q = 16;
 constexpr int IDX_KB = 64;
 extern "C" __global__ void __launch_bounds__(1024) idx_score_tile(float* scores, const float* qi, const _Float16* kb,
@@ -377,13 +379,13 @@ extern "C" __global__ void __launch_bounds__(1024) idx_score_tile(float* scores,
     __shared__ int nb[IDX_Q];
     __shared__ int ncmax;
     const int len = *lenp, D = 128;
-    const int tid = threadIdx.x, qbase = blockIdx.y * IDX_Q;
+    const int tid = threadIdx.x, qbase = blockIdx.y * IDX_Q * G + G - 1;
     for (int i = tid; i < IDX_Q * 4 * D; i += 1024) {
-        const int q = i / (4 * D), r = i % (4 * D);
-        qs[i] = qbase + q < nq ? qi[(size_t)(q0 + qbase + q) * 4 * D + r] : 0.f;
+        const int q = qbase + G * (i / (4 * D)), r = i % (4 * D);
+        qs[i] = q < nq ? qi[(size_t)(q0 + q) * 4 * D + r] : 0.f;
     }
     if (tid < IDX_Q) {
-        const int q = qbase + tid;
+        const int q = qbase + G * tid;
         nb[tid] = q < nq ? (len + q0 + q + 1) / R : 0;
     }
     __syncthreads();
@@ -410,7 +412,7 @@ extern "C" __global__ void __launch_bounds__(1024) idx_score_tile(float* scores,
         kd[3] = raw.w;
         __syncthreads();
         const int key = b0 + b_local;
-        if (key < ncb && (q_local + 1) % G == 0) {
+        if (key < ncb) {
             const _Float16* kr = ks[b_local];
             const float* qr = qs + q_local * 4 * D;
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
@@ -426,7 +428,7 @@ extern "C" __global__ void __launch_bounds__(1024) idx_score_tile(float* scores,
             float sum = 0.f;
 #pragma unroll
             for (int h = 0; h < 4; ++h) sum += fmaxf(acc[h], 0.f);
-            scores[(size_t)(qbase + q_local) * ld + key] = sum * rsqrtf((float)D);
+            scores[(size_t)(qbase + G * q_local) * ld + key] = sum * rsqrtf((float)D);
         }
         __syncthreads();
     }

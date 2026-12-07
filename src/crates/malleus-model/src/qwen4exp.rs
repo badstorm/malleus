@@ -1213,7 +1213,7 @@ impl Model {
                             .filter(|&v| v > 0)
                             .unwrap_or(if nq >= 64 { 8 } else { 1 });
                         self.k.get("idx_score_tile").launch(
-                            (maxb.div_ceil(64 * kt) as u32, nq.div_ceil(16) as u32, 1),
+                            (maxb.div_ceil(64 * kt) as u32, nq.div_ceil(16 * group) as u32, 1),
                             (1024, 1, 1),
                             0,
                             st,
