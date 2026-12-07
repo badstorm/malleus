@@ -453,9 +453,202 @@ __device__ __forceinline__ void gemm_a8_impl(float* out, const int8_t* xq, const
         gemm_a8_impl<BM, WT, W4>(out, xq, xsc, q, sc, T, N, K, accumulate);                                       \
     }
 
-GEMM_A8(gemm_w4a8, 128, 2, true)
+// The 128 x 128 tile of gemm_a8_impl with K staged through LDS in two 64-wide double-buffered slices per 128-wide
+// group: one barrier per slice instead of two per group, and the loads of the next slice in flight during the
+// WMMAs of this one (gemm_a8_impl holds one group in LDS and waits on it, and a 128-wide group per stage does not
+// fit twice in the LDS of one block). The group scales travel with the slice that opens the group, in a pair of
+// buffers indexed by group parity. Same per-group int32 sums and the same fold into fp32 as gemm_a8_impl and
+// moe_a4_impl: bit-identical output. MLS4 weights, 8 waves as 4 x 2, each 32 tokens x 64 rows.
+// x0 / xs0: row 0 of the tile and its K / 128 scales, T rows valid (later ones repeat the last); q / ws: the weight
+// nibbles [rows, K / 2] and fp16 scales [rows, K / 128]; wrow maps a tile column (n0 + c, < N) to its weight row.
+constexpr int A8DB_BM = 128, A8DB_BN = 128;
+template <class WRow>
+__device__ __forceinline__ void a8db_loop(float8 (&accf)[2][4], const int8_t* x0, const float* xs0, int T,
+                                          const uint8_t* q, const __half* ws, int n0, int N, int K, WRow wrow) {
+    constexpr int BM = A8DB_BM, BNT = A8DB_BN, BK2 = 64, STR = BK2 + 16, WT = 32, WN = 64, FA = WT / 16, FB = WN / 16;
+    // One slice: A is 128 rows x 64 int8 (two 16-byte chunks a thread), W 128 rows x 32 bytes of nibbles (one chunk
+    // a thread, widened to two at the store).
+    __shared__ __attribute__((aligned(16))) int8_t sm[2][BM + BNT][STR];
+    __shared__ float xgs[2][BM];
+    __shared__ float gsc[2][BNT];
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int wt = (wave / 2) * WT, wn = BM + (wave % 2) * WN;
+    const int G = K / 128, S = 2 * G;
+    // A chunks: rows tid / 4 and 64 + tid / 4, 16 bytes at column (tid % 4) * 16.
+    const int ar = tid / 4, ac = (tid % 4) * 16;
+    const int4v_t* xa0 = (const int4v_t*)(x0 + (size_t)min(ar, T - 1) * K + ac);
+    const int4v_t* xa1 = (const int4v_t*)(x0 + (size_t)min(64 + ar, T - 1) * K + ac);
+    // W chunk: row tid / 2, 16 bytes of nibbles (32 weights) at column (tid % 2) * 32.
+    const int wr = tid / 2, wc = (tid % 2) * 32;
+    const int4v_t* wa = (const int4v_t*)(q + (size_t)wrow(min(n0 + wr, N - 1)) * (K / 2) + (tid % 2) * 16);
+    // Group scales: thread tid < 128 loads the activation scale of row tid, thread tid >= 128 the weight scale of
+    // row tid - 128.
+    const int sr = tid % 128;
+    const float* xsp = xs0 + (size_t)min(sr, T - 1) * G;
+    const __half* wsp = ws + (size_t)wrow(min(n0 + sr, N - 1)) * G;
+    struct Slice {
+        int4v_t a[2], w;
+        float s;
+    };
+    auto load = [&](Slice& v, int st) {
+        st = min(st, S - 1);
+        v.a[0] = xa0[st * (BK2 / 16)];
+        v.a[1] = xa1[st * (BK2 / 16)];
+        v.w = wa[st * (BK2 / 32)];
+        if (st % 2 == 0) v.s = tid < 128 ? xsp[st / 2] : __half2float(wsp[st / 2]);
+    };
+    auto store = [&](int buf, const Slice& v, int st) {
+        *(int4v_t*)&sm[buf][ar][ac] = v.a[0];
+        *(int4v_t*)&sm[buf][64 + ar][ac] = v.a[1];
+        uint32_t o[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) nib_to_s8((uint32_t)v.w[i], o[2 * i], o[2 * i + 1]);
+        *(int4v_t*)&sm[buf][BM + wr][wc] = (int4v_t){(int)o[0], (int)o[1], (int)o[2], (int)o[3]};
+        *(int4v_t*)&sm[buf][BM + wr][wc + 16] = (int4v_t){(int)o[4], (int)o[5], (int)o[6], (int)o[7]};
+        if (st % 2 == 0 && st < S) {
+            if (tid < 128)
+                xgs[(st / 2) & 1][sr] = v.s;
+            else
+                gsc[(st / 2) & 1][sr] = v.s;
+        }
+    };
+    int8v_t acci[FA][FB];
+#pragma unroll
+    for (int a = 0; a < FA; ++a)
+#pragma unroll
+        for (int b = 0; b < FB; ++b) accf[a][b] = (float8){0, 0, 0, 0, 0, 0, 0, 0};
+    auto compute = [&](int buf) {
+#pragma unroll
+        for (int kk = 0; kk < BK2; kk += 16) {
+            int4v_t af[FA], bf[FB];
+#pragma unroll
+            for (int a = 0; a < FA; ++a) af[a] = *(const int4v_t*)&sm[buf][wt + a * 16 + lane % 16][kk];
+#pragma unroll
+            for (int b = 0; b < FB; ++b) bf[b] = *(const int4v_t*)&sm[buf][wn + b * 16 + lane % 16][kk];
+#pragma unroll
+            for (int a = 0; a < FA; ++a)
+#pragma unroll
+                for (int b = 0; b < FB; ++b)
+                    acci[a][b] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, af[a], true, bf[b], acci[a][b], false);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    };
+    Slice v0, v1;
+    load(v0, 0);
+    store(0, v0, 0);
+    load(v0, 1);
+    __syncthreads();
+    for (int s = 0; s < S; s += 2) {
+        const int gp = (s / 2) & 1;
+#pragma unroll
+        for (int a = 0; a < FA; ++a)
+#pragma unroll
+            for (int b = 0; b < FB; ++b) acci[a][b] = (int8v_t){0, 0, 0, 0, 0, 0, 0, 0};
+        load(v1, s + 2);
+        compute(0);
+        store(1, v0, s + 1);
+        __syncthreads();
+        load(v0, s + 3);
+        compute(1);
+        store(0, v1, s + 2);
+        // Fold the group into fp32 with its scales (buffer gp; the store above wrote the next group's into 1 - gp).
+        float rs[FA][8];
+#pragma unroll
+        for (int a = 0; a < FA; ++a)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) rs[a][i] = xgs[gp][wt + a * 16 + 2 * i + lane / 16];
+#pragma unroll
+        for (int b = 0; b < FB; ++b) {
+            const float sw = gsc[gp][wn - BM + b * 16 + lane % 16];
+#pragma unroll
+            for (int a = 0; a < FA; ++a)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) accf[a][b][i] += (float)acci[a][b][i] * (sw * rs[a][i]);
+        }
+        __syncthreads();
+    }
+}
+
+// Where a lane's accumulators land: fragment (a, b) element i is tile row a8db_row(a, i), tile column a8db_col(b).
+__device__ __forceinline__ int a8db_row(int a, int i) {
+    return (threadIdx.x / 64) * 32 + a * 16 + 2 * i + (threadIdx.x % 32) / 16;
+}
+__device__ __forceinline__ int a8db_col(int b) { return ((threadIdx.x / 32) % 2) * 64 + b * 16 + threadIdx.x % 16; }
+
+__device__ __forceinline__ void gemm_a8db_impl(float* out, const int8_t* xq, const float* xsc, const uint8_t* q,
+                                               const void* sc, int T, int N, int K, int accumulate) {
+    const int nn_tiles = (N + A8DB_BN - 1) / A8DB_BN;
+    const int t0 = (blockIdx.x / nn_tiles) * A8DB_BM, n0 = (blockIdx.x % nn_tiles) * A8DB_BN;
+    float8 accf[2][4];
+    a8db_loop(accf, xq + (size_t)t0 * K, xsc + (size_t)t0 * (K / 128), T - t0, q, (const __half*)sc, n0, N, K,
+              [](int v) { return v; });
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tt = t0 + a8db_row(a, i), nn = n0 + a8db_col(b);
+                if (tt < T && nn < N) {
+                    float* o = out + (size_t)tt * N + nn;
+                    *o = accumulate ? *o + accf[a][b][i] : accf[a][b][i];
+                }
+            }
+}
+
+// moe_a4_impl's 128-row int8 tiles on the same double-buffered loop (there one 128-wide group per stage left room
+// for a single stage only).
+template <bool GLU, bool YB>
+__device__ __forceinline__ void moe_a8db_impl(float* out, const int8_t* xq, const float* xsc, const uint8_t* q,
+                                              const __half* sc, const int* offs, const int2* tiles, const int* ntiles,
+                                              int N, int K) {
+    const int nn_tiles = (N + A8DB_BN - 1) / A8DB_BN, tile = blockIdx.x / nn_tiles;
+    if (tile >= *ntiles) return;
+    const int n0 = (blockIdx.x % nn_tiles) * A8DB_BN;
+    const int2 td = tiles[tile];
+    const int e = td.x, r0 = offs[e] + td.y, T = min(A8DB_BM, offs[e + 1] - r0);
+    const int G = K / 128, I = N / 2;
+    float8 accf[2][4];
+    a8db_loop(accf, xq + (size_t)r0 * K, xsc + (size_t)r0 * G, T, q + (size_t)e * N * (K / 2),
+              sc + (size_t)e * N * G, n0, N, K,
+              [I](int v) { return GLU ? (v >> 5) * 16 + (v & 15) + ((v >> 4) & 1) * I : v; });
+    if constexpr (GLU) {
+#pragma unroll
+        for (int b = 0; b < 4; b += 2) {
+            const int col = (n0 + a8db_col(b) - threadIdx.x % 16) / 2 + threadIdx.x % 16;
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int tt = a8db_row(a, i);
+                    if (tt < T && col < I) {
+                        const float gv = accf[a][b][i], uv = accf[a][b + 1][i];
+                        out[(size_t)(r0 + tt) * I + col] = gv / (1.f + __expf(-gv)) * uv;
+                    }
+                }
+        }
+        return;
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tt = a8db_row(a, i), nn = n0 + a8db_col(b);
+                if (tt < T && nn < N) YRow<YB>::store(out, (size_t)(r0 + tt) * N + nn, accf[a][b][i], 0);
+            }
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemm_w4a8(float* out, const int8_t* xq, const float* xsc,
+                                                           const uint8_t* q, const void* sc, int T, int N, int K,
+                                                           int accumulate) {
+    gemm_a8db_impl(out, xq, xsc, q, sc, T, N, K, accumulate);
+}
 GEMM_A8(gemm_w4a8_m64, 64, 2, true)
 GEMM_A8(gemm_w4a8_m32, 32, 1, true)
+// The hyper-connection down (N = 272, K = 8192) stays on the single-buffered tile: there the double-buffered one
+// measured 8 % slower (2.74 -> 2.96 ms at T = 8192), the activation stream and not the pipeline being its limit.
 GEMM_A8(gemm_w8a8, 128, 2, false)
 GEMM_A8(gemm_w8a8_m64, 64, 2, false)
 GEMM_A8(gemm_w8a8_m32, 32, 1, false)
@@ -496,8 +689,9 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
     using VT = std::conditional_t<A4, uint2, uint4>;
     constexpr int VS = (int)sizeof(VT), XV = XBA / VS, XGS = AB / VS, WVN = WGB / VS, WGS = (2 * WGB) / VS;
     // Two LDS stages: group g + 1 writes into the other stage while the waves are still multiplying g, so one
-    // barrier per group instead of two and the global loads overlap the WMMA. `gemm_a8_impl` already works this way
-    // (85 % of the int8 ceiling); without it, the grouped MoE sat at 15 % of the int4 one.
+    // barrier per group instead of two and the global loads overlap the WMMA; without it, the grouped MoE sat at
+    // 15 % of the int4 ceiling. Only the 64- and 32-row tiles fit two stages: the 128-row int8 gate/up tiles use
+    // a8db_loop, which stages 64-wide slices instead.
     constexpr int NBUF = (2 * (BM + BN) * STR + 8 * (BM + BN)) <= 40 * 1024 ? 2 : 1;
     __shared__ __attribute__((aligned(16))) int8_t xs[NBUF][BM][STR];
     __shared__ __attribute__((aligned(16))) int8_t ws[NBUF][BN][STR];
@@ -677,7 +871,16 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
 // Waves per SIMD the register allocation targets: 8 lets two blocks per CU keep weight loads in flight.
 MOE_A4(moe_w4a8_glu, 64, 2, true, 8, false, false)
 MOE_A4(moe_w4a8, 64, 2, false, MOE_WPE_DN, false, false)
-MOE_A4(moe_w4a8_glu_m128, 128, 4, true, 8, false, false)
+// The 128-row int8 gate/up tiles run on the double-buffered loop (moe_a8db_impl), same arithmetic: -11 % on
+// Qwen4-35B-A3B at pp8192. The down GEMMs (K = the expert width, a few groups) stay single-buffered: there the
+// prologue of the pipeline is most of the loop and the double-buffered tile measured no faster.
+#define MOE_A8DB(NAME, GLU, YB)                                                                                   \
+    extern "C" __global__ void __launch_bounds__(256)                                                             \
+        NAME(float* out, const int8_t* xq, const float* xsc, const uint8_t* q, const __half* sc, const int* offs,  \
+             const int2* tiles, const int* ntiles, int N, int K) {                                                \
+        moe_a8db_impl<GLU, YB>(out, xq, xsc, q, sc, offs, tiles, ntiles, N, K);                                   \
+    }
+MOE_A8DB(moe_w4a8_glu_m128, true, false)
 MOE_A4(moe_w4a8_m128, 128, 4, false, 8, false, false)
 MOE_A4(moe_w4a8_glu_m32, 32, 2, true, 8, false, false)
 MOE_A4(moe_w4a8_m32, 32, 2, false, 8, false, false)
