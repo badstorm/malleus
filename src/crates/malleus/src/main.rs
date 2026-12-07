@@ -591,7 +591,8 @@ fn plan_usage(
     let per_slot = (ctx / sessions).max(1);
     malleus_model::memplan::Usage {
         weights,
-        session: malleus_model::memplan::session_bytes(cfg, per_slot, mtp),
+        // Without a single known GPU the plan keeps the V row copy: the larger of the two sessions.
+        session: malleus_model::memplan::session_bytes(cfg, per_slot, mtp, gpu_arch().as_deref().unwrap_or("")),
         sessions,
         reserve: malleus_model::memplan::reserve_bytes(
             cfg,

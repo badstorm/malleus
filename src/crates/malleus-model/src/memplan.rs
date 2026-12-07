@@ -388,7 +388,7 @@ fn uploaded(name: &str, prefill_int8: bool) -> bool {
 /// pooled keys), the conv and recurrent state of the linear layers, the PLE conv state, and the MTP row.
 ///
 /// This mirrors `Model::new_session`: if that allocation changes, this has to change with it.
-pub fn session_bytes(cfg: &Config, ctx: usize, mtp: bool) -> u64 {
+pub fn session_bytes(cfg: &Config, ctx: usize, mtp: bool, arch: &str) -> u64 {
     if cfg.inkling2.is_some() {
         // The loop's passes are 48 KV slots, the sliding ones a ring: `crate::inkling2::session_bytes` prices the
         // same `slot_shape` the allocator asks for, so this is the state and not an estimate of it.
@@ -403,8 +403,12 @@ pub fn session_bytes(cfg: &Config, ctx: usize, mtp: bool) -> u64 {
         return crate::deepseek::session_bytes(cfg, ctx);
     }
     let kv = (kv_ctx(ctx) * cfg.n_kv * cfg.head_dim * 2 + 64) as u64;
-    // With the indexer the V buffer also holds V row-major after V^T.
-    let v = if cfg.indexer.is_some() { 2 * kv } else { kv };
+    // The V buffer also holds V row-major after V^T when an older gather kernel reads it.
+    let v = if crate::qwen35::keeps_v_rows(cfg, arch) {
+        2 * kv
+    } else {
+        kv
+    };
     let mut t = 0u64;
     for kind in &cfg.kind {
         t += match kind {

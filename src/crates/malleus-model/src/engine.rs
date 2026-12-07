@@ -821,8 +821,12 @@ impl Model {
             s.ple_snap = Some(DeviceBuffer::alloc((p.conv_state() + GEMV_MAX_T) * c.stream_dim() * 4)?);
         }
         let kv_bytes = kv_ctx(max_ctx) * c.n_kv * c.head_dim * 2 + 64;
-        // With the indexer, the V buffer also holds V row-major after V^T (gathered by the sparse attention).
-        let v_bytes = if c.indexer.is_some() { 2 * kv_bytes } else { kv_bytes };
+        // The V buffer also holds V row-major after V^T when an older gather kernel reads it.
+        let v_bytes = if crate::qwen35::keeps_v_rows(c, &self.k.arch) {
+            2 * kv_bytes
+        } else {
+            kv_bytes
+        };
         let (conv_b, rec_b) = (c.lin_qkv_dim() * (c.conv_k - 1) * 4, c.lin_nv * c.lin_dk * c.lin_dv * 4);
         // MLA stores the latent and the rotated dims apart: 512 + 64 fp16 per token instead of the 20 KiB per
         // layer and token the HF code would spend on K and V (docs/model-ling3-flash.md, § MLA).

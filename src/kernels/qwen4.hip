@@ -1310,6 +1310,32 @@ extern "C" __global__ void __launch_bounds__(256) attention_sel(float* part, con
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc[i] += pj * (float)hv[i];
         }
+    } else if (m != -INFINITY && R % 4 == 0) {
+        // V^T without the row copy: the wave's 32 virtual keys start on a multiple of 4, and so do the blocks and the
+        // tail, so every 4 virtual keys are 4 consecutive cache rows aligned to 4, half of an 8-key run of a dim: one
+        // 8-byte read per dim. Each dim still accumulates key by key, the order of the row-copy path above; a key past
+        // the end adds 0 * v instead of being skipped, which is the same sum (the cache is zeroed, so v is finite,
+        // and an accumulator that starts at +0 cannot become -0).
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int k0 = keys[wave][4 * g];
+            if (k0 >= 0) {
+                float pe[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) pe[e] = keys[wave][4 * g + e] >= 0 ? pw[wave][4 * g + e] : 0.f;
+                const _Float16* vb = vtc + (size_t)kh * ctx * HD + (size_t)(k0 / 32) * HD * 32 +
+                                     (size_t)((k0 % 32) / 8) * HD * 8 + (size_t)(k0 % 8) + (size_t)lane * 64;
+                sel_u2 vv[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) vv[i] = *(const sel_u2*)(vb + i * 8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const _Float16* hv = (const _Float16*)&vv[i];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) acc[i] += pe[e] * (float)hv[e];
+                }
+            }
+        }
     } else if (m != -INFINITY) {
         // Keys come in runs of R consecutive positions (one block): read R halves of V^T per run.
 #pragma unroll

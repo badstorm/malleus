@@ -14,10 +14,11 @@ x2. Most traffic is short, and that is what makes the window affordable.
 
 ## Memory
 
-103.6 GiB planned of 117.1 available: 67.1 weights + 20.0 state (39 KiB a position) + 8.4 working set (8192-token
-chunk) + 8.0 left to the table's page cache; **95.9 GiB live** after the warm-up. During a 524 129-token fill
-`MemAvailable` never fell below 124.8 GiB and the process was not killed. A 16 384 chunk would ask 110 GiB, and the
-live figure has run above the estimate before (#8), so 8192 is the ceiling.
+At `MALLEUS_CTX=524288` on gfx1151 (2026-12-07): 97.1 GiB planned of 117.8 available, made of 67.1 weights + 13.5 state
+(27 KiB a position) + 8.4 working set (8192-token chunk) + 8.0 left to the table's page cache; **88.7 GiB live** after
+the warm-up. During a 524 129-token fill `MemAvailable` never fell below 124.8 GiB and the process was not killed
+(measured when the state was 20.0 GiB). A 16 384 chunk asks 103.5 GiB (95.1 live after the warm-up), but no full
+fill has been measured with it, so 8192 stays the default.
 
 ## Speed
 
