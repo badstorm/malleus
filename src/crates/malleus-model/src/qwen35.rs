@@ -305,12 +305,19 @@ impl Model {
                 // was 6-9% faster than the per-query kernel on gfx1150 at 12/24K (2026-11-09), so it
                 // stays the default there; on gfx1151 the extra CUs make the narrower block win.
                 // MALLEUS_ATTN_GATHER=1 selects the per-query kernel, MALLEUS_GATHER_Q1 overrides
-                // the architecture default in either direction.
+                // the architecture default in either direction. Where the one-query shape runs, the
+                // key-split kernel (`attention_gather_ks`) replaces it when the indexer blocks are a
+                // multiple of 4 tokens: 42.0 -> 33.5 ms a call at 128K on Qwen4-35B-A3B (gfx1151,
+                // 2026-12-07), occupancy 6 -> 5 waves but no LDS transpose of V and a third of the
+                // barriers. MALLEUS_GATHER_KS=0 keeps the head-dim split.
                 let per = std::env::var("MALLEUS_ATTN_GATHER").is_ok_and(|v| v == "1");
                 let q1 = std::env::var("MALLEUS_GATHER_Q1").map_or(!per && self.k.arch == "gfx1151", |v| v == "1");
                 let share = !q1 && !per && 4 * l <= GATHER_UNION_MAX;
+                let ks = q1 && ic.ratio % 4 == 0 && std::env::var("MALLEUS_GATHER_KS").map_or(true, |v| v != "0");
                 self.k
-                    .get(if q1 {
+                    .get(if ks {
+                        "attention_gather_ks"
+                    } else if q1 {
                         "attention_gather_q1"
                     } else if share {
                         "attention_gather_u"
@@ -326,7 +333,8 @@ impl Model {
                             Arg::U64(sc.small3.addr() + (nd * row + r0 * qw) as u64),
                             Arg::U64(sc.small2.addr() + (nd * row + r0 * qw) as u64),
                             kc.into(),
-                            vr_arg,
+                            // The key-split kernel reads V from the transposed cache, the others from the row copy.
+                            if ks { vc.into() } else { vr_arg },
                             list.into(),
                             cnt,
                             ns.into(),

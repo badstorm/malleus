@@ -2636,6 +2636,7 @@ fn bench_depth(model: &Path, depths: &[usize], decode: usize, chunk: usize) -> R
     );
     for &d in depths {
         let (t0, from) = (Instant::now(), len);
+        malleus_hip::ktime::section(&format!("fill to {d}"), 1)?;
         while len < d {
             let ids: Vec<u32> = (len..d.min(len + chunk)).map(tok).collect();
             m.forward(&mut sess, &ids, None, 1)?;
@@ -2643,11 +2644,13 @@ fn bench_depth(model: &Path, depths: &[usize], decode: usize, chunk: usize) -> R
         }
         let fill = (len - from) as f64 / t0.elapsed().as_secs_f64().max(1e-9);
         let ids: Vec<u32> = (len..len + chunk).map(tok).collect();
+        malleus_hip::ktime::section(&format!("pp{chunk} at {d}"), 1)?;
         let t1 = Instant::now();
         let l = m.forward(&mut sess, &ids, None, 1)?;
         let pp = chunk as f64 / t1.elapsed().as_secs_f64();
         len += chunk;
         let mut next = argmax(&l) as u32;
+        malleus_hip::ktime::section(&format!("tg{decode} at {d}"), decode)?;
         let t2 = Instant::now();
         for _ in 0..decode {
             next = if gpu_argmax {
@@ -2669,6 +2672,8 @@ fn bench_depth(model: &Path, depths: &[usize], decode: usize, chunk: usize) -> R
             start.elapsed().as_secs_f64()
         );
     }
+    malleus_hip::ktime::section("end", 1)?;
+    malleus_hip::ktime::report(30)?;
     Ok(())
 }
 
