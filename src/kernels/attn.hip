@@ -517,6 +517,132 @@ extern "C" __global__ void __launch_bounds__(128) attention_gather_q1(float* out
     }
 }
 
+// Barrier for a hand-off through LDS only: __syncthreads() also orders global memory, which in WGP mode makes every
+// wave wait for its outstanding global loads (s_waitcnt vmcnt(0)), V requested for the step after the barrier
+// included.
+__device__ __forceinline__ void attn_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// One query per block like the kernel above, but the four waves split the keys instead of the head dims: 64 keys per
+// step, 16 per wave, each wave scoring its keys over the whole head dim, so no partial scores cross the waves. Only
+// the row maxima do (the running max is common, each wave keeps its own partial sum), P goes to LDS once for the
+// block, and each wave multiplies all 64 keys into its quarter of the head dims. V is read straight from the
+// transposed cache (`vt`, [nkv][ctx/32][4][256][8], see attn_prep): the virtual keys come in groups of four
+// consecutive cache rows aligned to four (R % 4 == 0: blocks and the tail start on a multiple of R), which is half
+// of one 8-key run of a dim, so a lane loads its dim of a group with one 8-byte read and no LDS transpose is needed.
+// That keeps LDS at 11 KB and the occupancy register bound. Grid (T, nkv).
+extern "C" __global__ void __launch_bounds__(128) attention_gather_ks(float* out, const float* q, const _Float16* kc,
+                                                                     const _Float16* vt, const int* list, const int* cnt,
+                                                                     int T, int cache_pos0, int ctx, int nh, int nkv,
+                                                                     int L, int R, float scale) {
+    __shared__ __attribute__((aligned(16))) _Float16 qs[16][HD + 16];
+    __shared__ __attribute__((aligned(16))) _Float16 ps[16][64 + 8];
+    __shared__ float wmx[4][16];
+    const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int t = (int)blockIdx.x, kh = blockIdx.y, gs = nh / nkv;
+    {
+        const int r = threadIdx.x / 8, d0 = (threadIdx.x % 8) * 32;
+        const float* qr = q + ((size_t)t * nh + kh * gs + min(r, gs - 1)) * HD + d0;
+#pragma unroll
+        for (int e = 0; e < 32; ++e) qs[r][d0 + e] = (_Float16)(qr[e] * scale);
+    }
+    f8 o[4];
+#pragma unroll
+    for (int f = 0; f < 4; ++f) o[f] = (f8){0, 0, 0, 0, 0, 0, 0, 0};
+    float m[8], l[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m[i] = -INFINITY, l[i] = 0.f;
+    const int pos = cache_pos0 + t, tail0 = (pos + 1) / R * R;
+    const int nsel = cnt[t] * R, n = nsel + pos + 1 - tail0;
+    const int* kl = list + (size_t)t * L;
+    // Cache row of virtual key j, -1 past the end.
+    auto key_of = [&](int j) { return j < nsel ? kl[j / R] * R + j % R : (j < n ? tail0 + j - nsel : -1); };
+    const _Float16* vh = vt + (size_t)kh * ctx * HD + (wave * 64 + lane % 16) * 8;
+    attn_lds_barrier();
+    for (int k0 = 0; k0 < n; k0 += 64) {
+        const int key = key_of(k0 + 16 * wave + lane % 16);
+        const bool ok = key >= 0 && key <= pos;
+        const int kr = ok ? key : 0;
+        f8 s = (f8){0, 0, 0, 0, 0, 0, 0, 0};
+        const _Float16* krp = kc + (size_t)kh * ctx * HD + (size_t)(kr / 32) * HD * 32 + (size_t)(kr % 32) * 8;
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            K16 b;
+            b.u[0] = *(const fa_u4*)(krp + (size_t)(2 * kk) * 256);
+            b.u[1] = *(const fa_u4*)(krp + (size_t)(2 * kk + 1) * 256);
+            const h16 a = *(const h16*)&qs[lane % 16][kk * 16];
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b.v, s);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s[i] = ok ? s[i] : -INFINITY;
+            float mx = s[i];
+#pragma unroll
+            for (int d = 1; d < 16; d <<= 1) mx = fmaxf(mx, __shfl_xor(mx, d, 32));
+            if (lane % 16 == 0) wmx[wave][2 * i + lane / 16] = mx;
+        }
+        attn_lds_barrier();
+        float cr[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = 2 * i + lane / 16;
+            const float mx = fmaxf(fmaxf(wmx[0][r], wmx[1][r]), fmaxf(wmx[2][r], wmx[3][r]));
+            const float mn = fmaxf(m[i], mx);
+            const float corr = mn == -INFINITY ? 1.f : __expf(m[i] - mn);
+            const float p = mn == -INFINITY ? 0.f : __expf(s[i] - mn);
+            float sum = p;
+#pragma unroll
+            for (int d = 1; d < 16; d <<= 1) sum += __shfl_xor(sum, d, 32);
+            l[i] = l[i] * corr + sum; m[i] = mn; cr[i] = corr;
+            ps[r][16 * wave + lane % 16] = (_Float16)p;
+        }
+#pragma unroll
+        for (int f = 0; f < 4; ++f)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[f][i] *= cr[i];
+        attn_lds_barrier();
+        // V, 16 keys at a time: group g holds virtual keys k0 + 4g .. + 3, of which nv are real (the rest are zeroed,
+        // so a row the cache never wrote cannot turn a zero weight into NaN).
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            union {
+                h16 v;
+                unsigned long long u[4];
+            } vb[4];
+#pragma unroll
+            for (int gg = 0; gg < 4; ++gg) {
+                const int j0 = k0 + 16 * c + 4 * gg, p0 = max(key_of(j0), 0), nv = min(max(n - j0, 0), 4);
+                const unsigned long long keep = nv >= 4 ? ~0ull : (1ull << (16 * nv)) - 1;
+                const _Float16* vp = vh + (size_t)(p0 / 32) * HD * 32 + (size_t)((p0 % 32) / 8) * HD * 8 + p0 % 8;
+#pragma unroll
+                for (int f = 0; f < 4; ++f) vb[f].u[gg] = *(const unsigned long long*)(vp + f * 16 * 8) & keep;
+            }
+            const h16 pa = *(const h16*)&ps[lane % 16][c * 16];
+#pragma unroll
+            for (int f = 0; f < 4; ++f) o[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb[f].v, o[f]);
+        }
+        attn_lds_barrier();
+    }
+    // The partial sums of the four waves, through the (now free) max slots.
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        if (lane % 16 == 0) wmx[wave][2 * i + lane / 16] = l[i];
+    attn_lds_barrier();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = 2 * i + lane / 16;
+        if (r < gs) {
+            const float lt = wmx[0][r] + wmx[1][r] + wmx[2][r] + wmx[3][r];
+            float* dst = out + ((size_t)t * nh + kh * gs + r) * HD + wave * 64 + lane % 16;
+#pragma unroll
+            for (int f = 0; f < 4; ++f) dst[f * 16] = o[f][i] / lt;
+        }
+    }
+}
+
 // The same sparse gather, but the four queries of a block share one key list: the union of their selected blocks is
 // merged into LDS once, each query masks the blocks it did not select, and one wave per dim half stages V for all
 // four, so V comes from DRAM once per block instead of once per query. Worth 6% of this kernel at a 12K prompt
