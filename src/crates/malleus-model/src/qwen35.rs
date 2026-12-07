@@ -111,6 +111,18 @@ pub(crate) fn rope_table(c: &Config, factor: f32) -> Result<Option<(Vec<f32>, f3
 /// Largest union of the four block lists `attention_gather_u` keeps in LDS; must match UMAX in kernels/attn.hip.
 pub(crate) const GATHER_UNION_MAX: usize = 2080;
 
+/// The dense prefill attention kernel. On gfx1151 the transposed tile (`attention_wmma_t`: the scores of one query
+/// per lane, so the softmax needs one exchange per tile instead of eight shuffles per row): 31.5 -> 21.4 ms a call
+/// on Qwen4-35B-A3B at pp8192. gfx1150 keeps the row-major one until it is measured there. MALLEUS_ATTN_T=0/1 forces
+/// either for an A/B.
+fn attn_wmma_kernel(arch: &str) -> &'static str {
+    let t = match std::env::var("MALLEUS_ATTN_T") {
+        Ok(v) => v != "0",
+        Err(_) => arch == "gfx1151",
+    };
+    if t { "attention_wmma_t" } else { "attention_wmma" }
+}
+
 /// The prefill sparse gather kernel, one name per shape (see the measurements at its launch).
 pub fn gather_kernel(arch: &str, ratio: usize, budget: usize) -> &'static str {
     let per = std::env::var("MALLEUS_ATTN_GATHER").is_ok_and(|v| v == "1");
@@ -280,7 +292,7 @@ impl Model {
             let nd = ((l + 1) * ic.ratio - 1).saturating_sub(ls.len).min(t);
             let row = c.n_heads * c.head_dim * 4;
             if nd > 0 {
-                self.k.get("attention_wmma").launch(
+                self.k.get(attn_wmma_kernel(&self.k.arch)).launch(
                     ((nd.div_ceil(64) * c.n_heads) as u32, 1, 1),
                     (256, 1, 1),
                     0,
@@ -363,7 +375,7 @@ impl Model {
                 )?;
             }
         } else if t >= ATTN_WMMA_MIN {
-            self.k.get("attention_wmma").launch(
+            self.k.get(attn_wmma_kernel(&self.k.arch)).launch(
                 ((t.div_ceil(64) * c.n_heads) as u32, 1, 1),
                 (256, 1, 1),
                 0,

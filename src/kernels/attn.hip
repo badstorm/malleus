@@ -181,6 +181,186 @@ extern "C" __global__ void __launch_bounds__(256) attention_wmma(float* out, con
     attn2_impl<32>(out, q, kc, vtc, T, cache_pos0, nh, nkv, scale, ctx, sel, uni, W, R, mass, mstride, mtiles);
 }
 
+// attn2_impl computed transposed: S^T = K Q^T and O^T = V^T P^T. The WMMA output puts one query per lane column, so
+// lane l (and l ^ 16) holds all the scores of query rg * 16 + l % 16 for the tile: the row max is one exchange
+// with the other half of the wave instead of four shuffles per row and per reduction, the row sum stays a per-lane
+// partial until the end, P goes from the score registers straight into the B operand of the next WMMA (no trip
+// through LDS), and the rescale of O is one scalar per lane. Same tiles, masks, sparse skips and LDS hand-off of
+// the half-dim partial scores as attn2_impl.
+template <int KT>
+__device__ __forceinline__ void attn3_impl(float* out, const float* q, const _Float16* kc, const _Float16* vtc, int T,
+                                           int cache_pos0, int nh, int nkv, float scale, int ctx, const uint32_t* sel,
+                                           const uint32_t* uni, int W, int R, float2* mass, int mstride,
+                                           int mtiles) {
+    constexpr int NF = KT / 16;
+    __shared__ __attribute__((aligned(16))) _Float16 ks[KT][HD + 16];
+    __shared__ __attribute__((aligned(16))) _Float16 vt[HD][KT + 8];
+    __shared__ __attribute__((aligned(16))) float sx[8][NF][8][32];
+    __shared__ uint32_t selw[64];
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, rg = wave % 4, dh = wave / 4;
+    const int h = blockIdx.x % nh, t0 = (blockIdx.x / nh) * 64, kh = h / (nh / nkv);
+    // Q as the B operand: column = query lane % 16, k = 16 dims (the same registers as attn2_impl's A operand).
+    fa_half16 qb[8];
+    {
+        const int t = min(t0 + rg * 16 + lane % 16, T - 1);
+        const float* qr = q + ((size_t)t * nh + h) * HD + dh * 128;
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk)
+#pragma unroll
+            for (int e = 0; e < 16; ++e) qb[kk][e] = (_Float16)(qr[kk * 16 + e] * scale);
+    }
+    // O^T: fragment f holds dims dh * 128 + f * 16 + 2 * i + lane / 16 of query lane % 16.
+    fa_float8 o[8];
+#pragma unroll
+    for (int f = 0; f < 8; ++f) o[f] = (fa_float8){0, 0, 0, 0, 0, 0, 0, 0};
+    float m = -INFINITY, l = 0.f;
+    const int last_key = cache_pos0 + min(t0 + 63, T - 1);
+    const int wave_last = cache_pos0 + min(t0 + rg * 16 + 15, T - 1);
+    const int row = cache_pos0 + t0 + rg * 16 + lane % 16;
+    const int tail0 = sel ? (cache_pos0 + t0 + 1) / R * R : 0;
+    const int wtail0 = sel ? (cache_pos0 + min(t0 + rg * 16, T - 1) + 1) / R * R : 0;
+    const int rtail = sel ? (row + 1) / R * R : 0;
+    const bool hi = lane >= 16;
+    for (int k0 = 0; k0 <= last_key; k0 += KT) {
+        bool wave_skip = false;
+        if (sel && k0 + KT <= tail0) {
+            const int b0 = k0 / R, nb = KT / R;
+            const uint32_t mk = nb >= 32 ? 0xffffffffu : (1u << nb) - 1u;
+            uint32_t any = 0;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const int g = min(t0 / 16 + w, (T - 1) / 16);
+                any |= (uni[(size_t)g * W + b0 / 32] >> (b0 % 32)) & mk;
+            }
+            if (any == 0) continue;
+        }
+        if (sel && k0 + KT <= wtail0) {
+            const int b0 = k0 / R, nb = KT / R;
+            const uint32_t mk = nb >= 32 ? 0xffffffffu : (1u << nb) - 1u;
+            const int g = min(t0 / 16 + rg, (T - 1) / 16);
+            wave_skip = ((uni[(size_t)g * W + b0 / 32] >> (b0 % 32)) & mk) == 0;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < KT / 8; ++i) {
+            const int idx = tid + i * 256;  // KT * 32 groups of 8 halves
+            const int kk = idx % KT, g = idx / KT;
+            *(fa_u4*)&ks[kk][g * 8] = *(const fa_u4*)(kc + (size_t)kh * ctx * HD +
+                                                      (size_t)(k0 / 32) * HD * 32 + (size_t)g * 256 + (size_t)kk * 8);
+        }
+        for (int i = 0; i < KT / 8; ++i) {
+            const int idx = tid + i * 256;  // KT * 32 chunks of 8 halves for V^T
+            const int vr = idx / (KT / 8), vc = (idx % (KT / 8)) * 8;
+            *(fa_u4*)&vt[vr][vc] =
+                *(const fa_u4*)(vtc + ((size_t)kh * (ctx / 32) + k0 / 32) * HD * 32 + (vc / 8) * HD * 8 + vr * 8);
+        }
+        if (sel && tid < 64) {
+            const int b0 = k0 / R;
+            selw[tid] = sel[(size_t)min(t0 + tid, T - 1) * W + b0 / 32] >> (b0 % 32);
+        }
+        __syncthreads();
+        const bool active = !(k0 > wave_last || wave_skip);
+        // S^T fragment f: keys k0 + f * 16 + 2 * i + lane / 16 (rows), query lane % 16 (column).
+        fa_float8 sp[NF];
+        if (active) {
+#pragma unroll
+            for (int f = 0; f < NF; ++f) {
+                sp[f] = (fa_float8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int kk = 0; kk < 8; ++kk) {
+                    const fa_half16 a = *(const fa_half16*)&ks[f * 16 + lane % 16][dh * 128 + kk * 16];
+                    sp[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, qb[kk], sp[f]);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sx[wave][f][i][lane] = sp[f][i];
+            }
+        }
+        __syncthreads();
+        if (!active) continue;
+        const uint32_t rm = sel ? selw[rg * 16 + lane % 16] : 0u;
+        float x[NF][8];
+        float mx = -INFINITY;
+#pragma unroll
+        for (int f = 0; f < NF; ++f)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int key = k0 + f * 16 + 2 * i + (hi ? 1 : 0);
+                bool vis = key <= row;
+                if (sel && key < rtail) vis = vis && ((rm >> ((key - k0) / R)) & 1u);
+                x[f][i] = vis ? sp[f][i] + sx[wave ^ 4][f][i][lane] : -INFINITY;
+                mx = fmaxf(mx, x[f][i]);
+            }
+        mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
+        const float mn = fmaxf(m, mx);
+        const float corr = mn == -INFINITY ? 1.f : __expf(m - mn);
+        float sum = 0.f;
+        uint32_t pk[NF][4];
+#pragma unroll
+        for (int f = 0; f < NF; ++f)
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                const float p0 = mn == -INFINITY ? 0.f : __expf(x[f][i] - mn);
+                const float p1 = mn == -INFINITY ? 0.f : __expf(x[f][i + 1] - mn);
+                sum += p0 + p1;
+                const _Float16 h0 = (_Float16)p0, h1 = (_Float16)p1;
+                pk[f][i / 2] = (uint32_t)__builtin_bit_cast(uint16_t, h0) |
+                               ((uint32_t)__builtin_bit_cast(uint16_t, h1) << 16);
+            }
+        if (mass != nullptr && dh == 0 && mstride > 0) {
+            const float ts = sum + __shfl_xor(sum, 16, 32);
+            const int rl = t0 + rg * 16 + lane % 16;
+            if (!hi && rl < T && (cache_pos0 + rl) % mstride == mstride - 1) {
+                const int sm = (cache_pos0 + rl) / mstride, tl = k0 / KT;
+                if (tl < mtiles) mass[(size_t)sm * mtiles + tl] = make_float2(mn, ts);
+            }
+        }
+        l = l * corr + sum;
+        m = mn;
+#pragma unroll
+        for (int f = 0; f < 8; ++f)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[f][i] *= corr;
+#pragma unroll
+        for (int kf = 0; kf < NF; ++kf) {
+            // B operand: query lane % 16, keys kf * 16 + 0..15 in order. This half holds the even (lanes < 16) or
+            // odd keys; the other half of the wave has the rest.
+            fa_half16 pb;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t mine = pk[kf][j], other = (uint32_t)__shfl_xor((int)mine, 16, 32);
+                const uint32_t ev = hi ? other : mine, od = hi ? mine : other;
+                pb[4 * j + 0] = __builtin_bit_cast(_Float16, (uint16_t)(ev & 0xffffu));
+                pb[4 * j + 1] = __builtin_bit_cast(_Float16, (uint16_t)(od & 0xffffu));
+                pb[4 * j + 2] = __builtin_bit_cast(_Float16, (uint16_t)(ev >> 16));
+                pb[4 * j + 3] = __builtin_bit_cast(_Float16, (uint16_t)(od >> 16));
+            }
+#pragma unroll
+            for (int f = 0; f < 8; ++f) {
+                const fa_half16 a = *(const fa_half16*)&vt[dh * 128 + f * 16 + lane % 16][kf * 16];
+                o[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, pb, o[f]);
+            }
+        }
+    }
+    l += __shfl_xor(l, 16, 32);
+    const int t = t0 + rg * 16 + lane % 16;
+    if (t < T) {
+        const float inv = l > 0.f ? 1.f / l : 0.f;
+        float* dst = out + ((size_t)t * nh + h) * HD + dh * 128 + (hi ? 1 : 0);
+#pragma unroll
+        for (int f = 0; f < 8; ++f)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dst[f * 16 + 2 * i] = o[f][i] * inv;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) attention_wmma_t(float* out, const float* q, const _Float16* kc,
+                                                                   const _Float16* vtc, int T, int cache_pos0, int nh,
+                                                                   int nkv, float scale, int ctx, const uint32_t* sel,
+                                                                   const uint32_t* uni, int W, int R, float2* mass,
+                                                                   int mstride, int mtiles) {
+    attn3_impl<32>(out, q, kc, vtc, T, cache_pos0, nh, nkv, scale, ctx, sel, uni, W, R, mass, mstride, mtiles);
+}
+
 // Decode / short-prompt attention, split over the keys (flash-decoding): block = (token t, q head, 256-key split),
 // 8 waves of 32 keys; lane = key for the scores, and the V^T pass reads the key-vector-major layout below with
 // lane = one of 32 consecutive dims (one coalesced 512-byte request per 8-key group).
