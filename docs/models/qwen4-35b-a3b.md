@@ -78,8 +78,9 @@ gfx1150 (`MALLEUS_SPEC_DRAFTS`); prose accepts fewer drafts than code.
 
 ## Context and memory
 
-Native 1 048 576: a session is ~33.7 GiB of state, and `serve` at `MALLEUS_CTX=1048576` holds **59.4 GiB** on the
-device. `bench/needle.py` recalls the fact **6/6** on gfx1150 at 124K and 253K tokens (English filler) and **4/4**
+Native 1 048 576: on gfx1151 a session is 22.7 GiB of state, and `serve` at `MALLEUS_CTX=1048576` holds
+**48.6 GiB** on the device after the warm-up (2026-12-07). gfx1150 keeps a row-major copy of V for its gather kernel:
+33.7 GiB of state at 1M there. `bench/needle.py` recalls the fact **6/6** on gfx1150 at 124K and 253K tokens (English filler) and **4/4**
 on gfx1151 at 543K and 1 028 200 tokens (Italian; the three 1M requests take 793 s each, decode 36-54 tok/s).
 
 ## Where the time goes

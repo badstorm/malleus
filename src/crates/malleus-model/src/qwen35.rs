@@ -111,6 +111,31 @@ pub(crate) fn rope_table(c: &Config, factor: f32) -> Result<Option<(Vec<f32>, f3
 /// Largest union of the four block lists `attention_gather_u` keeps in LDS; must match UMAX in kernels/attn.hip.
 pub(crate) const GATHER_UNION_MAX: usize = 2080;
 
+/// The prefill sparse gather kernel, one name per shape (see the measurements at its launch).
+pub fn gather_kernel(arch: &str, ratio: usize, budget: usize) -> &'static str {
+    let per = std::env::var("MALLEUS_ATTN_GATHER").is_ok_and(|v| v == "1");
+    let q1 = std::env::var("MALLEUS_GATHER_Q1").map_or(!per && arch == "gfx1151", |v| v == "1");
+    let ks = q1 && ratio.is_multiple_of(4) && std::env::var("MALLEUS_GATHER_KS").map_or(true, |v| v != "0");
+    if ks {
+        "attention_gather_ks"
+    } else if q1 {
+        "attention_gather_q1"
+    } else if !per && 4 * (budget / ratio) <= GATHER_UNION_MAX {
+        "attention_gather_u"
+    } else {
+        "attention_gather"
+    }
+}
+
+/// Whether the attention layers keep the row-major V copy next to V^T. Only the older gather kernels read it: the
+/// key-split one and the decode selection kernel read V^T, whose 4-row blocks are aligned 8-byte runs when the
+/// indexer block is a multiple of 4. At 1M tokens the copy is ~1 GB per attention layer.
+pub fn keeps_v_rows(cfg: &Config, arch: &str) -> bool {
+    cfg.indexer
+        .as_ref()
+        .is_some_and(|ic| gather_kernel(arch, ic.ratio, ic.budget) != "attention_gather_ks")
+}
+
 /// `MALLEUS_HIDDEN_DUMP=<dir>`: for every attention layer, writes the layer input and the K of the chunk being
 /// processed. Diagnostics for #10: it is the material with which one tests whether a block's sensitivity can be
 /// learnt. It synchronizes at every layer, so a run with this variable set is very slow: not a path to leave on.
@@ -157,7 +182,7 @@ impl Model {
         let [_, sh, sw] = c.mrope_section;
         let ctx = kv_ctx(ls.max_ctx);
         let kv_bytes = ctx * c.n_kv * c.head_dim * 2 + 64;
-        let vr_arg = if c.indexer.is_some() {
+        let vr_arg = if keeps_v_rows(c, &self.k.arch) {
             Arg::U64(vc.addr() + kv_bytes as u64)
         } else {
             Arg::U64(0)
@@ -310,43 +335,32 @@ impl Model {
                 // multiple of 4 tokens: 42.0 -> 33.5 ms a call at 128K on Qwen4-35B-A3B (gfx1151,
                 // 2026-12-07), occupancy 6 -> 5 waves but no LDS transpose of V and a third of the
                 // barriers. MALLEUS_GATHER_KS=0 keeps the head-dim split.
-                let per = std::env::var("MALLEUS_ATTN_GATHER").is_ok_and(|v| v == "1");
-                let q1 = std::env::var("MALLEUS_GATHER_Q1").map_or(!per && self.k.arch == "gfx1151", |v| v == "1");
-                let share = !q1 && !per && 4 * l <= GATHER_UNION_MAX;
-                let ks = q1 && ic.ratio % 4 == 0 && std::env::var("MALLEUS_GATHER_KS").map_or(true, |v| v != "0");
-                self.k
-                    .get(if ks {
-                        "attention_gather_ks"
-                    } else if q1 {
-                        "attention_gather_q1"
-                    } else if share {
-                        "attention_gather_u"
-                    } else {
-                        "attention_gather"
-                    })
-                    .launch(
-                        (if q1 { ns as u32 } else { ns.div_ceil(4) as u32 }, c.n_kv as u32, 1),
-                        (if q1 { 128 } else { 256 }, 1, 1),
-                        0,
-                        st,
-                        &[
-                            Arg::U64(sc.small3.addr() + (nd * row + r0 * qw) as u64),
-                            Arg::U64(sc.small2.addr() + (nd * row + r0 * qw) as u64),
-                            kc.into(),
-                            // The key-split kernel reads V from the transposed cache, the others from the row copy.
-                            if ks { vc.into() } else { vr_arg },
-                            list.into(),
-                            cnt,
-                            ns.into(),
-                            (ls.len + nd).into(),
-                            ctx.into(),
-                            c.n_heads.into(),
-                            c.n_kv.into(),
-                            l.into(),
-                            ic.ratio.into(),
-                            scale.into(),
-                        ],
-                    )?;
+                let kernel = gather_kernel(&self.k.arch, ic.ratio, ic.budget);
+                let q1 = matches!(kernel, "attention_gather_ks" | "attention_gather_q1");
+                let ks = kernel == "attention_gather_ks";
+                self.k.get(kernel).launch(
+                    (if q1 { ns as u32 } else { ns.div_ceil(4) as u32 }, c.n_kv as u32, 1),
+                    (if q1 { 128 } else { 256 }, 1, 1),
+                    0,
+                    st,
+                    &[
+                        Arg::U64(sc.small3.addr() + (nd * row + r0 * qw) as u64),
+                        Arg::U64(sc.small2.addr() + (nd * row + r0 * qw) as u64),
+                        kc.into(),
+                        // The key-split kernel reads V from the transposed cache, the others from the row copy.
+                        if ks { vc.into() } else { vr_arg },
+                        list.into(),
+                        cnt,
+                        ns.into(),
+                        (ls.len + nd).into(),
+                        ctx.into(),
+                        c.n_heads.into(),
+                        c.n_kv.into(),
+                        l.into(),
+                        ic.ratio.into(),
+                        scale.into(),
+                    ],
+                )?;
             }
         } else if t >= ATTN_WMMA_MIN {
             self.k.get("attention_wmma").launch(
