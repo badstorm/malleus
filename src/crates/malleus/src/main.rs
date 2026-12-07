@@ -2579,7 +2579,13 @@ fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: O
         malleus_hip::ktime::section(&format!("pp{n}"), 1)?;
         let t0 = Instant::now();
         let mut l = vec![];
-        for c in ids.chunks(chunk) {
+        let pieces: Vec<&[u32]> = ids.chunks(chunk).collect();
+        for (i, c) in pieces.iter().enumerate() {
+            if let Some(next) = pieces.get(i + 1)
+                && std::env::var("MALLEUS_NGRAM_PREFETCH").map_or(true, |v| v != "0")
+            {
+                m.prefetch_next_piece(&sess, c, next);
+            }
             l = m.forward(&mut sess, c, None, 1)?;
         }
         let pp = t0.elapsed().as_secs_f64();
