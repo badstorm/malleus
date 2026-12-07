@@ -525,19 +525,28 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
     const VT* xp = (const VT*)(xq + (size_t)t * (A4 ? K / 2 : K) + xpart * XBA);
     const VT* qp = (const VT*)(qe + (size_t)n * (W2 ? K / 4 : K / 2) + wpart * WGB);
     VT xv[XV], wv[WVN];
-    float wscv = 1.f;
+    float wscv = 1.f, xscv = 0.f;
+    // int8 activations: the activation scale is read with the group's operands, not after them (-8 % on the
+    // grouped GEMMs). The int4 path keeps the late read, which measured faster there.
     auto load = [&](int g) {
 #pragma unroll
         for (int i = 0; i < XV; ++i) xv[i] = xp[g * XGS + i];
 #pragma unroll
         for (int i = 0; i < WVN; ++i) wv[i] = qp[g * WGS + i];
         wscv = __half2float(se[(size_t)n * G + g]) * (W2 ? 0.5f : 1.0f);
+        if constexpr (!A4) {
+            if (tid < BM) xscv = xsc[(size_t)(r0 + min(tid, T - 1)) * G + g];
+        }
     };
-    // Il gruppo appena letto in `xv`/`wv` va nello stadio `pb`.
+    // The group just read into `xv`/`wv` goes to stage `pb`.
     auto stage = [&](int g, int pb) {
 #pragma unroll
         for (int i = 0; i < XV; ++i) ((VT*)&xs[pb][xrow][xpart * XBA])[i] = xv[i];
-        if (tid < BM) xgs[pb][tid] = xsc[(size_t)(r0 + min(tid, T - 1)) * G + g];
+        if constexpr (A4) {
+            if (tid < BM) xgs[pb][tid] = xsc[(size_t)(r0 + min(tid, T - 1)) * G + g];
+        } else {
+            if (tid < BM) xgs[pb][tid] = xscv;
+        }
         VT* d = (VT*)&ws[pb][wrow][wpart * WOB];
         if constexpr (W2) {
             const uint32_t* w2 = (const uint32_t*)wv;
