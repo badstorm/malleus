@@ -711,7 +711,9 @@ impl Model {
                     cnt.into(),
                     hd.into(),
                     c.eps.into(),
-                    i32::from(a8).into(),
+                    // 2: the activations tiled for gemm_w8a8_t, the 128-row tile. The tiles round t up to 128 rows,
+                    // within xh (2 * cap * kmax bytes, t > 64).
+                    (i32::from(a8) * if t > 64 { 2 } else { 1 }).into(),
                 ],
             )?;
             let (dq, ds) = mls8_of(&h.down)?;
@@ -721,7 +723,7 @@ impl Model {
                 let (name, bm) = if t <= 64 {
                     ("gemm_w8a8_m64", 64)
                 } else {
-                    ("gemm_w8a8", 128)
+                    ("gemm_w8a8_t", 128)
                 };
                 self.k.get(name).launch(
                     ((dp.div_ceil(128) * t.div_ceil(bm)) as u32, 1, 1),

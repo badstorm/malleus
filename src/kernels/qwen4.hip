@@ -1039,7 +1039,8 @@ typedef float hq_f4 __attribute__((ext_vector_type(4)));
 // One 256-thread block per token row of the streams x [T, C * H] (C * H <= 8 * 128 * 10): with o, first
 // x += o * inj (written back); then per-stream RMSNorm (1 + w), the randomized Hadamard of every 128-chunk and int8
 // quantization with one scale per row (q [T, C * H], xs [T]), as rot_quant_row; inv [T, C] keeps 1 / rms. With pg,
-// one scale per 128-chunk instead (xs [T, C * H / 128], the layout of the a8 GEMMs).
+// one scale per 128-chunk instead (xs [T, C * H / 128], the layout of the a8 GEMMs); pg = 2 also writes q in the
+// tiled layout of gemm_w8a8_t.
 extern "C" __global__ void __launch_bounds__(256) hc_quant_row(int8_t* q, float* xs, float* inv, bf16_t* x,
                                                               const float* o, const float* inj, const bf16_t* w,
                                                               const int8_t* signs, int C, int H, float eps, int pg) {
@@ -1130,7 +1131,12 @@ extern "C" __global__ void __launch_bounds__(256) hc_quant_row(int8_t* q, float*
             o4.y = (int8_t)__float2int_rn(v[i][1] * isc);
             o4.z = (int8_t)__float2int_rn(v[i][2] * isc);
             o4.w = (int8_t)__float2int_rn(v[i][3] * isc);
-            *(char4*)(q + row + c * 128 + 4 * lane) = o4;
+            // pg = 2: q tiled for gemm_w8a8_t, [T / 128][K / 64][128][64] (a tile of 128 rows covers the same bytes).
+            const int k = c * 128 + 4 * lane;
+            const size_t qi = pg == 2 ? (size_t)(blockIdx.x / 128) * 128 * K + (size_t)(k / 64) * (128 * 64) +
+                                            (blockIdx.x % 128) * 64 + k % 64
+                                      : row + k;
+            *(char4*)(q + qi) = o4;
             if (lane == 0) xs[(size_t)blockIdx.x * G + c] = sc;
         }
         return;
