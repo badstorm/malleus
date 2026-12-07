@@ -458,16 +458,21 @@ __device__ __forceinline__ void gemm_a8_impl(float* out, const int8_t* xq, const
 // WMMAs of this one (gemm_a8_impl holds one group in LDS and waits on it, and a 128-wide group per stage does not
 // fit twice in the LDS of one block). The group scales travel with the slice that opens the group, in a pair of
 // buffers indexed by group parity. Same per-group int32 sums and the same fold into fp32 as gemm_a8_impl and
-// moe_a4_impl: bit-identical output. MLS4 weights, 8 waves as 4 x 2, each 32 tokens x 64 rows.
-// x0 / xs0: row 0 of the tile and its K / 128 scales, T rows valid (later ones repeat the last); q / ws: the weight
-// nibbles [rows, K / 2] and fp16 scales [rows, K / 128]; wrow maps a tile column (n0 + c, < N) to its weight row.
+// moe_a4_impl: bit-identical output. 8 waves as 4 x 2, each 32 tokens x 64 rows.
+// x0 / xs0: row 0 of the tile and its K / 128 scales, T rows valid (later ones repeat the last); q / ws: W4, the
+// weight nibbles [rows, K / 2] and fp16 scales [rows, K / 128]; otherwise MLS8 int8 [rows, K], its per-row scale
+// left to the caller (ws unused); wrow maps a tile column (n0 + c, < N) to its weight row.
+// AT: the activations are tiled, x0 the tile's [K / 64][128][64] block (A8DB_TILE), so that a slice is one
+// contiguous 8 KB read instead of 128 rows K bytes apart: a long K read once from memory (the hyper-connection
+// down, K = 8192) otherwise opens a new DRAM page for every 64 bytes. Rows past T hold whatever the buffer held.
 constexpr int A8DB_BM = 128, A8DB_BN = 128;
-template <class WRow>
+template <bool W4, bool AT, class WRow>
 __device__ __forceinline__ void a8db_loop(float8 (&accf)[2][4], const int8_t* x0, const float* xs0, int T,
                                           const uint8_t* q, const __half* ws, int n0, int N, int K, WRow wrow) {
     constexpr int BM = A8DB_BM, BNT = A8DB_BN, BK2 = 64, STR = BK2 + 16, WT = 32, WN = 64, FA = WT / 16, FB = WN / 16;
-    // One slice: A is 128 rows x 64 int8 (two 16-byte chunks a thread), W 128 rows x 32 bytes of nibbles (one chunk
-    // a thread, widened to two at the store).
+    // One slice: A is 128 rows x 64 int8 (two 16-byte chunks a thread); W 128 rows x 64 int8 as A, or x 32 bytes of
+    // nibbles with W4 (one chunk a thread, widened to two at the store).
+    constexpr int WC = W4 ? 1 : 2;
     __shared__ __attribute__((aligned(16))) int8_t sm[2][BM + BNT][STR];
     __shared__ float xgs[2][BM];
     __shared__ float gsc[2][BNT];
@@ -476,35 +481,48 @@ __device__ __forceinline__ void a8db_loop(float8 (&accf)[2][4], const int8_t* x0
     const int G = K / 128, S = 2 * G;
     // A chunks: rows tid / 4 and 64 + tid / 4, 16 bytes at column (tid % 4) * 16.
     const int ar = tid / 4, ac = (tid % 4) * 16;
-    const int4v_t* xa0 = (const int4v_t*)(x0 + (size_t)min(ar, T - 1) * K + ac);
-    const int4v_t* xa1 = (const int4v_t*)(x0 + (size_t)min(64 + ar, T - 1) * K + ac);
-    // W chunk: row tid / 2, 16 bytes of nibbles (32 weights) at column (tid % 2) * 32.
-    const int wr = tid / 2, wc = (tid % 2) * 32;
-    const int4v_t* wa = (const int4v_t*)(q + (size_t)wrow(min(n0 + wr, N - 1)) * (K / 2) + (tid % 2) * 16);
+    const int4v_t* xa0 = (const int4v_t*)(AT ? x0 + ar * 64 + ac : x0 + (size_t)min(ar, T - 1) * K + ac);
+    const int4v_t* xa1 = (const int4v_t*)(AT ? x0 + (64 + ar) * 64 + ac : x0 + (size_t)min(64 + ar, T - 1) * K + ac);
+    constexpr int XST = AT ? BM * BK2 / 16 : BK2 / 16;
+    // W4 chunk: row tid / 2, 16 bytes of nibbles (32 weights) at column (tid % 2) * 32. W8: as A.
+    const int wr = W4 ? tid / 2 : ar, wc = W4 ? (tid % 2) * 32 : ac;
+    const int4v_t* wa = (const int4v_t*)(W4 ? q + (size_t)wrow(min(n0 + wr, N - 1)) * (K / 2) + (tid % 2) * 16
+                                            : q + (size_t)wrow(min(n0 + ar, N - 1)) * K + ac);
+    const int4v_t* wa1 = (const int4v_t*)(q + (size_t)wrow(min(n0 + 64 + ar, N - 1)) * K + ac);
     // Group scales: thread tid < 128 loads the activation scale of row tid, thread tid >= 128 the weight scale of
     // row tid - 128.
     const int sr = tid % 128;
     const float* xsp = xs0 + (size_t)min(sr, T - 1) * G;
-    const __half* wsp = ws + (size_t)wrow(min(n0 + sr, N - 1)) * G;
+    const __half* wsp = W4 ? ws + (size_t)wrow(min(n0 + sr, N - 1)) * G : nullptr;
     struct Slice {
-        int4v_t a[2], w;
+        int4v_t a[2], w[WC];
         float s;
     };
     auto load = [&](Slice& v, int st) {
         st = min(st, S - 1);
-        v.a[0] = xa0[st * (BK2 / 16)];
-        v.a[1] = xa1[st * (BK2 / 16)];
-        v.w = wa[st * (BK2 / 32)];
-        if (st % 2 == 0) v.s = tid < 128 ? xsp[st / 2] : __half2float(wsp[st / 2]);
+        v.a[0] = xa0[st * XST];
+        v.a[1] = xa1[st * XST];
+        if constexpr (W4) {
+            v.w[0] = wa[st * (BK2 / 32)];
+        } else {
+            v.w[0] = wa[st * (BK2 / 16)];
+            v.w[1] = wa1[st * (BK2 / 16)];
+        }
+        if (st % 2 == 0) v.s = tid < 128 ? xsp[st / 2] : (W4 ? __half2float(wsp[st / 2]) : 1.f);
     };
     auto store = [&](int buf, const Slice& v, int st) {
         *(int4v_t*)&sm[buf][ar][ac] = v.a[0];
         *(int4v_t*)&sm[buf][64 + ar][ac] = v.a[1];
-        uint32_t o[8];
+        if constexpr (W4) {
+            uint32_t o[8];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) nib_to_s8((uint32_t)v.w[i], o[2 * i], o[2 * i + 1]);
-        *(int4v_t*)&sm[buf][BM + wr][wc] = (int4v_t){(int)o[0], (int)o[1], (int)o[2], (int)o[3]};
-        *(int4v_t*)&sm[buf][BM + wr][wc + 16] = (int4v_t){(int)o[4], (int)o[5], (int)o[6], (int)o[7]};
+            for (int i = 0; i < 4; ++i) nib_to_s8((uint32_t)v.w[0][i], o[2 * i], o[2 * i + 1]);
+            *(int4v_t*)&sm[buf][BM + wr][wc] = (int4v_t){(int)o[0], (int)o[1], (int)o[2], (int)o[3]};
+            *(int4v_t*)&sm[buf][BM + wr][wc + 16] = (int4v_t){(int)o[4], (int)o[5], (int)o[6], (int)o[7]};
+        } else {
+            *(int4v_t*)&sm[buf][BM + ar][ac] = v.w[0];
+            *(int4v_t*)&sm[buf][BM + 64 + ar][ac] = v.w[1];
+        }
         if (st % 2 == 0 && st < S) {
             if (tid < 128)
                 xgs[(st / 2) & 1][sr] = v.s;
@@ -575,13 +593,20 @@ __device__ __forceinline__ int a8db_row(int a, int i) {
 }
 __device__ __forceinline__ int a8db_col(int b) { return ((threadIdx.x / 32) % 2) * 64 + b * 16 + threadIdx.x % 16; }
 
+// A tiled for a8db_loop: row t, column k of xq [T, K] lives at a8db_tile(t, k, K). A tile of 128 rows spans the same
+// 128 * K bytes as in the row-major layout, so the tile of rows t0.. starts at t0 * K either way.
+__device__ __forceinline__ size_t a8db_tile(int t, int k, int K) {
+    return (size_t)(t / A8DB_BM) * A8DB_BM * K + (size_t)(k / 64) * (A8DB_BM * 64) + (t % A8DB_BM) * 64 + k % 64;
+}
+
+template <bool W4, bool AT>
 __device__ __forceinline__ void gemm_a8db_impl(float* out, const int8_t* xq, const float* xsc, const uint8_t* q,
                                                const void* sc, int T, int N, int K, int accumulate) {
     const int nn_tiles = (N + A8DB_BN - 1) / A8DB_BN;
     const int t0 = (blockIdx.x / nn_tiles) * A8DB_BM, n0 = (blockIdx.x % nn_tiles) * A8DB_BN;
     float8 accf[2][4];
-    a8db_loop(accf, xq + (size_t)t0 * K, xsc + (size_t)t0 * (K / 128), T - t0, q, (const __half*)sc, n0, N, K,
-              [](int v) { return v; });
+    a8db_loop<W4, AT>(accf, xq + (size_t)t0 * K, xsc + (size_t)t0 * (K / 128), T - t0, q, (const __half*)sc, n0, N, K,
+                      [](int v) { return v; });
 #pragma unroll
     for (int a = 0; a < 2; ++a)
 #pragma unroll
@@ -590,8 +615,10 @@ __device__ __forceinline__ void gemm_a8db_impl(float* out, const int8_t* xq, con
             for (int i = 0; i < 8; ++i) {
                 const int tt = t0 + a8db_row(a, i), nn = n0 + a8db_col(b);
                 if (tt < T && nn < N) {
+                    float v = accf[a][b][i];
+                    if (!W4) v *= ((const float*)sc)[nn];
                     float* o = out + (size_t)tt * N + nn;
-                    *o = accumulate ? *o + accf[a][b][i] : accf[a][b][i];
+                    *o = accumulate ? *o + v : v;
                 }
             }
 }
@@ -609,7 +636,7 @@ __device__ __forceinline__ void moe_a8db_impl(float* out, const int8_t* xq, cons
     const int e = td.x, r0 = offs[e] + td.y, T = min(A8DB_BM, offs[e + 1] - r0);
     const int G = K / 128, I = N / 2;
     float8 accf[2][4];
-    a8db_loop(accf, xq + (size_t)r0 * K, xsc + (size_t)r0 * G, T, q + (size_t)e * N * (K / 2),
+    a8db_loop<true, false>(accf, xq + (size_t)r0 * K, xsc + (size_t)r0 * G, T, q + (size_t)e * N * (K / 2),
               sc + (size_t)e * N * G, n0, N, K,
               [I](int v) { return GLU ? (v >> 5) * 16 + (v & 15) + ((v >> 4) & 1) * I : v; });
     if constexpr (GLU) {
@@ -643,13 +670,19 @@ __device__ __forceinline__ void moe_a8db_impl(float* out, const int8_t* xq, cons
 extern "C" __global__ void __launch_bounds__(256) gemm_w4a8(float* out, const int8_t* xq, const float* xsc,
                                                            const uint8_t* q, const void* sc, int T, int N, int K,
                                                            int accumulate) {
-    gemm_a8db_impl(out, xq, xsc, q, sc, T, N, K, accumulate);
+    gemm_a8db_impl<true, false>(out, xq, xsc, q, sc, T, N, K, accumulate);
 }
 GEMM_A8(gemm_w4a8_m64, 64, 2, true)
 GEMM_A8(gemm_w4a8_m32, 32, 1, true)
-// The hyper-connection down (N = 272, K = 8192) stays on the single-buffered tile: there the double-buffered one
-// measured 8 % slower (2.74 -> 2.96 ms at T = 8192), the activation stream and not the pipeline being its limit.
 GEMM_A8(gemm_w8a8, 128, 2, false)
+// The hyper-connection down (MLS8, N = 272, K = 8192) with its activations tiled by hc_quant_row: 2.74 -> 1.12 ms at
+// T = 8192 on gfx1151, bit-identical to gemm_w8a8. Row-major, the activations of that K are read once, 64 bytes per
+// row per slice, and the GEMM sat at 13 TOPS whatever the tile.
+extern "C" __global__ void __launch_bounds__(256) gemm_w8a8_t(float* out, const int8_t* xq, const float* xsc,
+                                                             const uint8_t* q, const void* sc, int T, int N, int K,
+                                                             int accumulate) {
+    gemm_a8db_impl<false, true>(out, xq, xsc, q, sc, T, N, K, accumulate);
+}
 GEMM_A8(gemm_w8a8_m64, 64, 2, false)
 GEMM_A8(gemm_w8a8_m32, 32, 1, false)
 

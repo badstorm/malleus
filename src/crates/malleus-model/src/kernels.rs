@@ -46,6 +46,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "gemm_w4a8_m64",
             "gemm_w4a8_m32",
             "gemm_w8a8",
+            "gemm_w8a8_t",
             "gemm_w8a8_m64",
             "gemm_w8a8_m32",
             "gemm_i8",
