@@ -79,6 +79,11 @@ work that is open to someone outside the project.
   The same goes for issues and pull requests: one language, English, everywhere in the project.
 - The repo owner merges the pull request and owns `main`; agents push only their own topic branch.
 
+## Code comments
+
+- **Short: one or two lines that say why**, not what the code already says. The history of a change, the
+  measurements and the alternatives tried go in the issue, referenced by number (`(#NN)`).
+
 ## Repository layout
 
 ```
