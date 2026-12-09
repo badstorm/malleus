@@ -1179,13 +1179,17 @@ extern "C" __global__ void hc_mix_inv(float* mixed, const float* u, const bf16_t
 // out[T, N] = x[T, K] . W[N, K]^T with bf16 weights on WMMA (bf16 operands, fp32 accumulation): 64 x 64 tiles,
 // 8 waves of 16 x 32, K staged 32 at a time. K a multiple of 32.
 typedef short bf16x16 __attribute__((ext_vector_type(16)));
+typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
 
 // `ldx`/`ldo` are the row strides of the input and the output (K and N for a plain GEMM) and `blockIdx.z` walks a
 // batch, each member `K` columns into x, `N` into out and `wld` rows into W plus `woff` rows: one launch for the 32
 // heads of Hy4's `kv_b_proj` V half, whose rows are a contiguous block per head.
-extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma(float* out, const float* x, const bf16_t* W, int T,
-                                                                int N, int K, int ldx, int ldo, int wld, int woff) {
+// H (`gemm_bf16_wmma_h`): f16 operands, three more mantissa bits for the activations, and any K, the columns past it
+// staged as zeros (the vision tower: bf16 activations cost it 1.8e-2 of relative error, and its fc2 has K = 4304).
+template <bool H>
+__device__ __forceinline__ void gemm_bf16_wmma_body(float* out, const float* x, const bf16_t* W, int T, int N, int K,
+                                                    int ldx, int ldo, int wld, int woff) {
     __shared__ __attribute__((aligned(16))) uint16_t xs[64][40];
     __shared__ __attribute__((aligned(16))) uint16_t ws[64][40];
     const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
@@ -1199,17 +1203,30 @@ extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma(float* out, con
         __syncthreads();
         for (int e = tid; e < 64 * 32; e += 256) {
             const int r = e / 32, c = e % 32;
-            xs[r][c] = f2bf(xb[(size_t)min(t0 + r, T - 1) * ldx + k0 + c]);
-            ws[r][c] = Wb[(size_t)min(n0 + r, N - 1) * K + k0 + c];
+            if (H) {
+                const bool in = k0 + c < K;
+                const float xv = in ? xb[(size_t)min(t0 + r, T - 1) * ldx + k0 + c] : 0.f;
+                const float wv = in ? bf2f(Wb[(size_t)min(n0 + r, N - 1) * K + k0 + c]) : 0.f;
+                xs[r][c] = __builtin_bit_cast(uint16_t, (_Float16)xv);
+                ws[r][c] = __builtin_bit_cast(uint16_t, (_Float16)wv);
+            } else {
+                xs[r][c] = f2bf(xb[(size_t)min(t0 + r, T - 1) * ldx + k0 + c]);
+                ws[r][c] = Wb[(size_t)min(n0 + r, N - 1) * K + k0 + c];
+            }
         }
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
-            const bf16x16 a = *(const bf16x16*)&xs[wt + lane % 16][kk];
 #pragma unroll
             for (int f = 0; f < 2; ++f) {
-                const bf16x16 b = *(const bf16x16*)&ws[wn + f * 16 + lane % 16][kk];
-                acc[f] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[f]);
+                if (H)
+                    acc[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const f16x16*)&xs[wt + lane % 16][kk],
+                                                                        *(const f16x16*)&ws[wn + f * 16 + lane % 16][kk],
+                                                                        acc[f]);
+                else
+                    acc[f] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(*(const bf16x16*)&xs[wt + lane % 16][kk],
+                                                                         *(const bf16x16*)&ws[wn + f * 16 + lane % 16][kk],
+                                                                         acc[f]);
             }
         }
     }
@@ -1220,6 +1237,16 @@ extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma(float* out, con
             const int t = t0 + wt + 2 * i + lane / 16, n = n0 + wn + f * 16 + lane % 16;
             if (t < T && n < N) ob[(size_t)t * ldo + n] = acc[f][i];
         }
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma(float* out, const float* x, const bf16_t* W, int T,
+                                                                int N, int K, int ldx, int ldo, int wld, int woff) {
+    gemm_bf16_wmma_body<false>(out, x, W, T, N, K, ldx, ldo, wld, woff);
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma_h(float* out, const float* x, const bf16_t* W, int T,
+                                                                  int N, int K, int ldx, int ldo, int wld, int woff) {
+    gemm_bf16_wmma_body<true>(out, x, W, T, N, K, ldx, ldo, wld, woff);
 }
 
 // Sorted list of the blocks set in each query's selection bitset (list [T, L], cnt [T]); one 256-thread block per

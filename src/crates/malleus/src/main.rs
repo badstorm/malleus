@@ -281,6 +281,23 @@ enum Cmd {
     },
     /// Compare the WMMA prefill GEMM against the reference MLS4 GEMM on random data
     KernelTest,
+    /// Time the vision tower on one image (`MALLEUS_KTIME=1` for the time per kernel) and save or compare its rows
+    BenchVision {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        image: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+        #[arg(long, default_value_t = 2048)]
+        max_patches: usize,
+        /// Write the merged rows (f32) to this file
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Compare the merged rows with a file written by `--save`
+        #[arg(long)]
+        against: Option<PathBuf>,
+    },
     /// Check that a speculative verify is exact: the logits of 2..=6 tokens verified in one step against the same
     /// tokens fed one at a time, bit for bit. Exits non-zero when a row differs.
     SpecExact {
@@ -2330,6 +2347,59 @@ fn run(
     Ok(())
 }
 
+fn bench_vision(
+    model: &Path,
+    image: &Path,
+    runs: usize,
+    max_patches: usize,
+    save: Option<&Path>,
+    against: Option<&Path>,
+) -> Result<()> {
+    use malleus_model::image_pre::{PreConfig, decode, preprocess_rgb};
+    let m = load_model(model)?;
+    let v = m.vision.as_ref().context("model has no generic vision tower")?;
+    let (rgb, h, w) = decode(&std::fs::read(image)?, &PreConfig::default())?;
+    let pc = PreConfig {
+        max_pixels: max_patches * v.cfg.patch * v.cfg.patch,
+        ..Default::default()
+    };
+    let pre = preprocess_rgb(&rgb, h, w, &pc)?;
+    println!(
+        "image {w}x{h}: grid {}x{}, {} patches",
+        pre.grid_h,
+        pre.grid_w,
+        pre.n_patches()
+    );
+    let mut merged = None;
+    for r in 0..runs.max(1) {
+        // The first encode pays the allocations; the time per kernel is the last one's.
+        if r + 1 == runs.max(1) {
+            malleus_hip::ktime::section("encode", 1)?;
+        }
+        let t0 = Instant::now();
+        merged = Some(v.encode(&m.k, &pre)?.1);
+        println!("encode {r}: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+    }
+    malleus_hip::ktime::section("end", 1)?;
+    malleus_hip::ktime::report(20)?;
+    let mg = merged.context("no encode")?;
+    let mg = mg.download::<f32>(mg.len() / 4)?;
+    if let Some(p) = save {
+        std::fs::write(p, mg.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    }
+    if let Some(p) = against {
+        let r = read_f32(p)?;
+        anyhow::ensure!(r.len() == mg.len(), "{} values against {}", mg.len(), r.len());
+        let max = mg.iter().zip(&r).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!(
+            "against {}: max|d| {max:.3e}, rel {:.3e}",
+            p.display(),
+            rel_err(&mg, &r)
+        );
+    }
+    Ok(())
+}
+
 fn bench_bw(gb: f64) -> Result<()> {
     use malleus_hip::{Arg, DeviceBuffer, Event, Stream};
     let arch = select_device()?;
@@ -4218,6 +4288,14 @@ fn main() -> Result<()> {
         }
         Cmd::BenchBw { gb } => bench_bw(gb)?,
         Cmd::KernelTest => kernel_test()?,
+        Cmd::BenchVision {
+            model,
+            image,
+            runs,
+            max_patches,
+            save,
+            against,
+        } => bench_vision(&model, &image, runs, max_patches, save.as_deref(), against.as_deref())?,
         Cmd::Bench {
             model,
             decode,

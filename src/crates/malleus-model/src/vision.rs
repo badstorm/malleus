@@ -93,6 +93,13 @@ fn f32s(n: usize) -> Result<DeviceBuffer> {
     Ok(DeviceBuffer::alloc(n * 4)?)
 }
 
+/// The tower's GEMMs and attention on WMMA (#301); `MALLEUS_VISION_WMMA=0` keeps the scalar kernels.
+fn wmma() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("MALLEUS_VISION_WMMA").map_or(true, |v| v != "0"));
+    *ON
+}
+
 impl VisionModel {
     pub fn load(cfg: VisionConfig, src: &dyn TensorSource, prefix: &str) -> Result<Self> {
         let bytes = std::cell::Cell::new(0usize);
@@ -211,17 +218,34 @@ impl VisionModel {
         t: usize,
         act: i32,
     ) -> Result<()> {
-        let grid = (l.n.div_ceil(8) as u32, t.div_ceil(8) as u32, 1);
-        let args: [Arg; 7] = [
-            out.into(),
-            x.into(),
-            (&l.w).into(),
-            t.into(),
-            l.n.into(),
-            l.k.into(),
-            0i32.into(),
-        ];
-        k.get("gemm_bf16").launch(grid, (256, 1, 1), 0, s, &args)?;
+        if wmma() {
+            let args: [Arg; 10] = [
+                out.into(),
+                x.into(),
+                (&l.w).into(),
+                t.into(),
+                l.n.into(),
+                l.k.into(),
+                l.k.into(),
+                l.n.into(),
+                0i32.into(),
+                0i32.into(),
+            ];
+            let grid = (l.n.div_ceil(64) as u32, t.div_ceil(64) as u32, 1);
+            k.get("gemm_bf16_wmma_h").launch(grid, (256, 1, 1), 0, s, &args)?;
+        } else {
+            let grid = (l.n.div_ceil(8) as u32, t.div_ceil(8) as u32, 1);
+            let args: [Arg; 7] = [
+                out.into(),
+                x.into(),
+                (&l.w).into(),
+                t.into(),
+                l.n.into(),
+                l.k.into(),
+                0i32.into(),
+            ];
+            k.get("gemm_bf16").launch(grid, (256, 1, 1), 0, s, &args)?;
+        }
         let n = t * l.n;
         k.get("bias_act").launch(
             (n.div_ceil(256) as u32, 1, 1),
@@ -313,20 +337,21 @@ impl VisionModel {
                     c.rope_theta.into(),
                 ],
             )?;
-            k.get("vision_attention").launch(
-                (p as u32, c.heads as u32, 1),
-                (256, 1, 1),
-                0,
-                &s,
-                &[
-                    (&att).into(),
-                    (&qkv).into(),
-                    p.into(),
-                    c.heads.into(),
-                    hd.into(),
-                    scale.into(),
-                ],
-            )?;
+            let args: [Arg; 6] = [
+                (&att).into(),
+                (&qkv).into(),
+                p.into(),
+                c.heads.into(),
+                hd.into(),
+                scale.into(),
+            ];
+            if wmma() && hd <= 80 {
+                let grid = (p.div_ceil(64) as u32, c.heads as u32, 1);
+                k.get("vision_attention_wmma").launch(grid, (128, 1, 1), 0, &s, &args)?;
+            } else {
+                k.get("vision_attention")
+                    .launch((p as u32, c.heads as u32, 1), (256, 1, 1), 0, &s, &args)?;
+            }
             self.linear(k, &s, &hn, &att, &b.proj, p, 0)?;
             k.get("add_inplace").launch(
                 ((p * h).div_ceil(256) as u32, 1, 1),
