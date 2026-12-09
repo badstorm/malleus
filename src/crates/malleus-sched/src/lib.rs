@@ -1230,7 +1230,7 @@ impl Worker {
         let max_snaps = self.max_snaps;
         let model = &self.model;
         if act.req.cancel.load(Ordering::Relaxed) {
-            self.slots[act.slot].reset(model)?;
+            // No reset: between pieces `cached` matches the session, so the next turn resumes from it (#296).
             act.reason = FinishReason::Cancelled;
             act.prefill_s = act.t0.elapsed().as_secs_f64();
             act.t1 = Instant::now();
