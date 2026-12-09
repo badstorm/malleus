@@ -547,7 +547,7 @@ fn prefill_chunk(model: &Model) -> usize {
 }
 
 /// The `(start, end)` blocks an image occupies in the expanded prompt.
-fn image_blocks(inserts: &[(usize, DeviceBuffer)], hidden: usize) -> Vec<(usize, usize)> {
+fn image_blocks(inserts: &[(usize, Arc<DeviceBuffer>)], hidden: usize) -> Vec<(usize, usize)> {
     inserts.iter().map(|(s, b)| (*s, *s + b.len() / (hidden * 4))).collect()
 }
 
@@ -638,6 +638,56 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// Device budget of the encoded-image cache (`MALLEUS_IMAGE_CACHE_MIB`): ~4 MB an image on Qwen4 at 1976 patches.
+const DEFAULT_IMAGE_CACHE_MIB: usize = 128;
+
+/// One image's rows as the tower left them, with the grid the expansion and the positions need: the merged grid for
+/// the generic tower, the patch grid for Hy4, unused for Inkling-2.
+#[derive(Clone)]
+struct Encoded {
+    rows: usize,
+    grid: (usize, usize),
+    buf: Arc<DeviceBuffer>,
+}
+
+/// The images encoded last, so one already in the conversation is not encoded again on every turn (#300).
+/// Keyed by the bytes' hash and length and the patch cap; least recently used last out, under a byte budget.
+struct ImageCache {
+    budget: usize,
+    bytes: usize,
+    entries: Vec<((u64, usize, usize), Encoded)>,
+}
+
+impl ImageCache {
+    fn new(budget: usize) -> Self {
+        ImageCache {
+            budget,
+            bytes: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, key: (u64, usize, usize)) -> Option<Encoded> {
+        let i = self.entries.iter().position(|(k, _)| *k == key)?;
+        let e = self.entries.remove(i);
+        self.entries.push(e.clone());
+        Some(e.1)
+    }
+
+    fn put(&mut self, key: (u64, usize, usize), e: Encoded) {
+        let len = e.buf.len();
+        if len > self.budget {
+            return;
+        }
+        self.entries.push((key, e));
+        self.bytes += len;
+        while self.bytes > self.budget {
+            let (_, old) = self.entries.remove(0);
+            self.bytes -= old.buf.len();
+        }
+    }
+}
+
 struct Worker {
     spec: Arc<ModelSpec>,
     model: Model,
@@ -657,6 +707,7 @@ struct Worker {
     /// Prompt tokens processed per step: the whole prefill chunk with one slot, a slice of it when several sessions
     /// take turns (`MALLEUS_PREFILL_QUANTUM`), because one piece is what a decoding session waits for.
     quantum: usize,
+    images: ImageCache,
 }
 
 /// One session and the prompt state that belongs to it. This split is what makes two requests independent on one
@@ -755,7 +806,7 @@ struct Active {
     mid: Option<usize>,
     image_req: bool,
     image_pos: Option<Vec<[i32; 3]>>,
-    image_inserts: Vec<(usize, DeviceBuffer)>,
+    image_inserts: Vec<(usize, Arc<DeviceBuffer>)>,
     /// The prompt as the cache keys it, when it differs from `req.prompt` (an image request, see `image_key`).
     key: Option<Vec<u32>>,
     t0: Instant,
@@ -913,7 +964,7 @@ impl Worker {
         // ones the vision tower's merge size implies.
         let image_req = !req.images.is_empty();
         let mut image_pos: Option<Vec<[i32; 3]>> = None;
-        let mut image_inserts: Vec<(usize, DeviceBuffer)> = Vec::new();
+        let mut image_inserts: Vec<(usize, Arc<DeviceBuffer>)> = Vec::new();
         // Each image's hash, for the key the prompt cache holds: `req.prompt` for a text request, the expanded prompt
         // with every image's rows replaced by markers of its bytes for an image request (`image_key`).
         let mut hashes = Vec::new();
@@ -953,12 +1004,25 @@ impl Worker {
                     continue;
                 }
                 let bytes = images.next().context("more image placeholders than images")?;
-                let (rgb, h, w) = decode(bytes, &PreConfig::default())?;
                 // The tower's attention is quadratic in the patches, so the image is reduced to a patch budget
                 // instead of the 16.7 Mpx the processor would accept (~65 000 patches, hours of GPU).
                 let max_patches = env_or("MALLEUS_VISION_MAX_PATCHES", DEFAULT_VISION_MAX_PATCHES).max(1);
                 let start = expanded.len();
-                hashes.push(image_hash(bytes));
+                let hash = image_hash(bytes);
+                hashes.push(hash);
+                let ikey = (hash, bytes.len(), max_patches);
+                if let Some(e) = self.images.get(ikey) {
+                    expanded.extend(std::iter::repeat_n(token, e.rows));
+                    if hy4_merge.is_some() {
+                        hgrids.push((1, e.grid.0, e.grid.1));
+                    } else if !inkling2 {
+                        grids.push(e.grid);
+                    }
+                    starts.push(start);
+                    merged.push(e.buf);
+                    continue;
+                }
+                let (rgb, h, w) = decode(bytes, &PreConfig::default())?;
                 if let Some(vis) = self.model.inkling2_vision() {
                     // The processor pads to a multiple of 40 rather than resizing, so the budget is expressed in
                     // 20x20 patches — what the tower's quadratic attention actually costs — and bounds the padded
@@ -987,7 +1051,14 @@ impl Worker {
                     let rows = pre.grid_h * pre.grid_w;
                     expanded.extend(std::iter::repeat_n(token, rows));
                     starts.push(start);
-                    merged.push(vis.encode(&self.model, &pre)?.1);
+                    let buf = Arc::new(vis.encode(&self.model, &pre)?.1);
+                    let e = Encoded {
+                        rows,
+                        grid: (0, 0),
+                        buf,
+                    };
+                    self.images.put(ikey, e.clone());
+                    merged.push(e.buf);
                     continue;
                 }
                 if hy4_merge.is_some() {
@@ -1007,7 +1078,14 @@ impl Worker {
                     expanded.extend(std::iter::repeat_n(token, rows));
                     hgrids.push((1, gh, gw));
                     starts.push(start);
-                    merged.push(DeviceBuffer::from_slice(&feat)?);
+                    let buf = Arc::new(DeviceBuffer::from_slice(&feat)?);
+                    let e = Encoded {
+                        rows,
+                        grid: (gh, gw),
+                        buf,
+                    };
+                    self.images.put(ikey, e.clone());
+                    merged.push(e.buf);
                     continue;
                 }
                 let vision = self.model.vision.as_ref().context("model has no vision tower")?;
@@ -1045,8 +1123,14 @@ impl Worker {
                 expanded.extend(std::iter::repeat_n(token, gh * gw));
                 grids.push((gh, gw));
                 starts.push(start);
-                let (_, m) = vision.encode(&self.model.k, &pre)?;
-                merged.push(m);
+                let buf = Arc::new(vision.encode(&self.model.k, &pre)?.1);
+                let e = Encoded {
+                    rows: gh * gw,
+                    grid: (gh, gw),
+                    buf,
+                };
+                self.images.put(ikey, e.clone());
+                merged.push(e.buf);
             }
             anyhow::ensure!(images.next().is_none(), "more images than image placeholders");
             if req.snapshot_at == Some(req.prompt.len()) {
@@ -1248,7 +1332,7 @@ impl Worker {
                     .iter()
                     .filter_map(|(s, b)| {
                         let rows = b.len() / (model.cfg.hidden * 4);
-                        (*s >= start && *s + rows <= start + len).then(|| (*s - start, b))
+                        (*s >= start && *s + rows <= start + len).then(|| (*s - start, &**b))
                     })
                     .collect();
                 model.forward_mm(sess, &act.req.prompt[start..start + len], pos, 1, &ins)?
@@ -1539,6 +1623,7 @@ fn build_worker(spec: &Arc<ModelSpec>, load: &mut impl FnMut(&ModelSpec) -> Resu
             quantum: 1,
             model,
             slots: Vec::new(),
+            images: ImageCache::new(0),
         });
     }
     // Sessions resident: `MALLEUS_SLOTS`, one session each, with the context split between them as a batched server
@@ -1607,6 +1692,7 @@ fn build_worker(spec: &Arc<ModelSpec>, load: &mut impl FnMut(&ModelSpec) -> Resu
         quantum,
         model,
         slots: sessions,
+        images: ImageCache::new(env_or("MALLEUS_IMAGE_CACHE_MIB", DEFAULT_IMAGE_CACHE_MIB) << 20),
     })
 }
 
