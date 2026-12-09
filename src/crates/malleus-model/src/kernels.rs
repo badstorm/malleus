@@ -241,6 +241,10 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
     ),
     ("mls1", &["gemv_mls1", "gemm_mls1"]),
     ("mls2", &["gemv_mls2", "gemm_mls2", "moe_gate_up2", "moe_down2"]),
+    (
+        "simd",
+        &["gemm_simd_mls4", "gemm_simd_mls8", "moe_gather_f32", "moe_gemm_expert"],
+    ),
     ("mls3", &["gemv_mls3", "gemm_mls3", "moe_gate_up3", "moe_down3"]),
     ("kda", &["kda_scan", "kda_conv_norm"]),
     (
