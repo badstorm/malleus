@@ -214,3 +214,110 @@ extern "C" __global__ void vision_attention(float* out, const float* qkv, int P,
     }
     out[((size_t)p * H + h) * D + d] = o / L;
 }
+
+// The same attention on WMMA (f16 operands, fp32 accumulation, online softmax in base 2): one block per 64 queries
+// of one head, four waves of 16 queries, keys staged 64 at a time. D <= 80, padded to 80 with zeros.
+typedef _Float16 vh16 __attribute__((ext_vector_type(16)));
+typedef float vf8 __attribute__((ext_vector_type(8)));
+
+extern "C" __global__ void __launch_bounds__(128) vision_attention_wmma(float* out, const float* qkv, int P, int H, int D,
+                                                                       float scale) {
+    constexpr int DP = 80, KT = 64, NF = DP / 16;
+    __shared__ __attribute__((aligned(16))) _Float16 ks[KT][DP + 8];
+    __shared__ __attribute__((aligned(16))) _Float16 vt[DP][KT + 8];
+    __shared__ __attribute__((aligned(16))) _Float16 ps[4][16][KT + 8];
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int h = blockIdx.y, q0 = blockIdx.x * 64 + wave * 16;
+    const size_t row = (size_t)3 * H * D;
+    // A operands: lane l holds query q0 + l % 16, 16 dims per fragment, pre-scaled for exp2.
+    vh16 qa[NF];
+    {
+        const float qs = scale * 1.4426950408889634f;
+        const float* qr = qkv + (size_t)min(q0 + lane % 16, P - 1) * row + (size_t)h * D;
+#pragma unroll
+        for (int f = 0; f < NF; ++f)
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int d = f * 16 + i;
+                qa[f][i] = (_Float16)(d < D ? qr[d] * qs : 0.f);
+            }
+    }
+    vf8 o[NF];
+#pragma unroll
+    for (int f = 0; f < NF; ++f) o[f] = (vf8){0, 0, 0, 0, 0, 0, 0, 0};
+    // Accumulator element i of a lane is row 2 i + lane / 16 and column lane % 16.
+    float m[8], l[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        m[i] = -INFINITY;
+        l[i] = 0.f;
+    }
+    for (int k0 = 0; k0 < P; k0 += KT) {
+        __syncthreads();
+        for (int e = tid; e < KT * DP; e += 128) {
+            const int r = e / DP, d = e % DP, j = k0 + r;
+            float kv = 0.f, vv = 0.f;
+            if (j < P && d < D) {
+                const float* kr = qkv + (size_t)j * row + (size_t)H * D + (size_t)h * D;
+                kv = kr[d];
+                vv = kr[(size_t)H * D + d];
+            }
+            ks[r][d] = (_Float16)kv;
+            vt[d][r] = (_Float16)vv;
+        }
+        __syncthreads();
+        vf8 s[4];
+#pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            s[f] = (vf8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int c = 0; c < NF; ++c) {
+                const vh16 b = *(const vh16*)&ks[f * 16 + lane % 16][c * 16];
+                s[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[c], b, s[f]);
+            }
+            if (k0 + f * 16 + lane % 16 >= P)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s[f][i] = -INFINITY;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float mx = fmaxf(fmaxf(s[0][i], s[1][i]), fmaxf(s[2][i], s[3][i]));
+            for (int x = 1; x < 16; x <<= 1) mx = fmaxf(mx, __shfl_xor(mx, x, 32));
+            const float mn = fmaxf(m[i], mx), c = exp2f(m[i] - mn);
+            float sum = 0.f;
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                const float p = exp2f(s[f][i] - mn);
+                s[f][i] = p;
+                sum += p;
+            }
+            for (int x = 1; x < 16; x <<= 1) sum += __shfl_xor(sum, x, 32);
+            l[i] = l[i] * c + sum;
+            m[i] = mn;
+#pragma unroll
+            for (int f = 0; f < NF; ++f) o[f][i] *= c;
+        }
+        // The probabilities go through LDS to become A operands (row per lane instead of column per lane).
+#pragma unroll
+        for (int f = 0; f < 4; ++f)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) ps[wave][2 * i + lane / 16][f * 16 + lane % 16] = (_Float16)s[f][i];
+        __syncthreads();
+#pragma unroll
+        for (int kc = 0; kc < KT / 16; ++kc) {
+            const vh16 pa = *(const vh16*)&ps[wave][lane % 16][kc * 16];
+#pragma unroll
+            for (int f = 0; f < NF; ++f) {
+                const vh16 b = *(const vh16*)&vt[f * 16 + lane % 16][kc * 16];
+                o[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, b, o[f]);
+            }
+        }
+    }
+#pragma unroll
+    for (int f = 0; f < NF; ++f)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int q = q0 + 2 * i + lane / 16, d = f * 16 + lane % 16;
+            if (q < P && d < D) out[((size_t)q * H + h) * D + d] = o[f][i] / l[i];
+        }
+}

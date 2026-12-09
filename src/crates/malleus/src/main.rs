@@ -281,6 +281,24 @@ enum Cmd {
     },
     /// Compare the WMMA prefill GEMM against the reference MLS4 GEMM on random data
     KernelTest,
+    /// Time the vision tower on one image (`MALLEUS_KTIME=1` for the time per kernel) and save or compare its rows;
+    /// without `--model`, the tower's kernels alone on random data at its shapes, scalar against WMMA
+    BenchVision {
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long)]
+        image: Option<PathBuf>,
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+        #[arg(long, default_value_t = 2048)]
+        max_patches: usize,
+        /// Write the merged rows (f32) to this file
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Compare the merged rows with a file written by `--save`
+        #[arg(long)]
+        against: Option<PathBuf>,
+    },
     /// Check that a speculative verify is exact: the logits of 2..=6 tokens verified in one step against the same
     /// tokens fed one at a time, bit for bit. Exits non-zero when a row differs.
     SpecExact {
@@ -2330,6 +2348,180 @@ fn run(
     Ok(())
 }
 
+fn bench_vision(
+    model: &Path,
+    image: &Path,
+    runs: usize,
+    max_patches: usize,
+    save: Option<&Path>,
+    against: Option<&Path>,
+) -> Result<()> {
+    use malleus_model::image_pre::{PreConfig, decode, preprocess_rgb};
+    let m = load_model(model)?;
+    let v = m.vision.as_ref().context("model has no generic vision tower")?;
+    let (rgb, h, w) = decode(&std::fs::read(image)?, &PreConfig::default())?;
+    let pc = PreConfig {
+        max_pixels: max_patches * v.cfg.patch * v.cfg.patch,
+        ..Default::default()
+    };
+    let pre = preprocess_rgb(&rgb, h, w, &pc)?;
+    println!(
+        "image {w}x{h}: grid {}x{}, {} patches",
+        pre.grid_h,
+        pre.grid_w,
+        pre.n_patches()
+    );
+    let mut merged = None;
+    for r in 0..runs.max(1) {
+        // The first encode pays the allocations; the time per kernel is the last one's.
+        if r + 1 == runs.max(1) {
+            malleus_hip::ktime::section("encode", 1)?;
+        }
+        let t0 = Instant::now();
+        merged = Some(v.encode(&m.k, &pre)?.1);
+        println!("encode {r}: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+    }
+    malleus_hip::ktime::section("end", 1)?;
+    malleus_hip::ktime::report(20)?;
+    let mg = merged.context("no encode")?;
+    let mg = mg.download::<f32>(mg.len() / 4)?;
+    if let Some(p) = save {
+        std::fs::write(p, mg.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+    }
+    if let Some(p) = against {
+        let r = read_f32(p)?;
+        anyhow::ensure!(r.len() == mg.len(), "{} values against {}", mg.len(), r.len());
+        let max = mg.iter().zip(&r).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!(
+            "against {}: max|d| {max:.3e}, rel {:.3e}",
+            p.display(),
+            rel_err(&mg, &r)
+        );
+    }
+    Ok(())
+}
+
+/// The Qwen vision tower's kernels at 1976 patches (depth 27, hidden 1152, 4304, 16 heads of 72), random data:
+/// the time of each and of one image, scalar against WMMA, and how far apart the two outputs are.
+fn bench_vision_kernels(runs: usize) -> Result<()> {
+    use malleus_hip::{Arg, DeviceBuffer, Stream};
+    let k = Kernels::load(&select_device()?)?;
+    let s = Stream::null();
+    let runs = runs.max(1);
+    let mut seed = 12345u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    };
+    let timed = |f: &dyn Fn() -> std::result::Result<(), malleus_hip::HipError>| -> Result<f64> {
+        f()?;
+        s.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..runs {
+            f()?;
+        }
+        s.synchronize()?;
+        Ok(t0.elapsed().as_secs_f64() * 1e3 / runs as f64)
+    };
+    let (p, h, inter, heads, hd) = (1976usize, 1152usize, 4304usize, 16usize, 72usize);
+    let gemms = [
+        ("patch_embed", p, h, 1536, 1),
+        ("qkv", p, 3 * h, h, 27),
+        ("proj", p, h, h, 27),
+        ("fc1", p, inter, h, 27),
+        ("fc2", p, h, inter, 27),
+        ("merger_fc1", p / 4, 4 * h, 4 * h, 1),
+        ("merger_fc2", p / 4, 2048, 4 * h, 1),
+    ];
+    let (mut old_ms, mut new_ms) = (0f64, 0f64);
+    println!(
+        "{:12} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10}",
+        "kernel", "T", "N", "K", "scalar ms", "wmma ms", "rel"
+    );
+    for (name, t, n, kd, layers) in gemms {
+        let x = DeviceBuffer::from_slice(&(0..t * kd).map(|_| rnd()).collect::<Vec<f32>>())?;
+        let w: Vec<u16> = (0..n * kd)
+            .map(|_| half::bf16::from_f32(rnd() * 0.05).to_bits())
+            .collect();
+        let w = DeviceBuffer::from_slice(&w)?;
+        let (o1, o2) = (DeviceBuffer::zeroed(t * n * 4)?, DeviceBuffer::zeroed(t * n * 4)?);
+        let a: [Arg; 7] = [
+            (&o1).into(),
+            (&x).into(),
+            (&w).into(),
+            t.into(),
+            n.into(),
+            kd.into(),
+            0i32.into(),
+        ];
+        let b: [Arg; 10] = [
+            (&o2).into(),
+            (&x).into(),
+            (&w).into(),
+            t.into(),
+            n.into(),
+            kd.into(),
+            kd.into(),
+            n.into(),
+            0i32.into(),
+            0i32.into(),
+        ];
+        let ms_a = timed(&|| {
+            let grid = (n.div_ceil(8) as u32, t.div_ceil(8) as u32, 1);
+            k.get("gemm_bf16").launch(grid, (256, 1, 1), 0, &s, &a)
+        })?;
+        let ms_b = timed(&|| {
+            let grid = (n.div_ceil(64) as u32, t.div_ceil(64) as u32, 1);
+            k.get("gemm_bf16_wmma_h").launch(grid, (256, 1, 1), 0, &s, &b)
+        })?;
+        let (r1, r2) = (o1.download::<f32>(t * n)?, o2.download::<f32>(t * n)?);
+        println!(
+            "{name:12} {t:5} {n:5} {kd:5} {ms_a:10.2} {ms_b:10.2} {:10.3e}",
+            rel_err(&r2, &r1)
+        );
+        old_ms += ms_a * layers as f64;
+        new_ms += ms_b * layers as f64;
+    }
+    let qkv = DeviceBuffer::from_slice(&(0..p * 3 * h).map(|_| rnd() * 2.0).collect::<Vec<f32>>())?;
+    let (o1, o2) = (DeviceBuffer::zeroed(p * h * 4)?, DeviceBuffer::zeroed(p * h * 4)?);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let a: [Arg; 6] = [
+        (&o1).into(),
+        (&qkv).into(),
+        p.into(),
+        heads.into(),
+        hd.into(),
+        scale.into(),
+    ];
+    let b: [Arg; 6] = [
+        (&o2).into(),
+        (&qkv).into(),
+        p.into(),
+        heads.into(),
+        hd.into(),
+        scale.into(),
+    ];
+    let ms_a = timed(&|| {
+        k.get("vision_attention")
+            .launch((p as u32, heads as u32, 1), (256, 1, 1), 0, &s, &a)
+    })?;
+    let ms_b = timed(&|| {
+        let grid = (p.div_ceil(64) as u32, heads as u32, 1);
+        k.get("vision_attention_wmma").launch(grid, (128, 1, 1), 0, &s, &b)
+    })?;
+    let (r1, r2) = (o1.download::<f32>(p * h)?, o2.download::<f32>(p * h)?);
+    println!(
+        "{:12} {p:5} {:5} {hd:5} {ms_a:10.2} {ms_b:10.2} {:10.3e}",
+        "attention",
+        heads,
+        rel_err(&r2, &r1)
+    );
+    old_ms += ms_a * 27.0;
+    new_ms += ms_b * 27.0;
+    println!("one image, GEMMs and attention: {old_ms:.0} ms scalar, {new_ms:.0} ms WMMA");
+    Ok(())
+}
+
 fn bench_bw(gb: f64) -> Result<()> {
     use malleus_hip::{Arg, DeviceBuffer, Event, Stream};
     let arch = select_device()?;
@@ -4218,6 +4410,20 @@ fn main() -> Result<()> {
         }
         Cmd::BenchBw { gb } => bench_bw(gb)?,
         Cmd::KernelTest => kernel_test()?,
+        Cmd::BenchVision {
+            model,
+            image,
+            runs,
+            max_patches,
+            save,
+            against,
+        } => match (model, image) {
+            (Some(model), Some(image)) => {
+                bench_vision(&model, &image, runs, max_patches, save.as_deref(), against.as_deref())?
+            }
+            (None, None) => bench_vision_kernels(runs)?,
+            _ => anyhow::bail!("bench-vision takes --model and --image together, or neither"),
+        },
         Cmd::Bench {
             model,
             decode,
