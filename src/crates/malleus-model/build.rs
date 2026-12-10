@@ -9,7 +9,7 @@ fn skip_for(arch: &str, stem: &str) -> bool {
 
 fn main() {
     let rocm = std::env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
-    let targets = std::env::var("MALLEUS_GPU_TARGETS").unwrap_or_else(|_| "gfx1150;gfx1151".into());
+    let targets = std::env::var("MALLEUS_GPU_TARGETS").unwrap_or_else(|_| "gfx90c;gfx1150;gfx1151".into());
     let kdir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../kernels");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=MALLEUS_GPU_TARGETS");
