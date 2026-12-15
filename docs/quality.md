@@ -28,6 +28,12 @@ Every published file (a new model, a new conversion, a new calibration) is compa
 | Tokens | `golden`, and `eval` where its blobs exist | bf16 logits from `scripts/golden.py`, or `scripts/ref_layerwise.py` when the model does not fit | how far the file drifted |
 | Tasks | `task_compare` on `bench/code-set.jsonl` (`--n 3 --think`); `session_replay` when a failed session is on record | the bf16 checkpoint served by a provider pinned to bf16 with no fallback (`"provider": {"quantizations": ["bf16"], "allow_fallbacks": false}`) | whether the drift costs work, and whose limit a failure is |
 
+- **The task level decides the publication.** A file goes public on Hugging Face only after its task comparison
+  with bf16; the token level is the diagnosis and the regression gate for engine changes, not the verdict on a
+  file.
+- The **Hugging Face model card** carries the task comparison: the task set, the answers per task, the settings
+  (sampling, token limit, thinking), the scores of both arms with the kind of failure, the date, the engine
+  version and the machine.
 - Both arms run with the same sampling, the same token limit and the same thinking setting.
 - Read the failures, not only the total: a reply cut at the token limit is not wrong code, and a failure both arms
   share is the model's.
