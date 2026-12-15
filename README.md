@@ -36,6 +36,22 @@ it, and quality sits at `Q4_K_M`.
 
 The numbers, with the machine and the method, are on each [model page](docs/models/README.md).
 
+## How we test quality
+
+A 4-bit file is worth running only if it still does the work, so every published file is measured against **the
+bf16 checkpoint of the same weights**, at two levels:
+
+- **Token by token** (`golden`, `eval`): the same prompts through our file and through a bf16 reference, compared by
+  KL divergence, argmax and top-1 at every position. It says how far the file drifted.
+- **On real work** (`task_compare`, `session_replay`): the same coding tasks with unit tests, and the same agent
+  turns, several answers each, on our file and on the bf16 checkpoint served elsewhere (pinned to bf16, no
+  fallback), scored by a checker and not by eye. It says whether the drift costs anything, and when both fail, the
+  limit is the model's and not the quantization's.
+
+On Qwen4-35B-A3B the file agrees with bf16 on 83 % of positions, and on the coding set it passes 30 of 36 answers
+against 31 for the bf16 checkpoint ([details](docs/models/qwen4-35b-a3b.md#quality-gfx1150)). The rule, the gates
+and the commands are in [quality](docs/quality.md#against-bf16).
+
 ## Quick start
 
 Requirements: Linux x86_64 with the `amdgpu` driver (`/dev/kfd` and a render node the user can open), glibc 2.34

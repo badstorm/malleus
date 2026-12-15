@@ -44,6 +44,20 @@ v0.1.9 loads it and gives the same gates as `main`.
 | `golden --decode` | 78.96 %, KL 8.22 | 82.83 %, KL 5.29 | 79.96 %, KL 3.04 | **744/903 (82.39 %), KL 2.63** |
 | `spec-exact` | identical | identical | identical | **identical** |
 
+On tasks (#316, 2026-12-12, v0.3.0, gfx1150, the published file against the bf16 checkpoint served elsewhere and
+pinned to bf16): `bench/code-set.jsonl`, 12 tasks × 3 answers, thinking on, 16K tokens, temperature 0.6, top-p 0.95,
+top-k 20.
+
+| | published file | bf16 |
+|---|---|---|
+| Passed | **30/36** | 31/36 |
+| Cut at the token limit, still reasoning | 4 | 2 |
+| Wrong code | 2 | 3 |
+
+`session_replay` on a recorded agent loop: at the first repetition the file picks the right next call 9/10 (10/10
+greedy) against 6/10 (7/10) for bf16; with the loop already in context both arms repeat it 10/10. The loop is the
+model's, not the quantization's.
+
 The decode column is `main` after #273 (2026-12-06): the three-kernel MLS4 mixers sum in a new order, so the worst
 single-position KL moved from 2.12 to 2.63 with the same argmax.
 
