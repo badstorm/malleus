@@ -48,9 +48,9 @@ bf16 checkpoint of the same weights**, at two levels:
   fallback), scored by a checker and not by eye. It says whether the drift costs anything, and when both fail, the
   limit is the model's and not the quantization's.
 
-On Qwen4-35B-A3B the file agrees with bf16 on 83 % of positions, and on the coding set it passes 30 of 36 answers
-against 31 for the bf16 checkpoint ([details](docs/models/qwen4-35b-a3b.md#quality-gfx1150)). The rule, the gates
-and the commands are in [quality](docs/quality.md#against-bf16).
+The second level is the one that decides: a model goes public only after its file has been compared with bf16 on
+real tasks, and its Hugging Face card carries the result. The rule, the gates and the commands are in
+[quality](docs/quality.md#against-bf16).
 
 ## Quick start
 
