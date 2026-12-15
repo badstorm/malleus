@@ -174,6 +174,10 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
 
 - `malleus golden` (KL / argmax / top-1 against the reference blobs). Where possible, aim for
   **bitwise-identical** and verify it.
+- **Every published model file is measured against the bf16 checkpoint of the same weights**, at the token level
+  (`golden`) and on tasks (`bench/task_compare.py` on `bench/code-set.jsonl`, our file against bf16 served
+  elsewhere), as in [docs/quality.md](docs/quality.md#against-bf16). A page without the task level says
+  "not measured".
 - `malleus spec-exact` for changes to the decode kernels, the verify or the rollback: every row of a speculative
   verify, and every token committed through the speculative loop, must stay **bit-identical** to the serial
   step (it exits non-zero otherwise). Drafts only propose; the text at temperature 0 must not depend on them.

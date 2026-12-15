@@ -18,7 +18,28 @@ They run on both architectures; the golden blobs are published next to the model
 | `task_compare` | Before a release: the same tasks on our file and on the bf16 checkpoint, N answers each, scored by a checker per task. `code-set.jsonl` holds 12 coding tasks with unit tests (edge cases, time limits). | `bench/task_compare.py run --arm <json> --set bench/code-set.jsonl --n 3 --think --out <file>`, then `score` |
 | `needle` | Long-context recall over HTTP, on any engine: a unique fact at 1/3 or 2/3 of a long filler, question in English, fresh nonce. | `bench/needle.py <url> --api-key K --filler <text> --chars 32000,131000,520000 --pos 0.5` |
 
-Notes: `golden` and `eval` compare against the bf16 checkpoint, so their blobs must be re-generated when a model
+## Against bf16
+
+Every published file (a new model, a new conversion, a new calibration) is compared with the bf16 checkpoint of the
+**same** weights, at both levels:
+
+| Level | Gates | Reference | What it answers |
+|---|---|---|---|
+| Tokens | `golden`, and `eval` where its blobs exist | bf16 logits from `scripts/golden.py`, or `scripts/ref_layerwise.py` when the model does not fit | how far the file drifted |
+| Tasks | `task_compare` on `bench/code-set.jsonl` (`--n 3 --think`); `session_replay` when a failed session is on record | the bf16 checkpoint served by a provider pinned to bf16 with no fallback (`"provider": {"quantizations": ["bf16"], "allow_fallbacks": false}`) | whether the drift costs work, and whose limit a failure is |
+
+- Both arms run with the same sampling, the same token limit and the same thinking setting.
+- Read the failures, not only the total: a reply cut at the token limit is not wrong code, and a failure both arms
+  share is the model's.
+- The model page carries both levels with the date, the engine version, the file, the flags and the machine; the
+  answers and the discussion go into the issue.
+- Weights that differ from the base model (a merged adapter, a fine-tune) get their own reference: the golden blobs
+  are regenerated from that bf16, never borrowed from the base model.
+- With no bf16 endpoint for the weights, the page says the task level is "not measured", and why.
+
+## Notes
+
+`golden` and `eval` compare against the bf16 checkpoint, so their blobs must be re-generated when a model
 changes. `quality_api` needs an engine that already supports `top_logprobs` (not ours yet). A gate that is red on a
 claim that was never tested is not a regression: `golden-long` at 11K covers the gather threshold, and recall beyond
 32K is covered by `idx-recall` up to 256K.
