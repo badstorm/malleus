@@ -1782,6 +1782,23 @@ impl Engine {
             }
             let _ = ready_tx.send(Ok(()));
             loop {
+                // A lost context fails every later request; only a restart recovers it (#336).
+                if let Some(err) = malleus_device::device_lost() {
+                    while let Ok(cmd) = rx.try_recv() {
+                        route(cmd, &mut pending, &mut deferred, &q2);
+                    }
+                    let message = format!("the GPU is in an unrecoverable state ({err}); the server is restarting");
+                    for act in active.drain(..) {
+                        let _ = act.req.events.send(Event::Error(message.clone()));
+                    }
+                    for req in pending.drain(..) {
+                        let _ = req.events.send(Event::Error(message.clone()));
+                    }
+                    eprintln!("{message}: the process exits so the service manager starts a fresh one");
+                    // Lets the API threads deliver those errors.
+                    std::thread::sleep(Duration::from_secs(1));
+                    std::process::exit(70);
+                }
                 if active.is_empty() && pending.is_empty() && deferred.is_empty() {
                     // Nothing to do: sleep on the channel, as an idle service must.
                     match rx.recv() {
