@@ -107,6 +107,11 @@ or more inside it is cut to its first copy. Which turns keep their reasoning is 
 `chat_template_kwargs.preserve_thinking` reaches it as it is. The engine does not drop past reasoning on its own,
 because on Qwen4 the dropped turns render as empty think blocks and the model learns from them to stop reasoning.
 
+A reasoning written in a `<think>` block can carry a sequence-repeat penalty (#341): `dry_multiplier` (0 off),
+`dry_base` (1.75) and `dry_allowed_length` (32 tokens) in the request, or `MALLEUS_DRY_*` for every request. It applies
+only while the reasoning is open and matches only against that reasoning, so a loop of any period is broken while an
+answer or an edit that repeats what it read is not touched.
+
 A reasoning budget caps the reasoning, not the answer: `reasoning.max_tokens` (OpenAI style) or
 `thinking.budget_tokens` (Anthropic style). When the reasoning is still open at the budget, the engine closes it and
 the model answers with the tokens left of `max_tokens`, instead of ending with no answer (#317).
