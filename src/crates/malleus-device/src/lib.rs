@@ -186,6 +186,15 @@ pub fn synchronize() -> Result<()> {
     }
 }
 
+/// The error that left the device unusable until the process restarts, if any (#336).
+pub fn device_lost() -> Option<String> {
+    match active() {
+        #[cfg(feature = "hip")]
+        Kind::Hip => malleus_hip::device_lost().map(|e| e.to_string()),
+        _ => None,
+    }
+}
+
 /// Free and total bytes the backend can hand out.
 pub fn mem_info() -> Result<(usize, usize)> {
     match active() {

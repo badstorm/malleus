@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 mod ffi {
     use super::*;
@@ -103,10 +103,36 @@ impl std::error::Error for HipError {}
 
 pub type Result<T> = std::result::Result<T, HipError>;
 
+/// Codes after which every later HIP call fails (#336).
+const STICKY: [c_int; 5] = [
+    700, // hipErrorIllegalAddress
+    702, // hipErrorLaunchTimeOut
+    709, // hipErrorContextIsDestroyed
+    710, // hipErrorAssert
+    719, // hipErrorLaunchFailure
+];
+
+/// The first sticky code seen, 0 while the device is usable.
+static LOST: AtomicI32 = AtomicI32::new(0);
+
+/// The first sticky error of this process, if any.
+pub fn device_lost() -> Option<HipError> {
+    match LOST.load(Ordering::Relaxed) {
+        0 => None,
+        code => Some(HipError {
+            code,
+            what: "an earlier call".to_string(),
+        }),
+    }
+}
+
 fn check(code: ffi::HipError, what: &str) -> Result<()> {
     if code == 0 {
         Ok(())
     } else {
+        if STICKY.contains(&code) {
+            let _ = LOST.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
+        }
         Err(HipError {
             code,
             what: what.to_string(),
