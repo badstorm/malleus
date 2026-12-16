@@ -253,8 +253,10 @@ extern "C" __global__ void dsv_route(int* ids, float* wts, const float* scores, 
         float bestv = -INFINITY;
         for (int e = 0; e < experts; ++e) {
             if (used[e]) continue;
-            const float v = sc[e] + (bias ? bias[e] : 0.f);
-            if (v > bestv) {
+            const float r = sc[e] + (bias ? bias[e] : 0.f);
+            // NaN ranks as -inf and the first untaken expert always qualifies (#335).
+            const float v = isnan(r) ? -INFINITY : r;
+            if (best < 0 || v > bestv) {
                 bestv = v;
                 best = e;
             }

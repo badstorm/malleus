@@ -4106,6 +4106,139 @@ fn kernel_test() -> Result<()> {
             println!("inkling2_vis_scale rel err {:.2e}", rel_err(&want, &got));
         }
     }
+    router_nan_test(&k, &s)?;
+    Ok(())
+}
+
+/// The routers on non-finite rows: ids in range and distinct, finite rows unchanged (#335).
+fn router_nan_test(k: &Kernels, s: &malleus_device::Stream) -> Result<()> {
+    use malleus_device::DeviceBuffer;
+    let (e, topk) = (256usize, 8usize);
+    let mut seed = 777u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    };
+    // Rows: all NaN, the first half NaN, all -inf, finite with ties, finite.
+    let mut rows: Vec<Vec<f32>> = vec![
+        vec![f32::NAN; e + 1],
+        (0..=e)
+            .map(|i| if i < e / 2 { f32::NAN } else { rnd() * 3.0 })
+            .collect(),
+        vec![f32::NEG_INFINITY; e + 1],
+        (0..=e).map(|i| ((i * 7) % 5) as f32).collect(),
+        (0..=e).map(|_| rnd() * 3.0).collect(),
+    ];
+    rows[2][e] = 0.0;
+    let t = rows.len();
+    let flat: Vec<f32> = rows.concat();
+    let lg = DeviceBuffer::from_slice(&flat)?;
+    let bias = DeviceBuffer::from_slice(&vec![0f32; e])?;
+    // Top-k by `key`, ties to the lower index.
+    let top = |r: &[f32], key: &dyn Fn(f32) -> f32| -> Vec<i32> {
+        let mut o: Vec<usize> = (0..e).collect();
+        o.sort_by(|&a, &b| key(r[b]).total_cmp(&key(r[a])).then(a.cmp(&b)));
+        o[..topk].iter().map(|&x| x as i32).collect()
+    };
+    let sig = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let ident = |x: f32| x;
+    for (name, stride, shared) in [
+        ("moe_route", topk + 1, true),
+        ("moe_route_w", topk + 1, true),
+        ("moe_route_g", topk + 1, true),
+        ("inkling2_moe_route", topk, false),
+    ] {
+        let ids = DeviceBuffer::zeroed(t * stride * 4)?;
+        let w = DeviceBuffer::zeroed(t * stride * 4)?;
+        let f = k.get(name);
+        match name {
+            "moe_route" | "moe_route_w" => f.launch(
+                (t as u32, 1, 1),
+                (if name == "moe_route" { 256 } else { 32 }, 1, 1),
+                0,
+                s,
+                &[(&ids).into(), (&w).into(), (&lg).into(), e.into(), topk.into()],
+            )?,
+            // One group: the group pick is the identity.
+            "moe_route_g" => f.launch(
+                (t as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                s,
+                &[
+                    (&ids).into(),
+                    (&w).into(),
+                    (&lg).into(),
+                    (&bias).into(),
+                    e.into(),
+                    topk.into(),
+                    1usize.into(),
+                    1usize.into(),
+                    1.0f32.into(),
+                    (e + 1).into(),
+                    1i32.into(),
+                ],
+            )?,
+            _ => {
+                // inkling2_moe_route reads [T, E] rows.
+                let packed: Vec<f32> = rows.iter().flat_map(|r| r[..e].iter().copied()).collect();
+                let lp = DeviceBuffer::from_slice(&packed)?;
+                f.launch(
+                    (t as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    s,
+                    &[
+                        (&ids).into(),
+                        (&w).into(),
+                        (&lp).into(),
+                        (&bias).into(),
+                        e.into(),
+                        topk.into(),
+                        1.0f32.into(),
+                    ],
+                )?;
+                s.synchronize()?;
+            }
+        }
+        s.synchronize()?;
+        let got = ids.download::<i32>(t * stride)?;
+        for (r, row) in rows.iter().enumerate() {
+            let routed = &got[r * stride..r * stride + topk];
+            let mut seen = routed.to_vec();
+            seen.sort_unstable();
+            seen.dedup();
+            anyhow::ensure!(
+                routed.iter().all(|&x| (0..e as i32).contains(&x)) && seen.len() == topk,
+                "{name} row {r}: routed ids {routed:?} out of range or repeated"
+            );
+            if shared {
+                anyhow::ensure!(
+                    got[r * stride + topk] == e as i32,
+                    "{name} row {r}: shared slot is not {e}"
+                );
+            }
+            // The NaN half ranks below every finite logit.
+            let key: &dyn Fn(f32) -> f32 = if name == "moe_route_g" || name == "inkling2_moe_route" {
+                &sig
+            } else {
+                &ident
+            };
+            let want = match r {
+                1 => {
+                    let mut o: Vec<usize> = (e / 2..e).collect();
+                    o.sort_by(|&a, &b| key(row[b]).total_cmp(&key(row[a])).then(a.cmp(&b)));
+                    Some(o[..topk].iter().map(|&x| x as i32).collect::<Vec<_>>())
+                }
+                3 | 4 => Some(top(row, key)),
+                _ => None,
+            };
+            if let Some(want) = want {
+                anyhow::ensure!(routed == &want[..], "{name} row {r}: chose {routed:?}, want {want:?}");
+            }
+        }
+        println!("{name:<18} non-finite rows: ids in range, finite rows unchanged");
+    }
     Ok(())
 }
 

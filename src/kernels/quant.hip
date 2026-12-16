@@ -537,6 +537,9 @@ GEMV4_HL(4)
 GEMV4_HL(5)
 GEMV4_HL(6)
 
+// NaN ranks as -inf, so a non-finite row still picks in-range experts (#335).
+__device__ __forceinline__ float route_key(float x) { return isnan(x) ? -INFINITY : x; }
+
 // MoE router for one token per block: top-k of the E logits, weights softmax-renormalized over the k chosen (equal to
 // softmax, top-k, divide by the sum). Slot k is the shared expert (id E) weighted by sigmoid(logit E).
 extern "C" __global__ void __launch_bounds__(256) moe_route(int* ids, float* w, const float* logits, int E, int topk) {
@@ -551,7 +554,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_route(int* ids, float* w, 
         for (int e = threadIdx.x; e < E; e += 256) {
             bool taken = false;
             for (int c = 0; c < j; ++c) taken |= chosen[c] == e;
-            const float x = l[e];
+            const float x = route_key(l[e]);
             if (!taken && (x > v || (x == v && e < idx))) v = x, idx = e;
         }
         for (int o = 16; o > 0; o >>= 1) {
@@ -588,8 +591,14 @@ extern "C" __global__ void __launch_bounds__(32) moe_route_w(int* ids, float* w,
     const float* l = logits + (size_t)t * (E + 1);
     float v[32];
     const int per = (E + 31) / 32;
+    // Bit i: expert lane + 32 i is in range and untaken; a -inf mark would make -inf logits unselectable (#335).
+    unsigned live = 0;
 #pragma unroll
-    for (int i = 0; i < 32; ++i) v[i] = i < per && lane + 32 * i < E ? l[lane + 32 * i] : -INFINITY;
+    for (int i = 0; i < 32; ++i) {
+        const bool in = i < per && lane + 32 * i < E;
+        v[i] = in ? route_key(l[lane + 32 * i]) : -INFINITY;
+        live |= (unsigned)in << i;
+    }
     float m0 = 0.f, sum = 0.f;
     int chosen[32];
     float cv[32];
@@ -598,17 +607,13 @@ extern "C" __global__ void __launch_bounds__(32) moe_route_w(int* ids, float* w,
         int bi = 0x7fffffff;
 #pragma unroll
         for (int i = 0; i < 32; ++i)
-            if (v[i] > bv) bv = v[i], bi = lane + 32 * i;
+            if (((live >> i) & 1u) && (v[i] > bv || bi == 0x7fffffff)) bv = v[i], bi = lane + 32 * i;
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = __shfl_xor(bv, o, 32);
             const int oi = __shfl_xor(bi, o, 32);
             if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
         }
-        if ((bi & 31) == lane) {
-#pragma unroll
-            for (int i = 0; i < 32; ++i)
-                if (lane + 32 * i == bi) v[i] = -INFINITY;
-        }
+        if (bi < E && (bi & 31) == lane) live &= ~(1u << (bi / 32));
         if (j == 0) m0 = bv;
         chosen[j] = bi;
         cv[j] = bv;
@@ -642,7 +647,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_route_g(int* ids, float* w
     for (int e = threadIdx.x; e < E; e += 256) {
         const float s = 1.f / (1.f + expf(-l[e]));
         sv[e] = s;
-        sr[e] = s + bias[e];
+        sr[e] = route_key(s + bias[e]);
     }
     __syncthreads();
     // Group score: the sum of the two best of each group of E / ng experts, one warp per group (ng <= 8).
@@ -677,11 +682,12 @@ extern "C" __global__ void __launch_bounds__(256) moe_route_g(int* ids, float* w
         // The tg groups with the highest score; a tie goes to the lower index, as the expert tie-break does.
         for (int q = 0; q < 8; ++q) gsel[q] = 0;
         for (int g = 0; g < tg; ++g) {
-            int best = 0;
+            // The first untaken group always qualifies, so -inf scores cannot pick group 0 twice (#335).
+            int best = -1;
             float bv = -INFINITY;
             for (int q = 0; q < ng; ++q) {
                 const int taken = gsel[q] == 1;
-                if (!taken && (gs[q] > bv || (gs[q] == bv && q < best))) bv = gs[q], best = q;
+                if (!taken && (best < 0 || gs[q] > bv)) bv = gs[q], best = q;
             }
             gsel[best] = 1;
         }
