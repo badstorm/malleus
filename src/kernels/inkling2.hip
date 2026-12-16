@@ -518,7 +518,9 @@ extern "C" __global__ void __launch_bounds__(256) inkling2_moe_route(int* ids, f
         for (int e = threadIdx.x; e < E; e += 256) {
             bool taken = false;
             for (int c = 0; c < j; ++c) taken |= chosen[c] == e;
-            const float x = 1.f / (1.f + expf(-l[e])) + bias[e];
+            const float s = 1.f / (1.f + expf(-l[e])) + bias[e];
+            // NaN ranks as -inf, so the sentinel index never reaches the experts (#335).
+            const float x = isnan(s) ? -INFINITY : s;
             if (!taken && (x > v || (x == v && e < idx))) v = x, idx = e;
         }
         for (int o = 16; o > 0; o >>= 1) {
