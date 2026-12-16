@@ -254,11 +254,13 @@ def inverse_factor(h, damp):
         hd.diagonal().add_(damp * mean)
         l, info = torch.linalg.cholesky_ex(hd)
         if info == 0:
-            break
+            # An ill-conditioned H can factor while its fp32 inverse does not: damp more, as for H itself (#332).
+            hinv, info = torch.linalg.cholesky_ex(torch.cholesky_inverse(l), upper=True)
+            if info == 0:
+                break
         damp *= 4
     else:
         raise RuntimeError("H is not positive definite even with large damping")
-    hinv = torch.linalg.cholesky(torch.cholesky_inverse(l), upper=True)
     return hinv, dead
 
 
