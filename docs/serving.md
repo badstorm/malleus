@@ -112,6 +112,7 @@ A reasoning written in a `<think>` block can carry a sequence-repeat penalty (#3
 only while the reasoning is open and matches only against that reasoning, so a loop of any period is broken while an
 answer or an edit that repeats what it read is not touched.
 
-A reasoning budget caps the reasoning, not the answer: `reasoning.max_tokens` (OpenAI style) or
-`thinking.budget_tokens` (Anthropic style). When the reasoning is still open at the budget, the engine closes it and
+A reasoning budget caps the reasoning, not the answer: `reasoning.max_tokens` (OpenAI style),
+`thinking.budget_tokens` (Anthropic style), or the top-level field a coding agent sends to an OpenAI-compatible
+server, `thinking_token_budget`, `thinking_budget` or `thinking_budget_tokens` (#349; a negative value is no budget). When the reasoning is still open at the budget, the engine closes it and
 the model answers with the tokens left of `max_tokens`, instead of ending with no answer (#317).
