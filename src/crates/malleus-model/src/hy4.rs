@@ -861,10 +861,12 @@ fn e4m3(x: f32) -> f32 {
     sign * ((a / step).round() * step).min(MAX)
 }
 
+/// The routed experts per layer: the router's rows, which a banded file (#344) keeps whole while its experts are
+/// split across `down_proj.bandN`.
 fn h_experts(src: &dyn TensorSource) -> Result<usize> {
     let info = src
-        .info("model.layers.1.mlp.experts.down_proj")
-        .context("hy4 experts")?;
+        .info("model.layers.1.mlp.gate.weight")
+        .context("hy4 experts: no router in layer 1")?;
     Ok(info.shape[0])
 }
 
