@@ -3309,6 +3309,134 @@ fn kernel_test() -> Result<()> {
             assert!(err < 1e-3, "moe_w2a8 disagrees with the host reference");
         }
     }
+    // Expert bands (#344): six experts stored as MLS4 [0, 2), MLS3 [2, 4) and MLS2 [4, 6), each band in its own
+    // buffer. Each band kernel runs over every tile; it must match the host reference on its experts' rows and leave
+    // the other rows untouched.
+    {
+        use malleus_gguf::quant::{self, BLOCK, Int2Grid};
+        let (n, kd, ne) = (256usize, 1024usize, 6usize);
+        let rows_of = [3usize, 70, 0, 130, 5, 40];
+        let mut offs_v = vec![0i32];
+        for r in rows_of {
+            offs_v.push(offs_v.last().unwrap() + r as i32);
+        }
+        let p = *offs_v.last().unwrap() as usize;
+        let signs3 = quant::hadamard_signs(quant::HADAMARD_SEED);
+        let bits_of = |e: usize| [4usize, 4, 3, 3, 2, 2][e];
+        let rb = |b: usize| kd * b / 8;
+        let mut wdeq = vec![0f32; ne * n * kd];
+        let mut qe: Vec<Vec<u8>> = vec![];
+        let mut se: Vec<Vec<u16>> = vec![];
+        for e in 0..ne {
+            let b = bits_of(e);
+            let (mut q, mut sc) = (vec![0u8; n * rb(b)], vec![0u16; n * kd / BLOCK]);
+            for r in 0..n {
+                let mut row: Vec<f32> = (0..kd).map(|_| rnd()).collect();
+                quant::rotate_row(&mut row, &signs3);
+                for (g, grp) in row.as_chunks::<BLOCK>().0.iter().enumerate() {
+                    let gb = BLOCK * b / 8;
+                    let at = r * rb(b) + g * gb;
+                    let mut dq = [0f32; BLOCK];
+                    let s = match b {
+                        4 => {
+                            let (bits, s) = quant::quantize_group_int4(grp);
+                            q[at..at + gb].copy_from_slice(&bits);
+                            quant::dequant_int4(&bits, s, &mut dq);
+                            s
+                        }
+                        3 => {
+                            let (bits, s) = quant::quantize_group_int3(grp);
+                            q[at..at + gb].copy_from_slice(&bits);
+                            quant::dequant_int3(&bits, s, &mut dq);
+                            s
+                        }
+                        _ => {
+                            let (bits, s) = quant::quantize_group_int2(grp, Int2Grid::E2m1);
+                            q[at..at + gb].copy_from_slice(&bits);
+                            quant::dequant_int2(&bits, s, Int2Grid::E2m1, &mut dq);
+                            s
+                        }
+                    };
+                    // The kernels read the fp16 scale: the reference uses the same rounded value.
+                    let s16 = half::f16::from_f32(s);
+                    let k = s16.to_f32() / s;
+                    sc[r * (kd / BLOCK) + g] = s16.to_bits();
+                    let w = &mut wdeq[(e * n + r) * kd + g * BLOCK..(e * n + r) * kd + (g + 1) * BLOCK];
+                    for (o, d) in w.iter_mut().zip(dq) {
+                        *o = d * k;
+                    }
+                }
+            }
+            qe.push(q);
+            se.push(sc);
+        }
+        let x: Vec<f32> = (0..p * kd).map(|_| rnd() * 3.0).collect();
+        let xd = DeviceBuffer::from_slice(&x)?;
+        let (xq, xsc) = (DeviceBuffer::zeroed(p * kd)?, DeviceBuffer::zeroed(p * kd / 128 * 4)?);
+        k.get("rot_quant_i8").launch(
+            ((p * kd / 128) as u32, 1, 1),
+            (128, 1, 1),
+            0,
+            &s,
+            &[(&xq).into(), (&xsc).into(), (&xd).into(), (&signs).into(), kd.into()],
+        )?;
+        let xi: Vec<i8> = xq.download(p * kd)?;
+        let xs: Vec<f32> = xsc.download(p * kd / 128)?;
+        let owner = |row: usize| (0..ne).find(|&e| row < offs_v[e + 1] as usize).unwrap();
+        let mut reference = vec![0f32; p * n];
+        for a in 0..p {
+            let e = owner(a);
+            for r in 0..n {
+                reference[a * n + r] = (0..kd)
+                    .map(|kk| xi[a * kd + kk] as f32 * xs[a * (kd / 128) + kk / 128] * wdeq[(e * n + r) * kd + kk])
+                    .sum();
+            }
+        }
+        let offs = DeviceBuffer::from_slice(&offs_v)?;
+        for (bm, suffix) in [(64usize, ""), (32, "_m32"), (128, "_m128")] {
+            let mut tv = vec![];
+            for (e, &rows) in rows_of.iter().enumerate() {
+                for r0 in (0..rows).step_by(bm) {
+                    tv.extend([e as i32, r0 as i32]);
+                }
+            }
+            let nt = tv.len() / 2;
+            let (tiles, ntl) = (DeviceBuffer::from_slice(&tv)?, DeviceBuffer::from_slice(&[nt as i32])?);
+            for (lo, hi, b) in [(0usize, 2usize, 4usize), (2, 4, 3), (4, 6, 2)] {
+                let q: Vec<u8> = qe[lo..hi].concat();
+                let sc: Vec<u16> = se[lo..hi].concat();
+                let (qd, scd) = (DeviceBuffer::from_slice(&q)?, DeviceBuffer::from_slice(&sc)?);
+                let out = DeviceBuffer::zeroed(p * n * 4)?;
+                let name = format!("moe_w{b}a8{suffix}_band");
+                k.get(&name).launch(
+                    ((nt * n.div_ceil(128)) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &s,
+                    &[
+                        (&out).into(),
+                        (&xq).into(),
+                        (&xsc).into(),
+                        (&qd).into(),
+                        (&scd).into(),
+                        (&offs).into(),
+                        (&tiles).into(),
+                        (&ntl).into(),
+                        n.into(),
+                        kd.into(),
+                        (lo as i32).into(),
+                        (hi as i32).into(),
+                    ],
+                )?;
+                let got = out.download::<f32>(p * n)?;
+                let (r0, r1) = (offs_v[lo] as usize * n, offs_v[hi] as usize * n);
+                let err = rel_err(&got[r0..r1], &reference[r0..r1]);
+                let stray = got[..r0].iter().chain(&got[r1..]).filter(|v| **v != 0.0).count();
+                println!("P={p:4} {name:20} rel err {err:.2e}, {stray} values outside the band");
+                assert!(err < 1e-3 && stray == 0, "{name} disagrees with the host reference");
+            }
+        }
+    }
     // The one-wave rotation + quantizer must produce the same bytes as the 128-thread shared-memory one, which is
     // the reference the converter's host rotation agrees with: same arithmetic, same order, so the bytes are equal
     // rather than close.
