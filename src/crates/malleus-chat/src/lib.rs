@@ -27,6 +27,8 @@ pub struct Chat {
 pub struct RenderOptions<'a> {
     pub add_generation_prompt: bool,
     pub enable_thinking: Option<bool>,
+    /// Whether the template keeps the reasoning of earlier turns (`preserve_thinking`); None leaves its default.
+    pub preserve_thinking: Option<bool>,
     pub reasoning_effort: Option<&'a str>,
     pub tools: Option<&'a serde_json::Value>,
 }
@@ -36,6 +38,7 @@ impl Default for RenderOptions<'_> {
         RenderOptions {
             add_generation_prompt: true,
             enable_thinking: None,
+            preserve_thinking: None,
             reasoning_effort: None,
             tools: None,
         }
@@ -150,6 +153,9 @@ impl Chat {
         let mut ctx = json!({ "messages": messages, "add_generation_prompt": o.add_generation_prompt });
         if let Some(t) = o.enable_thinking {
             ctx["enable_thinking"] = json!(t);
+        }
+        if let Some(p) = o.preserve_thinking {
+            ctx["preserve_thinking"] = json!(p);
         }
         if let Some(r) = o.reasoning_effort {
             ctx["reasoning_effort"] = json!(self.effort_level(r));
@@ -429,6 +435,7 @@ mod tests {
         let opts = |t: Option<bool>, e: Option<&'static str>, prompt: bool| RenderOptions {
             add_generation_prompt: prompt,
             enable_thinking: t,
+            preserve_thinking: None,
             reasoning_effort: e,
             tools: None,
         };

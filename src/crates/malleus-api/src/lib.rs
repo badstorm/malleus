@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod history;
 pub mod text;
 
 use axum::extract::{DefaultBodyLimit, Query, State};
@@ -857,9 +858,13 @@ fn prepare(
                 .collect(),
         )
     });
+    let preserve_thinking = history::preserve_thinking(body);
+    let tidied = history::tidy(messages);
+    let messages = tidied.as_ref().unwrap_or(messages);
     let opts = RenderOptions {
         add_generation_prompt: true,
         enable_thinking: Some(thinking),
+        preserve_thinking,
         reasoning_effort: effort,
         tools: tools_conv.as_ref(),
     };
