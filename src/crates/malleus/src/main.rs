@@ -276,6 +276,22 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         keep: Vec<String>,
     },
+    /// Rewrite a hy4 model file with the routed experts of the planned layers in bands of MLS4, MLS3 and MLS2: each
+    /// layer's experts reordered (most used first) with the router rows, every band at its width (#344)
+    Band {
+        /// The hy4 model file to read (its routed experts are the 4-bit source)
+        #[arg(long)]
+        model: PathBuf,
+        /// The banded model file to write
+        #[arg(long)]
+        out: PathBuf,
+        /// JSON plan: `{"layers": {"<layer>": {"order": [...], "bands": [[experts, gate_up_bits, down_bits], ...]}}}`
+        #[arg(long)]
+        plan: PathBuf,
+        /// `scripts/calibrate.py --expert-low-widths` output: the experts of the 3- and 2-bit bands
+        #[arg(long)]
+        experts_from: Option<PathBuf>,
+    },
     /// Split a model file in two: the tensors whose name matches the pattern go to one file, the rest to the
     /// other. For the lookup tables that are read a row at a time and are shared between builds.
     Split {
@@ -5155,6 +5171,23 @@ fn main() -> Result<()> {
                     out.display()
                 );
             }
+        }
+        Cmd::Band {
+            model,
+            out,
+            plan,
+            experts_from,
+        } => {
+            let t0 = Instant::now();
+            let p = malleus_convert::band::read_plan(&plan)?;
+            let saved = malleus_convert::band::band(&model, &out, &p, experts_from.as_deref(), &|m| eprintln!("{m}"))?;
+            eprintln!(
+                "{} layers banded, {:.2} GB saved, {:.2} GB written in {:.0}s",
+                p.len(),
+                saved as f64 / 1e9,
+                std::fs::metadata(&out)?.len() as f64 / 1e9,
+                t0.elapsed().as_secs_f64()
+            );
         }
         Cmd::Split {
             model,
