@@ -135,3 +135,4 @@ marker, a reminder dropped when `notify` fails): each fault fails its own case.
 |---|---|---|---|---|---|---|---|---|
 | `tencent/hy4-flash` fp8 (2026-12-17) | OpenRouter, Tencent provider; pi 1.10.0, thinking medium | 100 | 6.4 min | 64 | 2 | 1 | 0 | 0 |
 | `qwen/qwen4-35b-a3b` bf16 (2026-12-17) | OpenRouter, Featherless provider; pi 1.10.0, thinking medium | 84.7 | 8.4 min | 52 | 1 | 1 | 0 | 0 |
+| `qwen4-35b-a3b-mls4` (2026-12-17) | gfx1150, Malleus 07a3590, ctx 409600, repeat cut on; pi 1.10.0, thinking medium | 98.6 | 48.8 min | 98 | 14 | 1 | 0 | 0 |
