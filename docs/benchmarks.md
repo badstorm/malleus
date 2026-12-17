@@ -133,3 +133,4 @@ parser that ignores the timezone fails 6 of the 16 parser cases.
 
 | model | server, engine | score | wall time | turns | tool errors | longest identical run | looping turns | nudges |
 |---|---|---|---|---|---|---|---|---|
+| `tencent/hy4-flash` fp8 (2026-12-17) | OpenRouter, Tencent provider; pi 1.10.0, thinking medium | 100 | 6.4 min | 64 | 2 | 1 | 0 | 0 |
