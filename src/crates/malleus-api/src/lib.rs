@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use text::{
     Delta, MessageSplitter, THINK_END, TOOL_START, holdback, openai_tool_calls, parse_message_output,
-    parse_message_output_prefilled, parse_output,
+    parse_message_output_prefilled, parse_output_with,
 };
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
@@ -700,6 +700,8 @@ struct Prepared {
     image_token: Option<u32>,
     thinking: bool,
     tools: bool,
+    /// The declared parameter types of the request's tools, which decide how a tool call's values are read.
+    schemas: text::ToolSchemas,
     /// The output is written in message tokens (`<|content_thinking|>`, `<|content_text|>`,
     /// `<|content_invoke_tool_json|>`, Inkling-2) instead of the `thinking` block and the XML tool calls.
     msg: bool,
@@ -923,6 +925,7 @@ fn prepare(
         image_token,
         thinking,
         tools: tools.is_some(),
+        schemas: text::ToolSchemas::from_tools(tools_conv.as_ref()),
         msg: chat.has_message_tokens(),
         no_think_prefill: !suffix.is_empty(),
         tail,
@@ -1380,7 +1383,7 @@ fn parse_turn(p: &Prepared, text: &str) -> text::Parsed {
             parse_message_output(text, p.tools)
         }
     } else {
-        parse_output(text, p.thinking, p.tools)
+        parse_output_with(text, p.thinking, p.tools, &p.schemas)
     }
 }
 
@@ -1551,6 +1554,7 @@ async fn completions(State(st): State<Shared>, h: HeaderMap, Json(body): Json<Va
         image_token: None,
         thinking: false,
         tools: false,
+        schemas: text::ToolSchemas::default(),
         // A raw completion returns the model's text as it is: no turn to split, and nothing appended after the
         // prompt itself.
         msg: false,
