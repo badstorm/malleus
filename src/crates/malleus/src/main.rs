@@ -3436,6 +3436,87 @@ fn kernel_test() -> Result<()> {
                 assert!(err < 1e-3 && stray == 0, "{name} disagrees with the host reference");
             }
         }
+        // The decode/verify GEMVs of the same bands on rotated fp32 rows: a tile of up to 6 rows per expert, the
+        // pairs in expert order. A verify row (grp) must equal the single-row step (grp1) bit for bit.
+        let rows_v = [1usize, 3, 0, 6, 2, 5];
+        let mut offv = vec![0i32];
+        for r in rows_v {
+            offv.push(offv.last().unwrap() + r as i32);
+        }
+        let pv = *offv.last().unwrap() as usize;
+        let xr: Vec<f32> = (0..pv * kd)
+            .map(|_| rnd() * 3.0)
+            .collect::<Vec<_>>()
+            .chunks(kd)
+            .flat_map(|r| {
+                let mut r = r.to_vec();
+                quant::rotate_row(&mut r, &signs3);
+                r
+            })
+            .collect();
+        let xrd = DeviceBuffer::from_slice(&xr)?;
+        let tv: Vec<i32> = (0..ne).filter(|&e| rows_v[e] > 0).flat_map(|e| [e as i32, 0]).collect();
+        let nt = tv.len() / 2;
+        let (tiles, ntl) = (DeviceBuffer::from_slice(&tv)?, DeviceBuffer::from_slice(&[nt as i32])?);
+        let (offd, perm) = (
+            DeviceBuffer::from_slice(&offv)?,
+            DeviceBuffer::from_slice(&(0..pv as i32).collect::<Vec<_>>())?,
+        );
+        let ownv = |row: usize| (0..ne).find(|&e| row < offv[e + 1] as usize).unwrap();
+        let mut refv = vec![0f32; pv * n];
+        for a in 0..pv {
+            let e = ownv(a);
+            for r in 0..n {
+                refv[a * n + r] = (0..kd).map(|kk| xr[a * kd + kk] * wdeq[(e * n + r) * kd + kk]).sum();
+            }
+        }
+        for (lo, hi, b) in [(0usize, 2usize, 4usize), (2, 4, 3), (4, 6, 2)] {
+            let q: Vec<u8> = qe[lo..hi].concat();
+            let sc: Vec<u16> = se[lo..hi].concat();
+            let (qd, scd) = (DeviceBuffer::from_slice(&q)?, DeviceBuffer::from_slice(&sc)?);
+            let mut outs = vec![];
+            for (kind, one) in [("gu", ""), ("gu", "1"), ("dn", "")] {
+                let out = DeviceBuffer::zeroed(pv * n * 4)?;
+                let mut a: Vec<Arg> = vec![
+                    (&out).into(),
+                    (&xrd).into(),
+                    (&qd).into(),
+                    (&scd).into(),
+                    (&offd).into(),
+                    (&perm).into(),
+                    (&tiles).into(),
+                    (&ntl).into(),
+                ];
+                if kind == "gu" {
+                    a.push(1i32.into());
+                }
+                a.extend::<[Arg; 4]>([n.into(), kd.into(), (lo as i32).into(), (hi as i32).into()]);
+                let name = format!("moe_{kind}_grp{one}_w{b}");
+                k.get(&name)
+                    .launch((n.div_ceil(32) as u32, nt as u32, 1), (256, 1, 1), 0, &s, &a)?;
+                outs.push((name, out.download::<f32>(pv * n)?));
+            }
+            let (r0, r1) = (offv[lo] as usize * n, offv[hi] as usize * n);
+            for (name, got) in [&outs[0], &outs[2]] {
+                let err = rel_err(&got[r0..r1], &refv[r0..r1]);
+                println!("P={pv:4} {name:20} rel err {err:.2e}");
+                assert!(err < 1e-3, "{name} disagrees with the host reference");
+            }
+            // grp1 computes the first row of each expert's tile: it must be the verify's row exactly.
+            for e in lo..hi {
+                if rows_v[e] == 0 {
+                    continue;
+                }
+                let at = offv[e] as usize * n;
+                assert!(
+                    outs[0].1[at..at + n] == outs[1].1[at..at + n],
+                    "{} and {} differ on expert {e}'s first row",
+                    outs[0].0,
+                    outs[1].0
+                );
+            }
+            println!("        {} == {} on every expert's first row", outs[1].0, outs[0].0);
+        }
     }
     // The one-wave rotation + quantizer must produce the same bytes as the 128-thread shared-memory one, which is
     // the reference the converter's host rotation agrees with: same arithmetic, same order, so the bytes are equal
