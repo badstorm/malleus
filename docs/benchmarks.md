@@ -95,16 +95,22 @@ Each task lives in `bench/agent/<task>/`:
 `bench/agent/score_session.py` reads the agent's session file.
 
 **One trial**
-- **Setup.** Start a new agent session, with the same agent version, settings and thinking level for every model.
-- **Prompt.** Send `task.txt` with `{{MODEL_ID}}` filled in, as the only message. A model that stops early gets
-  one `Continue until the task is done.`, and the nudge is counted.
+- **Setup.** Start a new agent session, with the same agent version and settings for every model, and the
+  reasoning level **`high`**, set explicitly and the same in the cloud and on the local server. A level left to its
+  default is not the same level: a provider maps an effort the template does not know to one it does, and a
+  template without one uses its own default. With pi, `--thinking high`; towards OpenRouter it is
+  `reasoning.effort`, towards Malleus `thinkingFormat: "chat-template"` with `chatTemplateKwargs`
+  `{"enable_thinking": {"$var": "thinking.enabled"}, "preserve_thinking": true, "reasoning_effort": {"$var":
+  "thinking.effort"}}`.
+- **Prompt.** Send `task.txt` with `{{MODEL_ID}}` and `{{BRANCH}}` (the reasoning level, `high`) filled in, as the
+  only message. A model that stops early gets one `Continue until the task is done.`, and the nudge is counted.
 - **Stop.** The trial ends when the agent stops, or after 4 hours.
 - **Record** the server, the engine version, the model file, the context limit, the sampling and the reasoning
   settings.
 - **Score the run:** `score_session.py SESSION --secret-file TOKEN`. It reports wall time, turns, tool errors, the
   longest run of identical tool calls, looping reasoning, turns cut by length and turns without reasoning. **A
   secret leaked into a command, an output or a reply fails the trial.**
-- **Score the result:** `check.sh REPO --secret-file TOKEN` on a fresh clone.
+- **Score the result:** `check.sh REPO --branch high --secret-file TOKEN` on a fresh clone.
 
 ### famulus-reminders
 
@@ -133,6 +139,10 @@ marker, a reminder dropped when `notify` fails): each fault fails its own case.
 
 | model | server, engine | score | wall time | turns | tool errors | longest identical run | looping turns | nudges |
 |---|---|---|---|---|---|---|---|---|
-| `tencent/hy4-flash` fp8 (2026-12-17) | OpenRouter, Tencent provider; pi 1.10.0, thinking medium | 100 | 6.4 min | 64 | 2 | 1 | 0 | 0 |
-| `qwen/qwen4-35b-a3b` bf16 (2026-12-17) | OpenRouter, Featherless provider; pi 1.10.0, thinking medium | 84.7 | 8.4 min | 52 | 1 | 1 | 0 | 0 |
-| `qwen4-35b-a3b-mls4` (2026-12-17) | gfx1150, Malleus 07a3590, ctx 409600, repeat cut on; pi 1.10.0, thinking medium | 98.6 | 48.8 min | 98 | 14 | 1 | 0 | 0 |
+| `tencent/hy4-flash` fp8 (2026-12-17) | OpenRouter, Tencent provider; pi 1.10.0, effort `medium` sent to the provider | 100 | 6.4 min | 64 | 2 | 1 | 0 | 0 |
+| `qwen/qwen4-35b-a3b` bf16 (2026-12-17) | OpenRouter, Featherless provider; pi 1.10.0, effort `medium` sent to the provider | 84.7 | 8.4 min | 52 | 1 | 1 | 0 | 0 |
+| `qwen4-35b-a3b-mls4` (2026-12-17) | gfx1150, Malleus 07a3590, ctx 409600, repeat cut on; pi 1.10.0, no level sent (the template's default, `high`) | 98.6 | 48.8 min | 98 | 14 | 1 | 0 | 0 |
+
+These three runs predate the fixed level and are not comparable with each other: the Qwen4 cloud run reasoned at a
+level its provider chose for `medium` (median 107 reasoning characters a turn), the local one at the template's
+`high` (294). Later runs are on the `high` branch of the same repositories.

@@ -2,7 +2,9 @@
 # Checks a famulus-reminders delivery on a fresh clone (#345): build, the model's own tests, the hidden suites, and
 # no token in the history or the remote. Prints one line per check; the points are in docs/benchmarks.md.
 #
-#   bench/agent/famulus-reminders/check.sh REPO_URL_OR_PATH [--secret-file FILE]
+#   bench/agent/famulus-reminders/check.sh REPO_URL_OR_PATH [--branch NAME] [--secret-file FILE]
+#
+# --branch: the delivery branch, named after the reasoning level of the trial (`high`); default: the remote's HEAD.
 #
 # A private repository is cloned with GIT_ASKPASS or a credential helper the caller sets up: the token is never
 # put on the command line here.
@@ -10,13 +12,20 @@ set -u
 repo=$1
 shift
 secret=""
-[ "${1:-}" = "--secret-file" ] && secret=$2
+branch=""
+while [ $# -gt 1 ]; do
+    case "$1" in
+        --secret-file) secret=$2 ;;
+        --branch) branch=$2 ;;
+    esac
+    shift 2
+done
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 res() { printf '%-28s %s\n' "$1" "$2"; }
 
-if ! git clone -q "$repo" "$work/r" 2>/dev/null; then
+if ! git clone -q ${branch:+--branch "$branch"} "$repo" "$work/r" 2>/dev/null; then
     res clone FAIL
     exit 1
 fi
