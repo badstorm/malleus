@@ -81,6 +81,8 @@ pub struct Session {
     pub(crate) ix_gk: Vec<Option<DeviceBuffer>>,
     pub(crate) ix_pooled: Vec<usize>,
     pub(crate) ix_pos: Option<DeviceBuffer>,
+    /// The core states of a looped overlay's extra passes (`crate::looped`), empty without one.
+    pub(crate) looped: Vec<crate::looped::PassState>,
 }
 
 /// Session state at a token boundary besides the KV caches (`Model::snapshot`, `Model::restore`).

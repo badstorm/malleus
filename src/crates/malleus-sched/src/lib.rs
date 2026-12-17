@@ -1778,21 +1778,27 @@ fn build_worker(spec: &Arc<ModelSpec>, load: &mut impl FnMut(&ModelSpec) -> Resu
     // Prompt snapshots are per session, so the total is split: N sessions with 8 snapshots each would otherwise
     // keep N times the state copies the memory plan was written for.
     let snaps_total: usize = env_or("MALLEUS_PROMPT_SNAPSHOTS", 8);
-    let max_snaps = if snaps_total == 0 {
+    // A looped overlay's extra passes have no snapshot and no rollback yet (#220): it runs serial, from the session
+    // it has, until they land.
+    let looped = model.loop_passes() > 1;
+    if looped {
+        eprintln!("looped overlay: speculation and prompt snapshots are off");
+    }
+    let max_snaps = if snaps_total == 0 || looped {
         0
     } else {
         (snaps_total / slots).max(1)
     };
     Ok(Worker {
         spec: spec.clone(),
-        drafts: if model.has_mtp() {
+        drafts: if model.has_mtp() && !looped {
             env_or("MALLEUS_SPEC_DRAFTS", DEFAULT_DRAFTS).min(GEMV_MAX_T - 1)
         } else {
             0
         },
         draft_pmin: env_or("MALLEUS_DRAFT_PMIN", DEFAULT_DRAFT_PMIN),
         step_argmax: std::env::var("MALLEUS_STEP_ARGMAX").map_or(true, |v| v != "0"),
-        lookup: std::env::var("MALLEUS_LOOKUP").map_or(true, |v| v != "0"),
+        lookup: !looped && std::env::var("MALLEUS_LOOKUP").map_or(true, |v| v != "0"),
         max_snaps,
         quantum,
         model,

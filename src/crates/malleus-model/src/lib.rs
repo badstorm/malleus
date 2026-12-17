@@ -18,6 +18,7 @@ pub mod inkling2;
 pub mod kernels;
 pub mod layer;
 pub mod ling3;
+pub mod looped;
 pub mod memplan;
 pub mod mrope;
 pub mod qwen35;

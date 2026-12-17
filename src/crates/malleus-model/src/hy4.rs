@@ -2314,6 +2314,7 @@ pub(crate) fn new_session(model: &crate::engine::Model, max_ctx: usize) -> Resul
         ix_gk: Vec::new(),
         ix_pooled: Vec::new(),
         ix_pos: None,
+        looped: vec![],
     };
     let n = crate::weights::kv_ctx(max_ctx);
     let w = model.hy4.as_ref().context("no hy4 weights")?;

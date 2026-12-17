@@ -38,6 +38,8 @@ pub struct Model {
     pub(crate) ngram: Option<NgramTable>,
     pub(crate) lm_head: Linear,
     pub(crate) mtp: Option<Mtp>,
+    /// A looped overlay over the core layers (`MALLEUS_LOOP_OVERLAY`, #220).
+    pub(crate) looped: Option<crate::looped::Overlay>,
     /// Feed the MTP head the final-normed hidden state instead of the last layer output.
     pub(crate) mtp_post_norm: bool,
     /// Chained drafts start from the MTP output after its final norm.
@@ -451,7 +453,7 @@ impl Model {
         // A target without matrix cores (gfx90c) keeps every prefill on the SIMD kernels: no int8 or int4 activation
         // path, no 16-row WMMA GEMM in decode.
         let mc = crate::kernels::matrix_cores(&kernels.arch);
-        Ok(Model {
+        let mut m = Model {
             weight_bytes: up.bytes + cache_bytes,
             expert_stage,
             attn_mass,
@@ -465,6 +467,7 @@ impl Model {
             ngram,
             lm_head,
             mtp,
+            looped: None,
             mtp_post_norm: std::env::var("MALLEUS_MTP_HIDDEN").is_ok_and(|v| v == "post"),
             mtp_chain_post: std::env::var("MALLEUS_MTP_CHAIN").map_or(true, |v| v != "pre"),
             draft_head,
@@ -502,7 +505,9 @@ impl Model {
             inkling2: None,
             deepseek: None,
             deepseek_dev: None,
-        })
+        };
+        m.looped = crate::looped::Overlay::from_env(&m)?;
+        Ok(m)
     }
 
     /// A model whose graph is not the device stack: every weight field is empty and only the config, the stream and
@@ -524,6 +529,7 @@ impl Model {
                 k: 1,
             },
             mtp: None,
+            looped: None,
             mtp_post_norm: false,
             mtp_chain_post: false,
             draft_head: None,
@@ -658,6 +664,7 @@ impl Model {
             ngram: None,
             lm_head,
             mtp: None,
+            looped: None,
             mtp_post_norm: false,
             mtp_chain_post: false,
             draft_head: None,
@@ -796,6 +803,7 @@ impl Model {
             ix_gk: vec![],
             ix_pooled: vec![],
             ix_pos: None,
+            looped: vec![],
         };
         if let Some(ic) = &c.indexer {
             let idx_bufs = || -> Result<[DeviceBuffer; 3]> {
@@ -863,6 +871,9 @@ impl Model {
         // A process that forces a factor (`MALLEUS_ROPE_YARN`) gets it on every session, gates included.
         if let Some(f) = forced {
             self.set_session_rope(&mut s, f)?;
+        }
+        if let Some(lo) = self.looped.as_ref().filter(|lo| lo.passes > 1) {
+            s.looped = lo.new_states(&s)?;
         }
         Ok(s)
     }
@@ -1017,6 +1028,7 @@ impl Model {
         for b in s.conv.iter().chain(&s.rec).chain(&s.ple_state) {
             b.memset(0, &st)?;
         }
+        crate::looped::Overlay::reset(&s.looped, &st)?;
         match &self.cfg.ple {
             Some(p) => s.ngram_ctx = vec![p.eos; p.ngram - 1],
             None => s.ngram_ctx.clear(),
@@ -2181,6 +2193,11 @@ impl Model {
         self.hy4.is_none() && self.inkling2.is_none() && self.deepseek.is_none() && self.deepseek_dev.is_none()
     }
 
+    /// Passes over the core of the looped overlay this model runs with (#220); 1 without one.
+    pub fn loop_passes(&self) -> usize {
+        self.looped.as_ref().map_or(1, |l| l.passes)
+    }
+
     /// Whether this model can run one token for several sessions in one pass over the weights: a flat model (no
     /// MoE, hyper-connections, PLE, indexer, KDA or MLA) and no MTP head, whose chain is per session.
     pub fn can_batch(&self) -> bool {
@@ -2771,6 +2788,8 @@ impl Model {
             ple_snap: if verify { sess.ple_snap.as_ref() } else { None },
             idx: self.idx_states(sess, t, idx_reuse)?,
         };
+        // T = 1 (or no overlay) is the base model: it keeps the unchanged path below.
+        let looped = self.looped.as_ref().filter(|lo| lo.passes > 1);
         match (&self.ngram, &c.ple) {
             (Some(ng), Some(pc)) => {
                 let split = pc.layer;
@@ -2786,19 +2805,25 @@ impl Model {
                     .context("no hyper-connection scratch")?
                     .ple_e
                     .upload(&e)?;
-                self.run_layers_from(
-                    &self.layers[split..],
-                    &ls,
-                    None,
-                    &sc,
-                    t,
-                    st,
-                    split,
-                    (a0, split - a0),
-                    true,
-                )?;
+                match looped {
+                    Some(lo) => self.run_looped(lo, &sess.looped, &ls, &sc, t, st, split, (a0, split - a0))?,
+                    None => self.run_layers_from(
+                        &self.layers[split..],
+                        &ls,
+                        None,
+                        &sc,
+                        t,
+                        st,
+                        split,
+                        (a0, split - a0),
+                        true,
+                    )?,
+                }
             }
-            _ => self.run_layers(&self.layers, &ls, &sc, t, st, 0)?,
+            _ => match looped {
+                Some(lo) => self.run_looped(lo, &sess.looped, &ls, &sc, t, st, 0, (0, 0))?,
+                None => self.run_layers(&self.layers, &ls, &sc, t, st, 0)?,
+            },
         }
         let first = t - n_logits;
         let normed = f32s(n_logits * c.hidden)?;
