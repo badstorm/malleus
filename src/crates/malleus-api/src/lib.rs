@@ -858,8 +858,8 @@ fn prepare(
                 .collect(),
         )
     });
-    let (keep, preserve_thinking) = history::policy(body);
-    let tidied = history::tidy(messages, keep);
+    let preserve_thinking = history::preserve_thinking(body);
+    let tidied = history::tidy(messages);
     let messages = tidied.as_ref().unwrap_or(messages);
     let opts = RenderOptions {
         add_generation_prompt: true,

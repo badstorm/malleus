@@ -102,10 +102,10 @@ router shape that model-management clients speak:
 | `GET /models/sse` | The load and unload transitions as server-sent `model_status` frames, from the subscription on. |
 | `POST /models` | A download request: `501`, because the engine serves files converted on disk and makes no outbound connections. |
 
-The reasoning of earlier turns is sent back as the client sends it, with two rules (#340): a verbatim repeat of 2 KB
-or more inside it is cut to its first copy, and with `MALLEUS_REASONING_HISTORY=turn` (or a request's
-`chat_template_kwargs.preserve_thinking: false`) only the turns after the last user message keep their reasoning.
-`preserve_thinking` reaches the template.
+The reasoning of earlier turns is sent back as the client sends it, with one rule (#340): a verbatim repeat of 2 KB
+or more inside it is cut to its first copy. Which turns keep their reasoning is the template's call: a request's
+`chat_template_kwargs.preserve_thinking` reaches it as it is. The engine does not drop past reasoning on its own,
+because on Qwen4 the dropped turns render as empty think blocks and the model learns from them to stop reasoning.
 
 A reasoning budget caps the reasoning, not the answer: `reasoning.max_tokens` (OpenAI style) or
 `thinking.budget_tokens` (Anthropic style). When the reasoning is still open at the budget, the engine closes it and

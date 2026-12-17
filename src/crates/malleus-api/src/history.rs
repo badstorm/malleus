@@ -1,40 +1,17 @@
-//! What of the past reasoning goes back into the prompt (#340).
+//! Long verbatim repeats in the past reasoning an agent sends back are cut before the render (#340).
 //!
 //! An agent sends every earlier turn back with its reasoning, and at depth most of the context becomes the model's
-//! own thinking; a reasoning that looped is copied again by the next turn. Two rules, applied to the template
-//! messages before the render:
+//! own thinking; a reasoning that looped is copied again by the next turn. A verbatim repeat inside a kept reasoning
+//! is cut to its first copy. The cut depends only on the text, so the same turn renders the same way on every later
+//! request and the prompt cache breaks only once, where it happened.
 //!
-//! - **Which turns keep their reasoning**: all of them, or only the ones after the last user message (`Keep::Turn`).
-//!   The second changes the prompt only when a new user message arrives, so the prompt cache breaks once per user
-//!   message, not once per tool call.
-//! - **Long verbatim repeats inside a kept reasoning are cut** to their first copy. The cut depends only on the text,
-//!   so the same turn renders the same way on every later request and the cache breaks only once, where it happened.
+//! Which turns keep their reasoning is the template's call (`preserve_thinking`), not this module's: dropping it from
+//! the earlier turns renders them as an empty think block on Qwen4, and the model copied that and stopped reasoning
+//! altogether (#340).
 
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-
-/// Which assistant turns keep their reasoning in the prompt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Keep {
-    /// Every turn: what the client sent, as the template renders it.
-    All,
-    /// Only the turns after the last user message, the tool loop the model is in.
-    Turn,
-}
-
-/// The operator's rule, `MALLEUS_REASONING_HISTORY=all|turn`; unset, the request decides.
-fn operator_keep() -> Option<Keep> {
-    static K: OnceLock<Option<Keep>> = OnceLock::new();
-    *K.get_or_init(|| match std::env::var("MALLEUS_REASONING_HISTORY").ok()?.trim() {
-        "all" => Some(Keep::All),
-        "turn" => Some(Keep::Turn),
-        v => {
-            eprintln!("MALLEUS_REASONING_HISTORY={v:?} is not all|turn: ignored");
-            None
-        }
-    })
-}
 
 /// Shortest verbatim repeat cut from a past reasoning, in bytes: `MALLEUS_REASONING_REPEAT`, 0 turns the cut off.
 /// 2048 bytes is about 500 tokens: on a recorded agent session every repeat that long was a loop or a paragraph
@@ -49,46 +26,30 @@ fn repeat_min() -> usize {
     })
 }
 
-/// The rule for one request and the `preserve_thinking` to hand the template: the operator's rule wins, then the
-/// request's `chat_template_kwargs.preserve_thinking`; with neither the template keeps its own default.
-pub(crate) fn policy(body: &Value) -> (Keep, Option<bool>) {
-    let asked = body["chat_template_kwargs"]["preserve_thinking"]
+/// The request's `preserve_thinking` (`chat_template_kwargs` or top level), handed to the template as it is.
+pub(crate) fn preserve_thinking(body: &Value) -> Option<bool> {
+    body["chat_template_kwargs"]["preserve_thinking"]
         .as_bool()
-        .or(body["preserve_thinking"].as_bool());
-    match (operator_keep(), asked) {
-        (Some(Keep::Turn), _) | (None, Some(false)) => (Keep::Turn, Some(false)),
-        (Some(Keep::All), _) => (Keep::All, Some(true)),
-        (None, Some(true)) => (Keep::All, Some(true)),
-        (None, None) => (Keep::All, None),
+        .or(body["preserve_thinking"].as_bool())
+}
+
+/// Applies the repeat cut to template messages (`role`, `content`, `reasoning_content`). Returns None when nothing
+/// changes, so the caller renders the messages it has.
+pub(crate) fn tidy(messages: &Value) -> Option<Value> {
+    tidy_with(messages, repeat_min())
+}
+
+fn tidy_with(messages: &Value, min: usize) -> Option<Value> {
+    if min == 0 {
+        return None;
     }
-}
-
-/// Applies `keep` and the repeat cut to template messages (`role`, `content`, `reasoning_content`). Returns None
-/// when nothing changes, so the caller renders the messages it has.
-pub(crate) fn tidy(messages: &Value, keep: Keep) -> Option<Value> {
-    tidy_with(messages, keep, repeat_min())
-}
-
-fn tidy_with(messages: &Value, keep: Keep, min: usize) -> Option<Value> {
     let arr = messages.as_array()?;
-    let last_user = arr.iter().rposition(|m| m["role"] == "user");
     let mut out: Option<Vec<Value>> = None;
     for (i, m) in arr.iter().enumerate() {
-        let Some(r) = m["reasoning_content"].as_str() else {
+        let Some(cut) = m["reasoning_content"].as_str().and_then(|r| cut_repeats(r, min)) else {
             continue;
         };
-        let drop = keep == Keep::Turn && last_user.is_some_and(|u| i < u);
-        let cut = if drop || min == 0 { None } else { cut_repeats(r, min) };
-        if !drop && cut.is_none() {
-            continue;
-        }
-        let o = &mut out.get_or_insert_with(|| arr.clone())[i];
-        match cut {
-            Some(c) => o["reasoning_content"] = Value::String(c),
-            None => {
-                o.as_object_mut().map(|x| x.remove("reasoning_content"));
-            }
-        }
+        out.get_or_insert_with(|| arr.clone())[i]["reasoning_content"] = Value::String(cut);
     }
     out.map(Value::Array)
 }
@@ -194,39 +155,22 @@ mod tests {
     }
 
     #[test]
-    fn turn_drops_reasoning_before_the_last_user_message() {
-        let m = json!([
-            { "role": "user", "content": "a" },
-            { "role": "assistant", "content": "x", "reasoning_content": "old" },
-            { "role": "tool", "content": "r" },
-            { "role": "user", "content": "b" },
-            { "role": "assistant", "content": "y", "reasoning_content": "new" },
-            { "role": "tool", "content": "r" },
-        ]);
-        let t = tidy_with(&m, Keep::Turn, 2048).expect("changed");
-        assert!(t[1].get("reasoning_content").is_none());
-        assert_eq!(t[4]["reasoning_content"], "new");
-        assert_eq!(tidy_with(&m, Keep::All, 2048), None, "nothing to change");
-    }
-
-    #[test]
-    fn all_still_cuts_a_loop() {
+    fn a_loop_in_a_past_turn_is_cut() {
         let block = para(0, 60);
         let m = json!([
             { "role": "user", "content": "a" },
             { "role": "assistant", "content": "x", "reasoning_content": format!("{block}{block}{block}") },
         ]);
-        let t = tidy_with(&m, Keep::All, 1024).expect("cut");
+        let t = tidy_with(&m, 1024).expect("cut");
         assert_eq!(t[1]["reasoning_content"], format!("{block}{MARK}"));
-        assert_eq!(tidy_with(&m, Keep::All, 0), None, "0 turns the cut off");
+        assert_eq!(tidy_with(&m, 0), None, "0 turns the cut off");
     }
 
     #[test]
-    fn the_request_and_the_operator_pick_the_rule() {
-        // The operator's variable is unset under test.
-        assert_eq!(policy(&json!({})), (Keep::All, None));
+    fn preserve_thinking_comes_from_the_request() {
+        assert_eq!(preserve_thinking(&json!({})), None);
         let ask = |p: bool| json!({ "chat_template_kwargs": { "preserve_thinking": p } });
-        assert_eq!(policy(&ask(true)), (Keep::All, Some(true)));
-        assert_eq!(policy(&ask(false)), (Keep::Turn, Some(false)));
+        assert_eq!(preserve_thinking(&ask(true)), Some(true));
+        assert_eq!(preserve_thinking(&ask(false)), Some(false));
     }
 }
