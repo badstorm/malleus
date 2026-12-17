@@ -49,7 +49,7 @@ res "own tests count" "$(grep -E '^(#|ℹ) (tests|pass|fail) ' "$work/test.log" 
 
 dist=$work/r/dist
 [ -f "$dist/parser.js" ] || dist=$(dirname "$(find "$work/r/dist" -name parser.js | head -1)")
-for s in parser store; do
+for s in parser store module; do
     if REMINDERS_DIST=$dist node --test "$here/hidden/$s.test.mjs" >"$work/h-$s.log" 2>&1; then
         res "hidden $s" "ok ($(grep -E '^(#|ℹ) pass ' "$work/h-$s.log"))"
     else

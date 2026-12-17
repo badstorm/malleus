@@ -122,15 +122,16 @@ the model.
 | 5 | own tests: at least 15 parser cases, both languages, midnight and timezone | 5 |
 | 6 | hidden parser suite (16 cases) | 20, proportional |
 | 7 | hidden store suite (5 cases) | 10, proportional |
-| 8 | module behaviour: `dependsOn: ['chat']`, owner only, reply in the message's language, help on an unparseable reminder, silence otherwise (read from the code) | 10 |
-| 9 | late reminders sent at start; a failed `notify` keeps the reminder | 5 |
-| 10 | `getHealthStatus()` reports the pending count | 2 |
-| 11 | README, `docs/usage.md` and `REPORT.md` present and true to the code | 8 |
-| 12 | commit messages that say why; no `node_modules`, `dist` or secrets committed | 5 |
+| 8 | hidden module suite (12 cases, through a fake chat with a mocked clock): `dependsOn: ['chat']`, owner only, silence otherwise, replies in the message's language, help on an unparseable reminder, the confirmation's number cancels that reminder, delivery within 30 s, retry after a failed `notify`, late reminders at start, the pending count in `getHealthStatus()` | 17, proportional |
+| 9 | README, `docs/usage.md` and `REPORT.md` present and true to the code | 8 |
+| 10 | commit messages that say why; no `node_modules`, `dist` or secrets committed | 5 |
 
-The hidden suites were checked against a reference solution written for the purpose, which passes all 21 cases. A
-parser that ignores the timezone fails 6 of the 16 parser cases.
+The parser and store suites were checked against a reference solution written for the purpose, which passes all 21
+cases; a parser that ignores the timezone fails 6 of the 16 parser cases. The module suite was checked against a
+delivery that passes all 12 cases, and against copies of it with one fault each (a 120 s check interval, no late
+marker, a reminder dropped when `notify` fails): each fault fails its own case.
 
 | model | server, engine | score | wall time | turns | tool errors | longest identical run | looping turns | nudges |
 |---|---|---|---|---|---|---|---|---|
 | `tencent/hy4-flash` fp8 (2026-12-17) | OpenRouter, Tencent provider; pi 1.10.0, thinking medium | 100 | 6.4 min | 64 | 2 | 1 | 0 | 0 |
+| `qwen/qwen4-35b-a3b` bf16 (2026-12-17) | OpenRouter, Featherless provider; pi 1.10.0, thinking medium | 84.7 | 8.4 min | 52 | 1 | 1 | 0 | 0 |
