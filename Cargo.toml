@@ -12,7 +12,8 @@ repository = "https://github.com/duckpage/malleus"
 [workspace.dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Objects keep the order they were written in: a tool call sent back is rendered as the model wrote it (#351).
+serde_json = { version = "1", features = ["preserve_order"] }
 half = "2"
 clap = { version = "4", features = ["derive", "env"] }
 rayon = "1"

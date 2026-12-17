@@ -402,6 +402,19 @@ mod tests {
         assert_eq!(p.tool_calls[0].arguments, json!({"city": "Roma", "days": 3}));
     }
 
+    /// A call reaches the client with its parameters and keys in the order the model wrote them, so the history the
+    /// client sends back renders to the generated text and the prompt cache carries on past it (#351).
+    #[test]
+    fn a_call_keeps_the_order_the_model_wrote() {
+        let out = "<tool_call>\n<function=edit>\n<parameter=path>\na.ts\n</parameter>\n<parameter=edits>\n\
+                   [{\"oldText\": \"x\", \"newText\": \"y\"}]\n</parameter>\n</function>\n</tool_call>";
+        let (_, calls) = parse_tool_calls(out);
+        assert_eq!(
+            calls[0].arguments.to_string(),
+            r#"{"path":"a.ts","edits":[{"oldText":"x","newText":"y"}]}"#
+        );
+    }
+
     /// The calls of one agent run (#347): pi's `write` of a package.json reached the client as an object and was
     /// refused, four times for one file. A `string` parameter keeps the text; the other types still read as JSON.
     #[test]

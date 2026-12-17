@@ -2,7 +2,6 @@
 
 use anyhow::{Context, Result, anyhow};
 use minijinja::{Environment, Error, ErrorKind, Value};
-use serde::Serialize;
 use serde_json::json;
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -60,35 +59,162 @@ fn raise_exception(msg: String) -> Result<Value, Error> {
     Err(Error::new(ErrorKind::InvalidOperation, msg))
 }
 
-/// `tojson` with Python's keyword arguments: the templates pass `sort_keys=true, separators=(",", ":")` for the
-/// compact form the model was trained on, and minijinja's own filter refuses any keyword it does not know, so a
-/// template that declares tools failed on every request that carried them ("unknown keyword argument 'separators'").
-/// The object map of `serde_json` is sorted, so `sort_keys` is what this already does; `separators` only picks the
-/// compact form, which is the only one written here. Nothing is HTML-escaped: the output goes into a prompt, not into
-/// a page, and the reference renders the same bytes.
+/// `tojson` as the reference renders it, Python's `json.dumps(x, ensure_ascii=False, indent=indent,
+/// separators=separators, sort_keys=sort_keys)`: keys in the order they were written unless `sort_keys`, `", "` and
+/// `": "` between items unless `separators` says otherwise (`","` after an item when indenting), nothing HTML-escaped.
+/// That is the text the model was trained on, and the text it writes back in a tool call: rendering a call's
+/// arguments any other way makes the next prompt diverge from the tokens it generated, and the cache stop there (#351).
 fn py_tojson(value: Value, args: minijinja::value::Kwargs) -> Result<Value, Error> {
-    let indent: Option<usize> = match args.get::<Option<Value>>("indent")? {
+    let indent: Option<String> = match args.get::<Option<Value>>("indent")? {
         None => None,
-        Some(v) => match bool::try_from(v.clone()) {
-            Ok(true) => Some(2),
-            Ok(false) => None,
-            Err(_) => Some(usize::try_from(v)?),
+        Some(v) if v.is_none() => None,
+        Some(v) => match (bool::try_from(v.clone()), v.as_str()) {
+            (Ok(true), _) => Some("  ".into()),
+            (Ok(false), _) => None,
+            (_, Some(s)) => Some(s.to_string()),
+            _ => Some(" ".repeat(usize::try_from(v)?)),
         },
     };
-    let mut out = Vec::new();
-    let pad = " ".repeat(indent.unwrap_or(0));
-    let res = match indent {
-        None => value.serialize(&mut serde_json::Serializer::with_formatter(
-            &mut out,
-            serde_json::ser::CompactFormatter,
-        )),
-        Some(_) => value.serialize(&mut serde_json::Serializer::with_formatter(
-            &mut out,
-            serde_json::ser::PrettyFormatter::with_indent(pad.as_bytes()),
-        )),
+    let (item, key) = match args.get::<Option<Value>>("separators")? {
+        Some(s) if !s.is_none() => (
+            s.get_item(&Value::from(0))?.to_string(),
+            s.get_item(&Value::from(1))?.to_string(),
+        ),
+        _ if indent.is_some() => (",".into(), ": ".into()),
+        _ => (", ".into(), ": ".into()),
     };
-    res.map_err(|e| Error::new(ErrorKind::InvalidOperation, "cannot serialize to JSON").with_source(e))?;
-    Ok(Value::from_safe_string(String::from_utf8_lossy(&out).into_owned()))
+    let f = PyJson {
+        indent,
+        item,
+        key,
+        sort_keys: args.get::<Option<bool>>("sort_keys")?.unwrap_or(false),
+        ascii: args.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false),
+    };
+    let v = serde_json::to_value(&value)
+        .map_err(|e| Error::new(ErrorKind::InvalidOperation, "cannot serialize to JSON").with_source(e))?;
+    let mut out = String::new();
+    f.write(&v, 0, &mut out);
+    Ok(Value::from_safe_string(out))
+}
+
+/// A float as Python's `repr` writes it: the shortest digits that read back, fixed notation for exponents -4..16
+/// (`0.0001`, `1e-05`, `1e+16`), `.0` on an integral value.
+fn py_float(f: f64) -> String {
+    if !f.is_finite() {
+        return if f.is_nan() {
+            "NaN".into()
+        } else if f > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
+    }
+    let sci = format!("{f:e}");
+    let (m, e) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = e.parse().unwrap_or(0);
+    let (sign, m) = m.strip_prefix('-').map_or(("", m), |m| ("-", m));
+    let digits: String = m.chars().filter(char::is_ascii_digit).collect();
+    if (-4..16).contains(&exp) {
+        let point = exp + 1;
+        let body = if point <= 0 {
+            format!("0.{}{digits}", "0".repeat((-point) as usize))
+        } else if point as usize >= digits.len() {
+            format!("{digits}{}.0", "0".repeat(point as usize - digits.len()))
+        } else {
+            format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+        };
+        format!("{sign}{body}")
+    } else {
+        let frac = if digits.len() > 1 {
+            format!(".{}", &digits[1..])
+        } else {
+            String::new()
+        };
+        format!(
+            "{sign}{}{frac}e{}{:02}",
+            &digits[..1],
+            if exp < 0 { '-' } else { '+' },
+            exp.abs()
+        )
+    }
+}
+
+/// The layout of Python's `json.dumps`.
+struct PyJson {
+    indent: Option<String>,
+    item: String,
+    key: String,
+    sort_keys: bool,
+    ascii: bool,
+}
+
+impl PyJson {
+    fn newline(&self, depth: usize, out: &mut String) {
+        if let Some(i) = &self.indent {
+            out.push('\n');
+            for _ in 0..depth {
+                out.push_str(i);
+            }
+        }
+    }
+
+    fn string(&self, s: &str, out: &mut String) {
+        let quoted = serde_json::to_string(s).unwrap_or_default();
+        if !self.ascii {
+            out.push_str(&quoted);
+            return;
+        }
+        for c in quoted.chars() {
+            if c.is_ascii() {
+                out.push(c);
+            } else {
+                for u in c.encode_utf16(&mut [0; 2]) {
+                    out.push_str(&format!("\\u{u:04x}"));
+                }
+            }
+        }
+    }
+
+    fn write(&self, v: &serde_json::Value, depth: usize, out: &mut String) {
+        use serde_json::Value as J;
+        match v {
+            J::Array(a) if a.is_empty() => out.push_str("[]"),
+            J::Object(o) if o.is_empty() => out.push_str("{}"),
+            J::Array(a) => {
+                out.push('[');
+                for (n, x) in a.iter().enumerate() {
+                    if n > 0 {
+                        out.push_str(&self.item);
+                    }
+                    self.newline(depth + 1, out);
+                    self.write(x, depth + 1, out);
+                }
+                self.newline(depth, out);
+                out.push(']');
+            }
+            J::Object(o) => {
+                let mut kv: Vec<_> = o.iter().collect();
+                if self.sort_keys {
+                    kv.sort_by(|a, b| a.0.cmp(b.0));
+                }
+                out.push('{');
+                for (n, (k, x)) in kv.into_iter().enumerate() {
+                    if n > 0 {
+                        out.push_str(&self.item);
+                    }
+                    self.newline(depth + 1, out);
+                    self.string(k, out);
+                    out.push_str(&self.key);
+                    self.write(x, depth + 1, out);
+                }
+                self.newline(depth, out);
+                out.push('}');
+            }
+            J::String(s) => self.string(s, out),
+            J::Number(n) if n.is_f64() => out.push_str(&py_float(n.as_f64().unwrap_or(0.0))),
+            other => out.push_str(&other.to_string()),
+        }
+    }
 }
 
 impl Chat {
@@ -343,8 +469,53 @@ mod tests {
         }
     }
 
-    /// The keyword arguments Hugging Face templates pass to `tojson` must not be refused, and the compact form is
-    /// the one the model was trained on.
+    fn tpl(t: &str) -> Chat {
+        Chat::from_parts(
+            br#"{"version":"1.0","model":{"type":"BPE","vocab":{},"merges":[]},"added_tokens":[]}"#,
+            t.to_string(),
+        )
+        .unwrap()
+    }
+
+    /// `tojson` writes what Python's `json.dumps` writes with the same arguments (the reference's filter): the
+    /// expected strings are Python's output.
+    #[test]
+    fn tojson_writes_what_python_writes() {
+        let c = tpl("{{ messages|tojson(indent=2) }}");
+        let msgs = serde_json::json!([{ "a": [1, { "b": 2 }], "c": {} }]);
+        assert_eq!(
+            c.render(&msgs, &RenderOptions::default()).unwrap(),
+            "[\n  {\n    \"a\": [\n      1,\n      {\n        \"b\": 2\n      }\n    ],\n    \"c\": {}\n  }\n]"
+        );
+        let c = tpl("{{ messages|tojson(ensure_ascii=true) }}");
+        let msgs = serde_json::json!([1e-05, 1e16, 0.5, 123.456, 1e15, -2.5e-7, 100.0, "è😀", "\u{1}\t"]);
+        assert_eq!(
+            c.render(&msgs, &RenderOptions::default()).unwrap(),
+            r#"[1e-05, 1e+16, 0.5, 123.456, 1000000000000000.0, -2.5e-07, 100.0, "\u00e8\ud83d\ude00", "\u0001\t"]"#
+        );
+    }
+
+    /// A tool call sent back renders as the model wrote it: parameters and keys in its order, Python's spacing.
+    /// Anything else makes the next prompt diverge from the generated tokens and the prompt cache stop there (#351).
+    #[test]
+    fn a_tool_call_renders_as_the_model_wrote_it() {
+        let c = tpl(concat!(
+            "{% for m in messages %}{% for tc in m.tool_calls %}{{ '<function=' ~ tc.function.name ~ '>\\n' }}",
+            "{% for k, v in tc.function.arguments|items %}{{ '<parameter=' ~ k ~ '>\\n' }}",
+            "{{ v if v is string else v|tojson }}{{ '\\n</parameter>\\n' }}{% endfor %}{% endfor %}{% endfor %}"
+        ));
+        let written = "<function=edit>\n<parameter=path>\na.ts\n</parameter>\n<parameter=edits>\n\
+                       [{\"oldText\": \"x\", \"newText\": \"y\"}]\n</parameter>\n";
+        let args: serde_json::Value =
+            serde_json::from_str(r#"{"path": "a.ts", "edits": [{"oldText": "x", "newText": "y"}]}"#).unwrap();
+        let msgs = serde_json::json!([{ "role": "assistant", "tool_calls": [
+            { "function": { "name": "edit", "arguments": args } }
+        ] }]);
+        assert_eq!(c.render(&msgs, &RenderOptions::default()).unwrap(), written);
+    }
+
+    /// The keyword arguments Hugging Face templates pass to `tojson` must not be refused, and a template that asks
+    /// for the compact sorted form gets it.
     #[test]
     fn tojson_takes_python_keyword_arguments() {
         let c = Chat::from_parts(
@@ -364,7 +535,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             out,
-            r#"[{"function":{"name":"get_weather"},"type":"function"}]|[{"function":{"name":"get_weather"},"type":"function"}]"#
+            r#"[{"function":{"name":"get_weather"},"type":"function"}]|[{"type": "function", "function": {"name": "get_weather"}}]"#
         );
     }
 
