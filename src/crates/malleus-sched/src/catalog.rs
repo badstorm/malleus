@@ -36,6 +36,10 @@ pub struct SamplingDefaults {
     pub repeat_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
     pub frequency_penalty: Option<f32>,
+    /// The sequence-repeat penalty inside the reasoning (`RepeatGuard`, #341): off unless a multiplier is set.
+    pub guard_multiplier: Option<f32>,
+    pub guard_base: Option<f32>,
+    pub guard_allowed: Option<usize>,
 }
 
 impl SamplingDefaults {
@@ -70,11 +74,13 @@ impl SamplingDefaults {
             repeat_penalty: f("repetition_penalty"),
             presence_penalty: None,
             frequency_penalty: None,
+            ..Self::default()
         }
     }
 
     /// The operator's override: `MALLEUS_TEMPERATURE`, `MALLEUS_TOP_P`, `MALLEUS_TOP_K`, `MALLEUS_MIN_P`,
-    /// `MALLEUS_REPEAT_PENALTY`, `MALLEUS_PRESENCE_PENALTY`, `MALLEUS_FREQUENCY_PENALTY`, for every model served.
+    /// `MALLEUS_REPEAT_PENALTY`, `MALLEUS_PRESENCE_PENALTY`, `MALLEUS_FREQUENCY_PENALTY`, `MALLEUS_DRY_MULTIPLIER`,
+    /// `MALLEUS_DRY_BASE`, `MALLEUS_DRY_ALLOWED`, for every model served.
     pub fn with_env(self) -> Self {
         self.with(|k| std::env::var(k).ok())
     }
@@ -101,6 +107,15 @@ impl SamplingDefaults {
         }
         if let Some(x) = f("MALLEUS_FREQUENCY_PENALTY") {
             self.frequency_penalty = Some(x);
+        }
+        if let Some(x) = f("MALLEUS_DRY_MULTIPLIER") {
+            self.guard_multiplier = Some(x);
+        }
+        if let Some(x) = f("MALLEUS_DRY_BASE") {
+            self.guard_base = Some(x);
+        }
+        if let Some(x) = var("MALLEUS_DRY_ALLOWED").and_then(|v| v.trim().parse::<usize>().ok()) {
+            self.guard_allowed = Some(x);
         }
         self
     }

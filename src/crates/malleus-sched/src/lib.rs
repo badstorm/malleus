@@ -46,6 +46,27 @@ pub struct Sampling {
     pub repeat_last_n: usize,
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
+    /// The sequence-repeat penalty inside the reasoning (#341); None leaves the row as it is.
+    pub repeat_guard: Option<RepeatGuard>,
+}
+
+/// A token that would extend a sequence already written earlier in the same reasoning loses
+/// `multiplier · base^(n − allowed)` of logit, `n` being the length of that repeat, once `n` reaches `allowed`. The
+/// window penalties above cannot see a loop whose period is thousands of tokens; this one sees any period, and grows
+/// fast enough that a verbatim loop cannot go on (#341).
+///
+/// Scoped to the reasoning being written: the tokens after the last `open` of the sequence, and nothing once a
+/// `close` follows it, so an answer or a tool call that repeats what it read (an edit whose new text is the old one
+/// with a line changed) is never penalized.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RepeatGuard {
+    pub multiplier: f32,
+    pub base: f32,
+    pub allowed: usize,
+    /// The token that opens the reasoning block.
+    pub open: u32,
+    /// The token that closes it.
+    pub close: u32,
 }
 
 impl Default for Sampling {
@@ -60,15 +81,81 @@ impl Default for Sampling {
             repeat_last_n: 64,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
+            repeat_guard: None,
         }
     }
 }
 
 impl Sampling {
     fn penalizes(&self) -> bool {
+        self.window_penalizes() || self.repeat_guard.is_some_and(|g| g.multiplier > 0.0)
+    }
+
+    fn window_penalizes(&self) -> bool {
         self.repeat_last_n > 0
             && (self.repeat_penalty != 1.0 || self.frequency_penalty != 0.0 || self.presence_penalty != 0.0)
     }
+}
+
+/// Longest reasoning the guard looks back over, in tokens: a bound on the per-token scan, far past any reasoning a
+/// request asks for.
+const GUARD_SPAN: usize = 1 << 17;
+
+/// `(token, logit to subtract)` for every token that would extend a repeat of `allowed` tokens or more inside the
+/// open reasoning of `history ++ tail` (see `RepeatGuard`).
+fn guard_penalties(g: &RepeatGuard, history: &[u32], tail: &[u32]) -> Vec<(u32, f32)> {
+    let mut out: Vec<(u32, f32)> = Vec::new();
+    if g.multiplier <= 0.0 || g.allowed == 0 {
+        return out;
+    }
+    // The reasoning being written: back from the end to its `open`; a `close` on the way means it is over.
+    let seq = |i: usize| -> u32 {
+        if i < history.len() {
+            history[i]
+        } else {
+            tail[i - history.len()]
+        }
+    };
+    let n_all = history.len() + tail.len();
+    let mut start = n_all.saturating_sub(GUARD_SPAN);
+    for i in (start..n_all).rev() {
+        let t = seq(i);
+        if t == g.close {
+            return out;
+        }
+        if t == g.open {
+            start = i + 1;
+            break;
+        }
+    }
+    let r: Vec<u32> = (start..n_all).map(seq).collect();
+    let n = r.len();
+    if n < g.allowed + 1 {
+        return out;
+    }
+    let last = r[n - 1];
+    // Past this the penalty is already beyond any logit; stop comparing.
+    let cap = g.allowed + 32;
+    for k in 0..n - 1 {
+        if r[k] != last {
+            continue;
+        }
+        // Length of the repeat ending at `k` that the end of the reasoning matches.
+        let mut len = 1;
+        while len < cap && len <= k && r[k - len] == r[n - 1 - len] {
+            len += 1;
+        }
+        if len < g.allowed {
+            continue;
+        }
+        let pen = g.multiplier * g.base.powi((len - g.allowed) as i32);
+        let next = r[k + 1];
+        match out.iter_mut().find(|(t, _)| *t == next) {
+            Some((_, p)) => *p = p.max(pen),
+            None => out.push((next, pen)),
+        }
+    }
+    out
 }
 
 /// The logits row to sample from: `None` when no penalty is active, so the caller keeps using the row it has.
@@ -77,7 +164,25 @@ impl Sampling {
 /// last `repeat_last_n` of `history ++ tail`, which is what makes the serial step and the speculative loop see the
 /// same history (a draft that gets committed is a token like any other).
 fn penalized(logits: &[f32], s: &Sampling, history: &[u32], tail: &[u32]) -> Option<Vec<f32>> {
-    if !s.penalizes() {
+    let row = window_penalized(logits, s, history, tail);
+    let Some(g) = s.repeat_guard else {
+        return row;
+    };
+    let pens = guard_penalties(&g, history, tail);
+    if pens.is_empty() {
+        return row;
+    }
+    let mut row = row.unwrap_or_else(|| logits.to_vec());
+    for (id, p) in pens {
+        if let Some(v) = row.get_mut(id as usize) {
+            *v -= p;
+        }
+    }
+    Some(row)
+}
+
+fn window_penalized(logits: &[f32], s: &Sampling, history: &[u32], tail: &[u32]) -> Option<Vec<f32>> {
+    if !s.window_penalizes() {
         return None;
     }
     let mut counts: Vec<(u32, u32)> = Vec::with_capacity(s.repeat_last_n.min(64));
@@ -2284,6 +2389,60 @@ mod tests {
             penalized(&logits, &narrow, &[7, 3], &[]),
             "a speculative round and the serial step penalize the same tokens"
         );
+    }
+
+    #[test]
+    fn repeat_guard_breaks_a_loop_inside_the_reasoning_only() {
+        let (open, close) = (100, 101);
+        let g = RepeatGuard {
+            multiplier: 1.0,
+            base: 2.0,
+            allowed: 4,
+            open,
+            close,
+        };
+        let s = Sampling {
+            repeat_guard: Some(g),
+            ..Default::default()
+        };
+        let logits = vec![0.0f32; 128];
+        let block: Vec<u32> = (10..20).collect();
+        // prompt, <think>, the block, then the first 6 tokens of the block again: continuing it is token 16.
+        let mut h = vec![1, 2, 3, open];
+        h.extend(&block);
+        h.extend(&block[..6]);
+        let row = penalized(&logits, &s, &h, &[]).expect("a repeat of 6 >= 4");
+        assert!(
+            (row[16] - -(2.0f32.powi(2))).abs() < 1e-6,
+            "6 - 4 = 2 doublings, got {}",
+            row[16]
+        );
+        assert_eq!(
+            row.iter().filter(|v| **v != 0.0).count(),
+            1,
+            "only the continuation is penalized"
+        );
+        // Three tokens are under `allowed`: nothing.
+        let short: Vec<u32> = [&h[..4 + 10], &block[..3]].concat();
+        assert!(penalized(&logits, &s, &short, &[]).is_none());
+        // The same tokens after the reasoning closed (an answer, a tool call) are left alone.
+        let mut answer = h.clone();
+        answer.insert(4 + 10, close);
+        assert!(penalized(&logits, &s, &answer, &[]).is_none());
+        // A copy of something before the reasoning opened is not a repeat of the reasoning.
+        let mut before = block.clone();
+        before.push(open);
+        before.extend(&block[..6]);
+        assert!(penalized(&logits, &s, &before, &[]).is_none());
+        // A speculative round sees the same row as the serial step.
+        let n = h.len();
+        assert_eq!(
+            penalized(&logits, &s, &h[..n - 2], &h[n - 2..]),
+            penalized(&logits, &s, &h, &[])
+        );
+        // The greedy device path is skipped only when the guard is on.
+        assert!(s.penalizes());
+        assert!(!Sampling::default().penalizes());
     }
 
     #[test]

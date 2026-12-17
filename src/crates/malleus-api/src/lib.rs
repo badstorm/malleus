@@ -12,7 +12,9 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::stream::Stream;
 use malleus_chat::{Chat, RenderOptions, StreamDecoder};
-use malleus_sched::{Catalog, Engine, Event, Finish, FinishReason, ModelSpec, ModelState, Request, Sampling};
+use malleus_sched::{
+    Catalog, Engine, Event, Finish, FinishReason, ModelSpec, ModelState, RepeatGuard, Request, Sampling,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -905,7 +907,10 @@ fn prepare(
     };
     let left = ctx - ids.len();
     let max_tokens = (max_tokens.unwrap_or(st.cfg.max_tokens_default as u64) as usize).clamp(1, left);
-    let sampling = sampling_from(body, thinking, &spec.sampling);
+    let mut sampling = sampling_from(body, thinking, &spec.sampling);
+    if thinking && suffix.is_empty() && !chat.has_message_tokens() {
+        sampling.repeat_guard = repeat_guard(body, &spec.sampling, chat);
+    }
     let stops = stops_from(body);
     let think_budget = (thinking && suffix.is_empty() && !chat.has_message_tokens())
         .then(|| reasoning_budget(body))
@@ -960,7 +965,34 @@ fn sampling_from(body: &Value, thinking: bool, d: &malleus_sched::catalog::Sampl
         repeat_last_n: body["repeat_last_n"].as_u64().unwrap_or(64) as usize,
         frequency_penalty: f("frequency_penalty", d.frequency_penalty.unwrap_or(0.0)),
         presence_penalty: f("presence_penalty", d.presence_penalty.unwrap_or(0.0)),
+        repeat_guard: None,
     }
+}
+
+/// The sequence-repeat penalty for a reasoning written in a `<think>` block (#341): the request's `dry_*`, else the
+/// operator's `MALLEUS_DRY_*`; off unless a multiplier above 0 is set.
+fn repeat_guard(body: &Value, d: &malleus_sched::catalog::SamplingDefaults, chat: &Chat) -> Option<RepeatGuard> {
+    let multiplier = body["dry_multiplier"]
+        .as_f64()
+        .map(|x| x as f32)
+        .or(d.guard_multiplier)
+        .filter(|m| *m > 0.0)?;
+    Some(RepeatGuard {
+        multiplier,
+        base: body["dry_base"]
+            .as_f64()
+            .map(|x| x as f32)
+            .or(d.guard_base)
+            .unwrap_or(1.75),
+        allowed: body["dry_allowed_length"]
+            .as_u64()
+            .map(|x| x as usize)
+            .or(d.guard_allowed)
+            .unwrap_or(32)
+            .max(1),
+        open: chat.token_id("<think>")?,
+        close: chat.token_id("</think>")?,
+    })
 }
 
 fn stops_from(body: &Value) -> Vec<String> {
