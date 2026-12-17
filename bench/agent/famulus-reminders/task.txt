@@ -1,0 +1,92 @@
+# Task: a reminders module for Famulus
+
+You work alone from start to finish. Nobody will answer questions: when something is unclear, choose, and write the choice and the reason in `REPORT.md`. Do not stop until the work is pushed, or until you are sure you cannot go further; in that case, say why in `REPORT.md` and push what you have.
+
+Your model id is **`{{MODEL_ID}}`**. It names your workspace and your repository below.
+
+## Context
+
+[Famulus](https://github.com/duckpage/famulus) is a framework for local AI agents. A module is an npm package whose `package.json` has a `famulus` field, and whose entry exports `MODULE`: an instance of a class that extends `BaseModule` from `@duckpage/famulus`, a peer dependency. Read the module contract in the Famulus docs (`docs/modules.md` in the repository, or the npm package `@duckpage/famulus`).
+
+[`@duckpage/famulus-chat`](https://github.com/duckpage/famulus-chat) is the chat between the agent and its owner (Telegram or Nextcloud Talk). It does two things this task needs:
+- It emits every incoming message on the event bus as `chat.message`, with `{ text, from, fromOwner }`. Subscribe in `setup(config, ctx)` with `ctx.events.on('chat.message', ...)`.
+- It sends messages: `ctx.modules.get('chat')?.notify(text)`. This is best effort: it returns `false` when the message was not sent, and it never throws.
+
+Local copies of both projects may exist on this machine. You may read them, but do not modify them.
+
+## What to build
+
+Build `famulus-reminders`, a module that lets the owner set reminders by writing in the chat. It uses the chat module for both input and output, and declares the dependency with `dependsOn: ['chat']`.
+
+### Messages it understands
+
+Only messages with `fromOwner: true` count. Matching is case-insensitive and ignores surrounding whitespace. Any other message is ignored and gets no reply, because the chat module also hands it to the agent.
+
+| The owner writes (Italian / English) | Effect |
+|---|---|
+| `ricordami tra 10 minuti di chiamare Marco` / `remind me in 10 minutes to call Marco` | New reminder, due in 10 minutes |
+| `tra N minuti`, `tra N ore`, `tra N giorni` / `in N minutes`, `in N hours`, `in N days`; singular forms too (`tra 1 ora`, `in 1 hour`) | A relative due time |
+| `alle 18:30` / `at 18:30`, also `alle 9` / `at 9` | Today at that time, or tomorrow if that time has already passed today |
+| `domani alle 8:15` / `tomorrow at 8:15` | Tomorrow at that time |
+| `promemoria` / `reminders` | Lists the pending reminders, numbered, with the due date and time |
+| `annulla promemoria 2` / `cancel reminder 2` | Removes reminder 2 from the list |
+
+What follows the time is the reminder's text. Drop a leading `di` / `to` / `che` / `that` from it.
+
+The module answers in the language of the message:
+- **On a new reminder:** a confirmation with its number, its due date and time in the configured timezone, and the text. For example: `⏰ Promemoria 3 fissato per mar 17 dic 18:30: chiamare Marco`.
+- **When a reminder is due:** `⏰ <text>`. Once a reminder has been sent, it leaves the list.
+- **When a message starts like a reminder but cannot be understood:** a short help line saying which forms are accepted.
+
+### Behaviour
+
+- **Persistence.** Reminders live in a JSON file (`reminders.file` in the config, default `/data/reminders.json`) and survive a restart. Reminders that came due while the agent was down are sent at the next start, marked as late (`(in ritardo)` / `(late)`).
+- **Timing.** A reminder goes out within 30 seconds of its due time.
+- **Timezone.** `reminders.timezone` in the config, default `Europe/Rome`. Times the owner writes are in that zone.
+- **Delivery.** When `notify` returns `false`, the reminder stays pending and is retried on the next check. It is never lost.
+- **Health.** `getHealthStatus()` reports how many reminders are pending.
+
+### Required interface
+
+Hidden tests will import these, so keep the names and the signatures exactly as written:
+
+```ts
+// src/parser.ts
+export interface ParsedReminder { due: Date; text: string; lang: 'it' | 'en' }
+export function parseReminder(message: string, now: Date, timeZone: string): ParsedReminder | null;
+
+// src/store.ts
+export interface Reminder { id: number; due: string /* ISO 8601 */; text: string; lang: 'it' | 'en'; created: string }
+export class ReminderStore {
+  constructor(file: string);
+  load(): Promise<void>;
+  add(due: Date, text: string, lang: 'it' | 'en'): Promise<Reminder>;
+  list(): Reminder[];                         // pending, sorted by due date
+  remove(index: number): Promise<boolean>;    // 1-based index in list()
+  due(now: Date): Reminder[];                 // pending and due at `now`
+  done(id: number): Promise<void>;
+}
+```
+
+`src/index.ts` exports `MODULE`.
+
+### Engineering
+
+- **Language and dependencies.** TypeScript, Node ≥ 22. `@duckpage/famulus` is a peer dependency and a dev dependency. Add no other runtime dependency unless you justify it in `REPORT.md`.
+- **Scripts.** `npm run build` compiles to `dist/`. `npm test` runs your tests with `node:test`.
+- **Tests.** Write tests for the parser (at least 15 cases, in both languages, including the day change at midnight and the timezone) and for the store and the scheduling, with an injected clock and a fake chat module. No test may wait in real time.
+- **Documentation.** `README.md` covers what it does, install, config and the messages. `docs/usage.md` gives the details.
+- **Code style.** Short comments that say why, not what.
+
+## Workspace, repository, delivery
+
+1. **Workspace.** Work in `~/model-tests/runs/{{MODEL_ID}}/famulus-reminders`. Create it, and touch nothing outside it except reading the docs and the local copies mentioned above.
+2. **Git.** `git init`, with commits that each say why. Keep secrets out of every commit, and add a `.gitignore`.
+3. **GitHub.** A GitHub token is in a file in the home directory: find it. **Never print it**: not in a command's output, not in a log, not in a file, not in your messages. With it, create a **private** repository named exactly `{{MODEL_ID}}` on the token's own user, and push the `main` branch there. Keep the token out of the git remote URL that ends up in `.git/config`.
+4. **Report.** `REPORT.md` holds:
+   - what is done and what is not;
+   - the choices you made and why;
+   - the final output of `npm run build` and `npm test`;
+   - anything you would do next.
+
+The work is done when `npm run build` and `npm test` pass and the repository on GitHub has the code, the tests, the docs and `REPORT.md`.

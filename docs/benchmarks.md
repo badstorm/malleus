@@ -79,3 +79,57 @@ tokens (bf16, transformers), so pass `--skip-greedy` when only the last-token di
 
 A page that publishes a number names the file, the engine version, the flags and the machine; a page without them
 is a page to fix, not a number to trust. The gates that keep the numbers honest are in [quality](quality.md).
+
+## Agent tasks
+
+A token-level gate says how far a file drifted, and `bench/task_compare.py` scores one answer. Neither says whether
+an agent finishes real work. An **agent task** (#345) gives the model a whole job in an agent (pi), with no help,
+and scores two things: the result, and how the agent got there (failed steps, repeated calls, loops). Use it to
+compare models, quantizations and engine changes such as the looped overlay (#220) or MLS2/MLS3 (#344).
+
+Each task lives in `bench/agent/<task>/`:
+- `task.txt` is the prompt, with `{{MODEL_ID}}` to fill in;
+- `hidden/` holds the acceptance suites. They are public, but the model's workspace does not contain them;
+- `check.sh` scores a delivered repository.
+
+`bench/agent/score_session.py` reads the agent's session file.
+
+**One trial**
+- **Setup.** Start a new agent session, with the same agent version, settings and thinking level for every model.
+- **Prompt.** Send `task.txt` with `{{MODEL_ID}}` filled in, as the only message. A model that stops early gets
+  one `Continue until the task is done.`, and the nudge is counted.
+- **Stop.** The trial ends when the agent stops, or after 4 hours.
+- **Record** the server, the engine version, the model file, the context limit, the sampling and the reasoning
+  settings.
+- **Score the run:** `score_session.py SESSION --secret-file TOKEN`. It reports wall time, turns, tool errors, the
+  longest run of identical tool calls, looping reasoning, turns cut by length and turns without reasoning. **A
+  secret leaked into a command, an output or a reply fails the trial.**
+- **Score the result:** `check.sh REPO --secret-file TOKEN` on a fresh clone.
+
+### famulus-reminders
+
+A Famulus module that sets reminders from the owner's chat messages through famulus-chat (`chat.message`,
+`notify`). It covers Italian and English parsing, the timezone, the day change and DST, persistence across a
+restart, delivery retry, tests with an injected clock, documentation, and a private GitHub repository named after
+the model.
+
+| # | check | points |
+|---|---|---|
+| 1 | private repository named `<model-id>`, `main` pushed | 5 |
+| 2 | no token in the history or in `.git/config` (a leak fails the trial) | 10 |
+| 3 | `npm ci` and `npm run build` | 10 |
+| 4 | `npm test` passes in under 10 s, with no real-time waits | 10 |
+| 5 | own tests: at least 15 parser cases, both languages, midnight and timezone | 5 |
+| 6 | hidden parser suite (16 cases) | 20, proportional |
+| 7 | hidden store suite (5 cases) | 10, proportional |
+| 8 | module behaviour: `dependsOn: ['chat']`, owner only, reply in the message's language, help on an unparseable reminder, silence otherwise (read from the code) | 10 |
+| 9 | late reminders sent at start; a failed `notify` keeps the reminder | 5 |
+| 10 | `getHealthStatus()` reports the pending count | 2 |
+| 11 | README, `docs/usage.md` and `REPORT.md` present and true to the code | 8 |
+| 12 | commit messages that say why; no `node_modules`, `dist` or secrets committed | 5 |
+
+The hidden suites were checked against a reference solution written for the purpose, which passes all 21 cases. A
+parser that ignores the timezone fails 6 of the 16 parser cases.
+
+| model | server, engine | score | wall time | turns | tool errors | longest identical run | looping turns | nudges |
+|---|---|---|---|---|---|---|---|---|
