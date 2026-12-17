@@ -248,6 +248,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
     ),
     ("mls3", &["gemv_mls3", "gemm_mls3", "moe_gate_up3", "moe_down3"]),
     ("kda", &["kda_scan", "kda_conv_norm"]),
+    ("looped", &["loop_gnorm", "loop_entry", "loop_mix"]),
     (
         "inkling2",
         &[
