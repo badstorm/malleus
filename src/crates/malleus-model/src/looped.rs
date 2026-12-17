@@ -426,8 +426,22 @@ impl Model {
             .map(|_| f32s(t * sd))
             .collect::<Result<_>>()?;
         let gnorm = self.k.get("loop_gnorm");
+        // Debug: `MALLEUS_DUMP_DIR` gets the streams around the entry and every mixer as raw bf16 [t, C * H], which
+        // `scripts/looped_check.py` recomputes from the sidecar in fp32.
+        let dump = std::env::var_os("MALLEUS_DUMP_DIR");
+        let dump_bf = |tag: &str, b: &DeviceBuffer| -> Result<()> {
+            if let Some(dir) = &dump {
+                st.synchronize()?;
+                let v: Vec<u16> = b.download(t * sd)?;
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(dir).join(format!("loop_{tag}_t{t}.bf16")), bytes)?;
+            }
+            Ok(())
+        };
+        dump_bf("anchor", &anchor)?;
         for (p, ps) in passes.iter().enumerate() {
             s_prev.copy_from(0, &hs.hc, 0, t * sd * 2, st)?;
+            dump_bf(&format!("p{}_sprev", p + 1), &s_prev)?;
             let e = &lo.entries[p];
             // Entry: [norm_s(s) | norm_a(a)] through the low-rank pair, then the blend into the streams.
             for (x, w, off) in [(&s_prev, &e.norm_s, 0usize), (&anchor, &e.norm_a, sd)] {
@@ -467,6 +481,7 @@ impl Model {
                     EPS.into(),
                 ],
             )?;
+            dump_bf(&format!("p{}_entry", p + 1), &hs.hc)?;
             // The mixers all read the previous core exit, so their deltas are ready before the pass runs.
             for (m, d) in lo.mixers[p].iter().zip(&mdeltas) {
                 gnorm.launch(
@@ -522,6 +537,7 @@ impl Model {
                     di += c.kind[l0..m.layer].iter().filter(|k| !is_attn(**k)).count();
                     l0 = m.layer;
                 }
+                dump_bf(&format!("p{}_mix{}_in", p + 1, m.layer), &hs.hc)?;
                 self.k.get("loop_mix").launch(
                     (rows, 1, 1),
                     (256, 1, 1),
@@ -537,6 +553,7 @@ impl Model {
                         EPS.into(),
                     ],
                 )?;
+                dump_bf(&format!("p{}_mix{}_out", p + 1, m.layer), &hs.hc)?;
             }
             self.run_layers_from(&self.layers[l0..ce], &pls, None, sc, t, st, l0, (ai, di), false)?;
         }
