@@ -2,6 +2,7 @@
 //! and the message tokens of the families whose template writes them (Inkling-2).
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 pub const THINK_END: &str = "</think>";
 pub const TOOL_START: &str = "<tool_call>";
@@ -238,7 +239,53 @@ fn parse_value(v: &str) -> Value {
     serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()))
 }
 
+/// The declared type of every parameter of the request's tools, by function and parameter name. The XML tool call
+/// writes every value as text, so the type is what says whether `{"a": 1}` is an object or the text of a JSON file:
+/// a `string` parameter keeps the text as the model wrote it.
+#[derive(Debug, Default, Clone)]
+pub struct ToolSchemas(HashMap<String, HashMap<String, Value>>);
+
+impl ToolSchemas {
+    /// From the tools in OpenAI form (`[{type: function, function: {name, parameters}}]`).
+    pub fn from_tools(tools: Option<&Value>) -> Self {
+        let mut m = HashMap::new();
+        for t in tools.and_then(Value::as_array).into_iter().flatten() {
+            let f = &t["function"];
+            let (Some(name), Some(props)) = (f["name"].as_str(), f["parameters"]["properties"].as_object()) else {
+                continue;
+            };
+            let types = props.iter().map(|(k, v)| (k.clone(), v["type"].clone())).collect();
+            m.insert(name.to_string(), types);
+        }
+        ToolSchemas(m)
+    }
+
+    /// A parameter's value from the text between its tags, as its declared type reads it. A parameter with no
+    /// declared type keeps the old reading: JSON when the text is JSON, else the text.
+    fn value(&self, function: &str, param: &str, raw: &str) -> Value {
+        let ty = self.0.get(function).and_then(|p| p.get(param)).unwrap_or(&Value::Null);
+        let types: Vec<&str> = match ty {
+            Value::String(t) => vec![t.as_str()],
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            _ => return parse_value(raw),
+        };
+        if types.contains(&"null") && raw.trim() == "null" {
+            return Value::Null;
+        }
+        if types.contains(&"string") && !types.iter().any(|t| matches!(*t, "object" | "array")) {
+            return Value::String(raw.to_string());
+        }
+        // Numbers, booleans, objects and arrays are JSON; text that does not parse stays text, so the client sees
+        // what the model wrote rather than nothing.
+        parse_value(raw)
+    }
+}
+
 pub fn parse_tool_calls(s: &str) -> (String, Vec<ToolCall>) {
+    parse_tool_calls_with(s, &ToolSchemas::default())
+}
+
+pub fn parse_tool_calls_with(s: &str, schemas: &ToolSchemas) -> (String, Vec<ToolCall>) {
     let mut calls = Vec::new();
     let mut rest = s;
     let mut text = String::new();
@@ -267,7 +314,8 @@ pub fn parse_tool_calls(s: &str) -> (String, Vec<ToolCall>) {
                     };
                     let raw = val_start[..pend].strip_prefix('\n').unwrap_or(&val_start[..pend]);
                     let raw = raw.strip_suffix('\n').unwrap_or(raw);
-                    args.insert(pname, parse_value(raw));
+                    let v = schemas.value(&name, &pname, raw);
+                    args.insert(pname, v);
                     p = &val_start[pend + "</parameter>".len()..];
                 }
                 calls.push(ToolCall {
@@ -284,6 +332,11 @@ pub fn parse_tool_calls(s: &str) -> (String, Vec<ToolCall>) {
 
 /// `thinking`: the prompt ended inside an open `<think>` block, so the output starts with reasoning.
 pub fn parse_output(out: &str, thinking: bool, tools: bool) -> Parsed {
+    parse_output_with(out, thinking, tools, &ToolSchemas::default())
+}
+
+/// `parse_output` with the request's tool schemas, which decide how each parameter's text is read.
+pub fn parse_output_with(out: &str, thinking: bool, tools: bool, schemas: &ToolSchemas) -> Parsed {
     let (reasoning, content) = if thinking {
         match out.find(THINK_END) {
             Some(i) => (out[..i].trim().to_string(), out[i + THINK_END.len()..].to_string()),
@@ -293,7 +346,7 @@ pub fn parse_output(out: &str, thinking: bool, tools: bool) -> Parsed {
         (String::new(), out.to_string())
     };
     let (content, tool_calls) = if tools {
-        parse_tool_calls(&content)
+        parse_tool_calls_with(&content, schemas)
     } else {
         (content.trim().to_string(), vec![])
     };
@@ -347,6 +400,58 @@ mod tests {
         assert_eq!(p.tool_calls.len(), 1);
         assert_eq!(p.tool_calls[0].name, "get_weather");
         assert_eq!(p.tool_calls[0].arguments, json!({"city": "Roma", "days": 3}));
+    }
+
+    /// The calls of one agent run (#347): pi's `write` of a package.json reached the client as an object and was
+    /// refused, four times for one file. A `string` parameter keeps the text; the other types still read as JSON.
+    #[test]
+    fn declared_types_decide_how_parameters_read() {
+        let tools = json!([
+            {"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}, "content": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {
+                "command": {"type": "string"}, "timeout": {"type": "number"}}}}},
+            {"type": "function", "function": {"name": "set", "parameters": {"type": "object", "properties": {
+                "opts": {"type": "object"}, "flag": {"type": "boolean"}, "note": {"type": ["string", "null"]},
+                "free": {}}}}}
+        ]);
+        let s = ToolSchemas::from_tools(Some(&tools));
+        let call = |f: &str, params: &[(&str, &str)]| {
+            let body: String = params
+                .iter()
+                .map(|(k, v)| format!("<parameter={k}>\n{v}\n</parameter>\n"))
+                .collect();
+            let out = format!("<tool_call>\n<function={f}>\n{body}</function>\n</tool_call>");
+            parse_output_with(&out, false, true, &s).tool_calls.remove(0).arguments
+        };
+        let pkg = "{\n  \"name\": \"x\",\n  \"version\": \"1.0.0\"\n}";
+        assert_eq!(
+            call("write", &[("path", "package.json"), ("content", pkg)]),
+            json!({"path": "package.json", "content": pkg})
+        );
+        assert_eq!(
+            call("bash", &[("command", "true"), ("timeout", "120")]),
+            json!({"command": "true", "timeout": 120})
+        );
+        assert_eq!(call("bash", &[("command", "42")]), json!({"command": "42"}));
+        assert_eq!(
+            call(
+                "set",
+                &[
+                    ("opts", "{\"a\": 1}"),
+                    ("flag", "false"),
+                    ("note", "null"),
+                    ("free", "[1, 2]")
+                ]
+            ),
+            json!({"opts": {"a": 1}, "flag": false, "note": null, "free": [1, 2]})
+        );
+        assert_eq!(
+            call("set", &[("note", "{\"keep\": \"text\"}")]),
+            json!({"note": "{\"keep\": \"text\"}"})
+        );
+        // A tool the request did not declare keeps the old reading.
+        assert_eq!(call("other", &[("x", "{\"a\": 1}")]), json!({"x": {"a": 1}}));
     }
 
     #[test]
