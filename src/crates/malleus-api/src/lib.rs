@@ -940,11 +940,22 @@ fn prepare(
 
 /// The reasoning budget a request asks for, in either dialect: OpenAI-style `reasoning.max_tokens` or
 /// Anthropic-style `thinking.budget_tokens`.
+/// The reasoning budget a request asks for: `reasoning.max_tokens` (OpenAI), `thinking.budget_tokens` (Anthropic), or
+/// the top-level field a coding agent sends to an OpenAI-compatible server (#349): `thinking_token_budget` (vLLM),
+/// `thinking_budget` (Qwen, SGLang), `thinking_budget_tokens` (llama.cpp). A negative value is llama.cpp's
+/// "unlimited", so no budget, and it does not fall through to the next name.
 fn reasoning_budget(body: &Value) -> Option<usize> {
-    body["reasoning"]["max_tokens"]
-        .as_u64()
-        .or(body["thinking"]["budget_tokens"].as_u64())
-        .map(|b| b as usize)
+    [
+        &body["reasoning"]["max_tokens"],
+        &body["thinking"]["budget_tokens"],
+        &body["thinking_token_budget"],
+        &body["thinking_budget"],
+        &body["thinking_budget_tokens"],
+    ]
+    .into_iter()
+    .find(|v| v.is_number())
+    .and_then(Value::as_u64)
+    .map(|b| b as usize)
 }
 
 /// Appended when the budget runs out inside the reasoning: a reason to stop, then the tag, so the model answers (#317).
@@ -1953,6 +1964,21 @@ mod tests {
         );
         assert_eq!(reasoning_budget(&json!({ "reasoning": { "effort": "high" } })), None);
         assert_eq!(reasoning_budget(&json!({})), None);
+        // The top-level names of the servers coding agents target (#349).
+        for name in ["thinking_token_budget", "thinking_budget", "thinking_budget_tokens"] {
+            assert_eq!(reasoning_budget(&json!({ name: 8192 })), Some(8192), "{name}");
+        }
+        // llama.cpp's -1 is "unlimited": no budget, and the next name is not read instead.
+        assert_eq!(reasoning_budget(&json!({ "thinking_budget_tokens": -1 })), None);
+        assert_eq!(
+            reasoning_budget(&json!({ "thinking_token_budget": -1, "thinking_budget": 100 })),
+            None
+        );
+        // The request's own dialect wins over a top-level field.
+        assert_eq!(
+            reasoning_budget(&json!({ "reasoning": { "max_tokens": 1200 }, "thinking_budget": 9 })),
+            Some(1200)
+        );
     }
 
     #[test]
