@@ -268,6 +268,11 @@ pub(crate) struct Weights {
     blocks: Vec<Block>,
     readout: DeviceBuffer,
     norm: DeviceBuffer,
+    /// The buffers of a forward, kept between calls and grown only when a call has more tokens: allocating them per
+    /// call cost a host round trip each and a synchronization to free them.
+    bufs: std::sync::Mutex<Option<Step>>,
+    /// The indexer's scores [T, context], grown with the context.
+    scores: std::sync::Mutex<Option<DeviceBuffer>>,
 }
 
 fn conn(src: &dyn TensorSource, up: &mut Uploader, prefix: &str, writes: bool) -> Result<Conn> {
@@ -422,6 +427,8 @@ impl Weights {
             norm: up.tensor(src, "norm.weight", &[hd])?,
             g,
             blocks,
+            bufs: std::sync::Mutex::new(None),
+            scores: std::sync::Mutex::new(None),
         })
     }
 }
@@ -499,8 +506,30 @@ pub(crate) fn session_bytes(cfg: &Config, ctx: usize) -> u64 {
     mqa * (2 * cfg.head_dim + 128) as u64 * ctx as u64 * 4 + gdp * per_gdp
 }
 
-/// The buffers of one forward of `t` rows.
+/// The buffers of a forward of up to `cap` rows.
 struct Step {
+    cap: usize,
+    tok: DeviceBuffer,
+    // the routed experts: per (token, slot) pair its expert and weight, the expert-sorted order and its tiles, the
+    // int8 inputs, the hidden rows and the expert outputs
+    r_ids: DeviceBuffer,
+    r_wts: DeviceBuffer,
+    acc: DeviceBuffer,
+    hidden: DeviceBuffer,
+    yout: DeviceBuffer,
+    offs: DeviceBuffer,
+    perm: DeviceBuffer,
+    pos: DeviceBuffer,
+    tiles: DeviceBuffer,
+    ntiles: DeviceBuffer,
+    xq: DeviceBuffer,
+    xs: DeviceBuffer,
+    xg: DeviceBuffer,
+    xgs: DeviceBuffer,
+    hh: DeviceBuffer,
+    // the indexer's selection and per-head weights
+    ix_sel: DeviceBuffer,
+    ix_wts: DeviceBuffer,
     s: DeviceBuffer,
     x: DeviceBuffer,
     sc: DeviceBuffer,
@@ -525,7 +554,27 @@ impl Step {
             .max(g.mqa_heads * g.mqa_dim)
             .max(g.experts);
         let kmax = g.dense_hidden.max(g.mqa_heads * g.mqa_dim);
+        let (p, l, eh) = (t * g.top_k, g.latent, g.expert_hidden);
         Ok(Self {
+            cap: t,
+            tok: DeviceBuffer::alloc(t * 4)?,
+            r_ids: DeviceBuffer::alloc(p * 4)?,
+            r_wts: f32s(p)?,
+            acc: f32s(t * l)?,
+            hidden: f32s(p * eh)?,
+            yout: f32s(p * l)?,
+            offs: DeviceBuffer::alloc((g.experts + 1) * 4)?,
+            perm: DeviceBuffer::alloc(p * 4)?,
+            pos: DeviceBuffer::alloc(p * 4)?,
+            tiles: DeviceBuffer::alloc((p.div_ceil(crate::engine::MOE_BM) + 3 * g.experts + 1) * 8)?,
+            ntiles: DeviceBuffer::alloc(8)?,
+            xq: DeviceBuffer::alloc(t * l)?,
+            xs: f32s(t * l / 128)?,
+            xg: DeviceBuffer::alloc(p * l)?,
+            xgs: f32s(p * l / 128)?,
+            hh: DeviceBuffer::alloc(p * eh * 2)?,
+            ix_sel: DeviceBuffer::alloc(t * g.index_topk * 4)?,
+            ix_wts: f32s(t * g.index_heads)?,
             s: f32s(t * 3 * g.hidden)?,
             x: f32s(t * g.hidden)?,
             sc: f32s(t * g.hidden)?,
@@ -563,15 +612,22 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
     let k = &model.k;
     let hd = g.hidden;
     let pos0 = sess.len;
-    let sp = Step::new(g, t)?;
+    let mut bufs = w.bufs.lock().unwrap_or_else(|e| e.into_inner());
+    if bufs.as_ref().is_none_or(|b| b.cap < t) {
+        *bufs = None;
+        *bufs = Some(Step::new(g, t)?);
+    }
+    let sp = bufs.as_mut().context("nemochonk buffers")?;
     let ids: Vec<i32> = tokens.iter().map(|&v| v as i32).collect();
-    let ids = DeviceBuffer::from_slice(&ids)?;
+    sp.tok.upload(&ids)?;
+    let sp = &*sp;
+    let ids = &sp.tok;
     k.get("embed_bf16").launch(
         (t as u32, 1, 1),
         (256, 1, 1),
         0,
         st,
-        &[(&sp.x).into(), (&model.embed).into(), (&ids).into(), hd.into()],
+        &[(&sp.x).into(), (&model.embed).into(), ids.into(), hd.into()],
     )?;
     model.ew(
         st,
@@ -734,9 +790,16 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                 )?;
                 let sel = if pos0 + t > g.index_topk {
                     let n = pos0 + t;
-                    let scores = f32s(t * n)?;
-                    let sel = DeviceBuffer::alloc(t * g.index_topk * 4)?;
-                    let wts = f32s(t * ih)?;
+                    let mut sg = w.scores.lock().unwrap_or_else(|e| e.into_inner());
+                    if sg.as_ref().is_none_or(|b| b.len() < t * n * 4) {
+                        // an earlier layer of this forward may still be reading the old one
+                        st.synchronize()?;
+                        *sg = None;
+                        // room for more of the context at this width, so a long prompt grows it a few times only
+                        *sg = Some(f32s(t * (n + 8 * t).min(sess.max_ctx))?);
+                    }
+                    let scores = sg.as_ref().context("indexer scores")?;
+                    let (sel, wts) = (&sp.ix_sel, &sp.ix_wts);
                     k.get("nc_ix_prep").launch(
                         (t as u32, 1, 1),
                         (256, 1, 1),
@@ -744,7 +807,7 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                         st,
                         &[
                             (&sp.f).into(),
-                            (&wts).into(),
+                            wts.into(),
                             (&sp.x).into(),
                             (&ix.q_norm.0).into(),
                             (&ix.q_norm.1).into(),
@@ -762,9 +825,9 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                         0,
                         st,
                         &[
-                            (&scores).into(),
+                            scores.into(),
                             (&sp.e).into(),
-                            (&wts).into(),
+                            wts.into(),
                             ikc.into(),
                             ih.into(),
                             pos0.into(),
@@ -776,15 +839,9 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                         (1024, 1, 1),
                         0,
                         st,
-                        &[
-                            (&sel).into(),
-                            (&scores).into(),
-                            pos0.into(),
-                            n.into(),
-                            g.index_topk.into(),
-                        ],
+                        &[sel.into(), scores.into(), pos0.into(), n.into(), g.index_topk.into()],
                     )?;
-                    Some((sel, scores, wts))
+                    Some(sel)
                 } else {
                     None
                 };
@@ -818,14 +875,10 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                         nq.into(),
                         pos0.into(),
                         (d as f32).powf(-0.5).into(),
-                        sel.as_ref().map_or(Arg::Ptr(0), |(s, _, _)| s.into()),
+                        sel.map_or(Arg::Ptr(0), |s| s.into()),
                         (if sel.is_some() { g.index_topk } else { 0 }).into(),
                     ],
                 )?;
-                // the selection's buffers live until the stream has used them
-                if sel.is_some() {
-                    st.synchronize()?;
-                }
                 gemm(&sp.u, &sp.d, wo)?;
                 mi += 1;
             }
@@ -845,7 +898,7 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                 gemm(&sp.a, &sp.f, &m.shared_w1)?;
                 relu2(&sp.a, t * g.expert_hidden)?;
                 gemm(&sp.u, &sp.a, &m.shared_w2)?;
-                routed(model, &sp, g, m, t)?;
+                routed(model, sp, g, m, t)?;
                 write(&m.conn, &sp.u, Some(&sp.u2))?;
             }
         }
@@ -906,17 +959,15 @@ fn routed(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result<(
     let (e, l, topk) = (g.experts, g.latent, g.top_k);
     model.gemm(st, &sp.xr, &sp.xh, &sp.xsc, &sp.b, Act::X(&sp.sc), &m.gate, t, false)?;
     model.gemm(st, &sp.xr, &sp.xh, &sp.xsc, &sp.c, Act::X(&sp.sc), &m.down, t, false)?;
-    let r = t * topk;
-    let ids = DeviceBuffer::alloc(r * 4)?;
-    let wts = f32s(r)?;
+    let (ids, wts) = (&sp.r_ids, &sp.r_wts);
     model.k.get("nc_route").launch(
         (t as u32, 1, 1),
         (256, 1, 1),
         0,
         st,
         &[
-            (&ids).into(),
-            (&wts).into(),
+            ids.into(),
+            wts.into(),
             (&sp.b).into(),
             (&m.bias).into(),
             e.into(),
@@ -924,11 +975,13 @@ fn routed(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result<(
             g.routed_scale.into(),
         ],
     )?;
-    let acc = f32s(t * l)?;
-    if t >= GROUPED_T && model.matrix_cores() {
-        grouped(model, g, m, &sp.c, &ids, &wts, t, &acc)?;
+    let acc = &sp.acc;
+    // `MALLEUS_NC_GROUPED=0`: the per-pair path at every size, for an A/B of the grouped GEMMs.
+    let grouped_on = std::env::var("MALLEUS_NC_GROUPED").map_or(true, |v| v != "0");
+    if grouped_on && t >= GROUPED_T && model.matrix_cores() {
+        grouped(model, sp, g, m, t)?;
     } else {
-        slotwise(model, g, m, &sp.c, &ids, &wts, t, &acc)?;
+        slotwise(model, sp, g, m, t)?;
     }
     model.k.get("nc_rmsnorm").launch(
         (t as u32, 1, 1),
@@ -937,35 +990,23 @@ fn routed(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result<(
         st,
         &[
             (&sp.e).into(),
-            (&acc).into(),
+            acc.into(),
             (&m.latent_norm).into(),
             l.into(),
             g.eps.into(),
         ],
     )?;
-    model.gemm(st, &sp.xr, &sp.xh, &sp.xsc, &sp.u2, Act::X(&sp.e), &m.up, t, false)?;
-    st.synchronize()?;
-    Ok(())
+    model.gemm(st, &sp.xr, &sp.xh, &sp.xsc, &sp.u2, Act::X(&sp.e), &m.up, t, false)
 }
 
 /// Every (token, slot) pair of both projections in one launch each, in f32, then the ordered sum into `acc`.
-#[allow(clippy::too_many_arguments)]
-fn slotwise(
-    model: &Model,
-    g: &Geometry,
-    m: &Moe,
-    lat: &DeviceBuffer,
-    ids: &DeviceBuffer,
-    wts: &DeviceBuffer,
-    t: usize,
-    acc: &DeviceBuffer,
-) -> Result<()> {
+fn slotwise(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result<()> {
     let st = &model.stream;
     let (l, eh, topk) = (g.latent, g.expert_hidden, g.top_k);
     let r = t * topk;
-    let hidden = f32s(r * eh)?;
-    let slots = f32s(r * l)?;
-    for (out, x, (q, sc), n, k, mode) in [(&hidden, lat, &m.w1, eh, l, 1i32), (&slots, &hidden, &m.w2, l, eh, 3)] {
+    let (lat, ids, wts, acc) = (&sp.c, &sp.r_ids, &sp.r_wts, &sp.acc);
+    let (hidden, slots) = (&sp.hidden, &sp.yout);
+    for (out, x, (q, sc), n, k, mode) in [(hidden, lat, &m.w1, eh, l, 1i32), (slots, hidden, &m.w2, l, eh, 3)] {
         model.k.get("nc_mx4_slots").launch(
             ((n / 8) as u32, r as u32, 1),
             (256, 1, 1),
@@ -991,48 +1032,32 @@ fn slotwise(
         st,
         "nc_slot_sum",
         t * l,
-        &[acc.into(), (&slots).into(), t.into(), l.into(), topk.into()],
-    )?;
-    // the pair buffers live until the stream has used them
-    st.synchronize()?;
-    Ok(())
+        &[acc.into(), slots.into(), t.into(), l.into(), topk.into()],
+    )
 }
 
 /// The pairs sorted by expert, the latent rows quantized to int8 per 128-group (the MXFP4 experts are not rotated)
 /// and gathered in that order, a grouped GEMM per projection with the clamped squared ReLU between, and the weighted
 /// combine back into each token's row of `acc`.
-#[allow(clippy::too_many_arguments)]
-fn grouped(
-    model: &Model,
-    g: &Geometry,
-    m: &Moe,
-    lat: &DeviceBuffer,
-    ids: &DeviceBuffer,
-    wts: &DeviceBuffer,
-    t: usize,
-    acc: &DeviceBuffer,
-) -> Result<()> {
+fn grouped(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result<()> {
+    let (lat, ids, wts, acc) = (&sp.c, &sp.r_ids, &sp.r_wts, &sp.acc);
+    let (offs, perm, pos, tiles, ntiles) = (&sp.offs, &sp.perm, &sp.pos, &sp.tiles, &sp.ntiles);
     let st = &model.stream;
     let (e, l, eh, topk) = (g.experts, g.latent, g.expert_hidden, g.top_k);
     let p = t * topk;
     let bm = crate::engine::MOE_BM;
     let off2 = p.div_ceil(bm) + 1;
-    let offs = DeviceBuffer::alloc((e + 1) * 4)?;
-    let perm = DeviceBuffer::alloc(p * 4)?;
-    let pos = DeviceBuffer::alloc(p * 4)?;
-    let tiles = DeviceBuffer::alloc((p.div_ceil(bm) + 3 * e + 1) * 8)?;
-    let ntiles = DeviceBuffer::alloc(8)?;
     model.k.get("moe_sort").launch(
         (1, 1, 1),
         (1024, 1, 1),
         0,
         st,
         &[
-            (&offs).into(),
-            (&perm).into(),
-            (&pos).into(),
-            (&tiles).into(),
-            (&ntiles).into(),
+            offs.into(),
+            perm.into(),
+            pos.into(),
+            tiles.into(),
+            ntiles.into(),
             ids.into(),
             p.into(),
             e.into(),
@@ -1051,20 +1076,19 @@ fn grouped(
         )?;
         Ok(())
     };
-    let (xq, xs) = (DeviceBuffer::alloc(t * l)?, f32s(t * l / 128)?);
-    quant(&xq, &xs, lat, t, l)?;
-    let (xg, xgs) = (DeviceBuffer::alloc(p * l)?, f32s(p * l / 128)?);
+    let (xq, xs, xg, xgs) = (&sp.xq, &sp.xs, &sp.xg, &sp.xgs);
+    quant(xq, xs, lat, t, l)?;
     model.k.get("moe_gather_g").launch(
         (p as u32, 1, 1),
         (128, 1, 1),
         0,
         st,
         &[
-            (&xg).into(),
-            (&xgs).into(),
-            (&xq).into(),
-            (&xs).into(),
-            (&perm).into(),
+            xg.into(),
+            xgs.into(),
+            xq.into(),
+            xs.into(),
+            perm.into(),
             topk.into(),
             l.into(),
         ],
@@ -1097,7 +1121,7 @@ fn grouped(
                     xs.into(),
                     (&w.0).into(),
                     (&w.1).into(),
-                    (&offs).into(),
+                    offs.into(),
                     Arg::U64(tl),
                     Arg::U64(cnt),
                     n.into(),
@@ -1107,18 +1131,38 @@ fn grouped(
         }
         Ok(())
     };
-    let hidden = f32s(p * eh)?;
-    gemm(&hidden, &xg, &xgs, &m.w1, eh, l)?;
+    let (hidden, hh, y) = (&sp.hidden, &sp.hh, &sp.yout);
+    gemm(hidden, xg, xgs, &m.w1, eh, l)?;
     model.ew(
         st,
         "nc_relu2",
         p * eh,
-        &[(&hidden).into(), g.clamp.into(), (p * eh).into()],
+        &[hidden.into(), g.clamp.into(), (p * eh).into()],
     )?;
-    let (hq, hs) = (DeviceBuffer::alloc(p * eh)?, f32s(p * eh / 128)?);
-    quant(&hq, &hs, &hidden, p, eh)?;
-    let y = f32s(p * l)?;
-    gemm(&y, &hq, &hs, &m.w2, l, eh)?;
+    // the second projection reads the hidden rows in fp16: int8 per 128-group cannot carry the squared ReLU
+    model.ew(st, "nc_to_half", p * eh, &[hh.into(), hidden.into(), (p * eh).into()])?;
+    for (name, tl, cnt, nt) in [
+        ("moe_mx4h", tiles.addr(), ntiles.addr(), p / bm),
+        ("moe_mx4h_m32", tiles.addr() + 8 * off2 as u64, ntiles.addr() + 4, 2 * e),
+    ] {
+        model.k.get(name).launch(
+            ((nt * l.div_ceil(128)).max(1) as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            st,
+            &[
+                y.into(),
+                hh.into(),
+                (&m.w2.0).into(),
+                (&m.w2.1).into(),
+                offs.into(),
+                Arg::U64(tl),
+                Arg::U64(cnt),
+                l.into(),
+                eh.into(),
+            ],
+        )?;
+    }
     model.k.get("moe_combine").launch(
         (t as u32, l.div_ceil(1024) as u32, 1),
         (256, 1, 1),
@@ -1126,14 +1170,13 @@ fn grouped(
         st,
         &[
             acc.into(),
-            (&y).into(),
+            y.into(),
             wts.into(),
-            (&pos).into(),
+            pos.into(),
             topk.into(),
             l.into(),
             0i32.into(),
         ],
     )?;
-    st.synchronize()?;
     Ok(())
 }

@@ -612,3 +612,9 @@ extern "C" __global__ void __launch_bounds__(32) nc_quant_i8_g(int8_t* q, float*
     *(char4*)(q + base + 4 * lane) = o;
     if (lane == 0) xsc[blockIdx.x] = sc;
 }
+
+// x as fp16, the input of the second expert projection's grouped GEMM.
+extern "C" __global__ void __launch_bounds__(256) nc_to_half(_Float16* y, const float* x, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) y[i] = (_Float16)x[i];
+}

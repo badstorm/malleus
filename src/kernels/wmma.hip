@@ -961,6 +961,124 @@ MOE_A4(moe_w4a8_m128, 128, 4, false, 8, false, false)
     }
 MOE_MX4(moe_mx4a8, 64, 2)
 MOE_MX4(moe_mx4a8_m32, 32, 2)
+
+// The same grouped MXFP4 GEMM with fp16 activations (xh [P, K]), for an input int8 per 128-group cannot carry: the
+// clamped squared ReLU of NemoChonk's experts is so peaked that a group's largest value leaves most of the others at
+// zero (#359). The weights widen to fp16 the way the int8 path widens them (2 * e2m1 shifted by the 32-block's
+// exponent, integers <= 96, exact), the fp16 WMMA accumulates a 128-group in f32, and the group scale folds in.
+// 8 waves: 2 along the rows, 4 along the 128 columns of the tile.
+template <int BM>
+__device__ __forceinline__ void moe_mx4h_impl(float* out, const _Float16* xh, const uint8_t* q, const uint8_t* sc,
+                                              const int* offs, const int2* tiles, const int* ntiles, int N, int K) {
+    constexpr int BNH = 128, WT = BM / 2, WN = BNH / 4, FA = WT / 16, FB = WN / 16, STR = 136;
+    __shared__ __attribute__((aligned(16))) _Float16 xs[BM][STR];
+    __shared__ __attribute__((aligned(16))) _Float16 ws[BNH][STR];
+    __shared__ float gsc[BNH];
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int nn_tiles = (N + BNH - 1) / BNH, tile = blockIdx.x / nn_tiles, nb = blockIdx.x % nn_tiles;
+    if (tile >= *ntiles) return;
+    const int2 td = tiles[tile];
+    const int e = td.x, r0 = offs[e] + td.y, T = min(BM, offs[e + 1] - r0);
+    const int G = K / 128, n0 = nb * BNH;
+    const int wt = (wave / 4) * WT, wn = (wave % 4) * WN;
+    float8 accf[FA][FB];
+#pragma unroll
+    for (int a = 0; a < FA; ++a)
+#pragma unroll
+        for (int b = 0; b < FB; ++b) accf[a][b] = (float8){0, 0, 0, 0, 0, 0, 0, 0};
+    // activations: BM rows of 128 halves (256 bytes) a group, 16 bytes a load
+    constexpr int XL = BM * 16 / 256;
+    // weights: two threads a row, each a 32-column half... of 64 nibbles: its two 32-blocks
+    const int wrow = tid / 2, wpart = tid % 2;
+    const int n = min(n0 + wrow, N - 1);
+    const uint8_t* qr = q + ((size_t)e * N + n) * (K / 2);
+    const uint8_t* sr = sc + ((size_t)e * N + n) * (K / 32);
+    for (int g = 0; g < G; ++g) {
+#pragma unroll
+        for (int i = 0; i < XL; ++i) {
+            const int c = tid + i * 256, row = c / 16, part = c % 16;
+            const int t = r0 + min(row, T - 1);
+            *(uint4*)&xs[row][part * 8] = *(const uint4*)(xh + (size_t)t * K + g * 128 + part * 8);
+        }
+        {
+            const uint32_t mxe = *(const uint32_t*)(sr + 4 * g);
+            const int e0 = mxe & 255, e1 = (mxe >> 8) & 255, e2 = (mxe >> 16) & 255, e3 = mxe >> 24;
+            const int base = max(max(e0, e1), max(e2, e3)) - 3;
+            const uint4* src = (const uint4*)(qr + g * 64 + wpart * 32);
+            const uint4 w0 = src[0], w1 = src[1];
+            const uint8_t* b = (const uint8_t*)&w0;
+            const uint8_t* b1 = (const uint8_t*)&w1;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int eb = (mxe >> (8 * (2 * wpart + half))) & 255, sh = eb - base;
+                const uint8_t* bb = half ? b1 : b;
+                _Float16 o[32];
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    o[2 * j] = (_Float16)mx4_level(bb[j] & 15, sh);
+                    o[2 * j + 1] = (_Float16)mx4_level(bb[j] >> 4, sh);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) ((uint4*)&ws[wrow][wpart * 64 + half * 32])[i] = ((const uint4*)o)[i];
+            }
+            if (wpart == 0) gsc[wrow] = __uint_as_float((uint32_t)max(base - 1, 1) << 23);
+        }
+        __syncthreads();
+        float8 accg[FA][FB];
+#pragma unroll
+        for (int a = 0; a < FA; ++a)
+#pragma unroll
+            for (int b = 0; b < FB; ++b) accg[a][b] = (float8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int kk = 0; kk < 128; kk += 16) {
+            H16 af[FA], bf[FB];
+#pragma unroll
+            for (int a = 0; a < FA; ++a) {
+                const uint4* p = (const uint4*)&xs[wt + a * 16 + lane % 16][kk];
+                af[a].u[0] = p[0];
+                af[a].u[1] = p[1];
+            }
+#pragma unroll
+            for (int b = 0; b < FB; ++b) {
+                const uint4* p = (const uint4*)&ws[wn + b * 16 + lane % 16][kk];
+                bf[b].u[0] = p[0];
+                bf[b].u[1] = p[1];
+            }
+#pragma unroll
+            for (int a = 0; a < FA; ++a)
+#pragma unroll
+                for (int b = 0; b < FB; ++b)
+                    accg[a][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[a].v, bf[b].v, accg[a][b]);
+        }
+#pragma unroll
+        for (int b = 0; b < FB; ++b) {
+            const float s = gsc[wn + b * 16 + lane % 16];
+#pragma unroll
+            for (int a = 0; a < FA; ++a)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) accf[a][b][i] += accg[a][b][i] * s;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < FA; ++a)
+#pragma unroll
+        for (int b = 0; b < FB; ++b)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tt = wt + a * 16 + 2 * i + lane / 16;
+                const int nn = n0 + wn + b * 16 + lane % 16;
+                if (tt < T && nn < N) out[(size_t)(r0 + tt) * N + nn] = accf[a][b][i];
+            }
+}
+#define MOE_MX4H(NAME, BM)                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256)                                                             \
+        NAME(float* out, const _Float16* xh, const uint8_t* q, const uint8_t* sc, const int* offs,                 \
+             const int2* tiles, const int* ntiles, int N, int K) {                                                \
+        moe_mx4h_impl<BM>(out, xh, q, sc, offs, tiles, ntiles, N, K);                                             \
+    }
+MOE_MX4H(moe_mx4h, 64)
+MOE_MX4H(moe_mx4h_m32, 32)
 MOE_A4(moe_w4a8_glu_m32, 32, 2, true, 8, false, false)
 MOE_A4(moe_w4a8_m32, 32, 2, false, 8, false, false)
 // Same tiles with int4 activations: the int4 WMMA is double rate and the weight nibbles reach it unmodified.
