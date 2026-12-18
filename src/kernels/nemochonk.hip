@@ -109,9 +109,10 @@ extern "C" __global__ void __launch_bounds__(256) nc_rmsnorm(float* out, const f
 
 // ---- MXFP4 routed experts ----
 
+// The e2m1 levels times two (0 1 2 3 4 6 8 12) as nibbles of one constant: a local table compiles to scratch memory,
+// a load per weight.
 __device__ __forceinline__ float e2m1(uint32_t n) {
-    const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-    const float v = mag[n & 7];
+    const float v = (float)((0xC8643210u >> ((n & 7) * 4)) & 15) * 0.5f;
     return (n & 8) ? -v : v;
 }
 
@@ -157,9 +158,11 @@ extern "C" __global__ void __launch_bounds__(256) nc_mxfp4_gemv(float* out, cons
 // ---- Gated DeltaProduct ----
 
 // Causal depthwise convolution (kernel 4) with SiLU over `T` rows of `C` channels; `state` [C, 3] holds the three
-// previous rows of each channel and is advanced. `x` and `y` may be the same buffer only for T == 1.
+// previous rows of each channel and is advanced. `x` and `y` may be the same buffer only for T == 1. `snap` (a verify,
+// may be null): the state after each row, [T, C, 3] at channel offset `soff` of rows `sstride` channels wide.
 extern "C" __global__ void __launch_bounds__(256) nc_conv_silu(float* y, const float* x, float* state, const bf16_t* w,
-                                                               int T, int C, int xstride, int ystride) {
+                                                               int T, int C, int xstride, int ystride, float* snap,
+                                                               int soff, int sstride) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= C) return;
     float p0 = state[c * 3], p1 = state[c * 3 + 1], p2 = state[c * 3 + 2];
@@ -171,6 +174,12 @@ extern "C" __global__ void __launch_bounds__(256) nc_conv_silu(float* y, const f
         p0 = p1;
         p1 = p2;
         p2 = v;
+        if (snap) {
+            float* sp = snap + ((size_t)t * sstride + soff + c) * 3;
+            sp[0] = p0;
+            sp[1] = p1;
+            sp[2] = p2;
+        }
     }
     state[c * 3] = p0;
     state[c * 3 + 1] = p1;
@@ -181,10 +190,11 @@ extern "C" __global__ void __launch_bounds__(256) nc_conv_silu(float* y, const f
 // Per token: the state decays by exp(-exp(A_log) * softplus(decay + dt_bias)), then takes `nh` delta-rule updates
 // S += beta_j * (v_j - S k_j) k_j^T with k_j L2-normalised and beta_j = sigmoid(logit), then is read with the
 // L2-normalised q scaled by Dk^-0.5. `qkv` rows are [q (H*Dk) | k (H*nh*Dk) | v (H*nh*Dv)], already convolved.
+// `snap` (a verify, may be null): the state after each token, [T, H, Dv, Dk].
 extern "C" __global__ void __launch_bounds__(64) nc_gdp(float* out, float* state, const float* qkv, int qkv_stride,
                                                         const float* decay, const float* beta,
                                                         const bf16_t* a_log, const bf16_t* dt_bias, int T, int H,
-                                                        int nh) {
+                                                        int nh, float* snap) {
     constexpr int DK = 128, DV = 64;
     __shared__ float kq[DK];
     __shared__ float red[2];
@@ -236,6 +246,10 @@ extern "C" __global__ void __launch_bounds__(64) nc_gdp(float* out, float* state
         float o = 0.f;
         for (int i = 0; i < DK; ++i) o += S[i] * kq[i];
         out[((size_t)t * H + h) * DV + r] = o * qn;
+        if (snap) {
+            float* sp = snap + (((size_t)t * H + h) * DV + r) * DK;
+            for (int i = 0; i < DK; ++i) sp[i] = S[i];
+        }
     }
     for (int i = 0; i < DK; ++i) st[i] = S[i];
 }
@@ -617,4 +631,20 @@ extern "C" __global__ void __launch_bounds__(32) nc_quant_i8_g(int8_t* q, float*
 extern "C" __global__ void __launch_bounds__(256) nc_to_half(_Float16* y, const float* x, int n) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) y[i] = (_Float16)x[i];
+}
+
+// ---- the MTP head ----
+
+// out[t] = [a[t] | b[t]], rows of n each: the input of the MTP's projection.
+extern "C" __global__ void __launch_bounds__(256) nc_cat2(float* out, const float* a, const float* b, int T, int n) {
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (size_t)T * 2 * n) return;
+    const size_t t = i / (2 * n), c = i % (2 * n);
+    out[i] = c < (size_t)n ? a[t * n + c] : b[t * n + c - n];
+}
+
+// y += a over n values: the MTP layer's single residual stream.
+extern "C" __global__ void __launch_bounds__(256) nc_add(float* y, const float* a, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) y[i] += a[i];
 }

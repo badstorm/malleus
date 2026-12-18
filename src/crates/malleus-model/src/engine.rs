@@ -860,6 +860,7 @@ impl Model {
             ix_gk: vec![],
             ix_pooled: vec![],
             ix_pos: None,
+            nemochonk: None,
         };
         if let Some(ic) = &c.indexer {
             let idx_bufs = || -> Result<[DeviceBuffer; 3]> {
@@ -2412,7 +2413,7 @@ impl Model {
             return crate::hy4::rollback(self, sess, n);
         }
         if self.nemochonk.is_some() {
-            bail!("nemochonk: no speculative verify yet, so nothing to roll back ({n} tokens)");
+            return crate::nemochonk::rollback(self, sess, n);
         }
         if sess.inkling2.is_some() {
             let len = {
@@ -2468,13 +2469,18 @@ impl Model {
     /// Hy4's DFly2 and Inkling-2's MTP head: the drafts of a block come in one call (`block_draft`), not one step at
     /// a time — the head is a block of proposals, and the block is what the verify then checks in one pass.
     pub fn has_block_draft(&self) -> bool {
-        crate::hy4::has_draft(self) || (self.inkling2.is_some() && crate::inkling2::draft_enabled())
+        crate::hy4::has_draft(self)
+            || crate::nemochonk::has_draft(self)
+            || (self.inkling2.is_some() && crate::inkling2::draft_enabled())
     }
 
     /// Up to `n` greedy drafts after `bonus`, the token the last call produced (DFly2, or the MTP block).
     pub fn block_draft(&self, sess: &mut Session, bonus: u32, n: usize) -> Result<Vec<u32>> {
         if let Some(k) = sess.inkling2.as_deref_mut() {
             return crate::inkling2::draft(self, k, bonus, n);
+        }
+        if self.nemochonk.is_some() {
+            return crate::nemochonk::draft(self, sess, bonus, n);
         }
         crate::hy4::draft(self, sess, bonus, n)
     }
@@ -2741,10 +2747,10 @@ impl Model {
     ) -> Result<Vec<f32>> {
         if self.nemochonk.is_some() {
             ensure!(
-                positions.is_none() && inserts.is_empty() && !verify,
+                positions.is_none() && inserts.is_empty(),
                 "nemochonk: text only for now"
             );
-            let logits = crate::nemochonk::forward(self, sess, tokens, n_logits)?;
+            let logits = crate::nemochonk::forward(self, sess, tokens, n_logits, verify)?;
             if argmax_only {
                 let v = &logits[logits.len() - self.cfg.vocab..];
                 let best = (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b });

@@ -1899,6 +1899,7 @@ pub(crate) fn new_session(model: &crate::engine::Model, max_ctx: usize) -> Resul
         ix_gk: Vec::new(),
         ix_pooled: Vec::new(),
         ix_pos: None,
+        nemochonk: None,
     })
 }
 

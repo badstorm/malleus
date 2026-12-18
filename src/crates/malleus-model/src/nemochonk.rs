@@ -206,13 +206,16 @@ enum Mixer {
         dt_bias: DeviceBuffer,
         o_norm: DeviceBuffer,
     },
-    Mqa {
-        wq: Linear,
-        wk: Linear,
-        wv: Linear,
-        wo: Linear,
-        ix: Indexer,
-    },
+    Mqa(Mqa),
+}
+
+/// A sparse MQA mixer: 16 query heads, one K/V head of 256, and its indexer.
+struct Mqa {
+    wq: Linear,
+    wk: Linear,
+    wv: Linear,
+    wo: Linear,
+    ix: Indexer,
 }
 
 /// The sparse attention's indexer: a LayerNorm'd query of `index_heads` x 128, a LayerNorm'd key of 128 cached per
@@ -243,6 +246,11 @@ struct Moe {
     norm: DeviceBuffer,
     shortcut: Conn,
     shortcut_norm: DeviceBuffer,
+    x: Experts,
+}
+
+/// A latent MoE: the router and the latent projections read the shortcut, the shared expert the feed-forward input.
+struct Experts {
     gate: Linear,
     bias: DeviceBuffer,
     down: Linear,
@@ -273,6 +281,63 @@ pub(crate) struct Weights {
     bufs: std::sync::Mutex<Option<Step>>,
     /// The indexer's scores [T, context], grown with the context.
     scores: std::sync::Mutex<Option<DeviceBuffer>>,
+    /// The head's rows, GEMM scratch and logits, for up to `.0` rows of logits.
+    head: std::sync::Mutex<Option<(usize, [DeviceBuffer; 5])>>,
+    mtp: Option<Mtp>,
+}
+
+/// The MTP head (depth 3 by reapplication): `[norm_e(embed(token)) | norm_h(h)]` projected to the hidden size, one
+/// layer of sparse MQA and latent MoE on a single residual stream, the final norm, and the shared head.
+struct Mtp {
+    norm_e: DeviceBuffer,
+    norm_h: DeviceBuffer,
+    linear: Linear,
+    attn_norm: DeviceBuffer,
+    attn: Mqa,
+    ffn_norm: DeviceBuffer,
+    shortcut_norm: DeviceBuffer,
+    x: Experts,
+    norm: DeviceBuffer,
+}
+
+/// The rows of a verify the speculative state keeps: a verify is at most this wide.
+const SPEC_ROWS: usize = crate::weights::GEMV_MAX_T;
+
+/// A session's speculative state. The MTP runs one row behind the target: a row's hidden state goes through the
+/// head with the token that follows it, so the last row of a call waits for the next call (or for the draft's
+/// `bonus`). A verify's rows wait for the rollback, which says how many of them stay.
+pub(crate) struct Spec {
+    /// The MTP layer's K, V and indexer key per position.
+    kv: (DeviceBuffer, DeviceBuffer),
+    ikb: DeviceBuffer,
+    /// Positions of the MTP cache that hold committed rows.
+    len: usize,
+    /// Rows waiting for the head: their hidden states, and the tokens that follow all but the last.
+    h: DeviceBuffer,
+    pend: usize,
+    pend_next: Vec<u32>,
+    /// The last MTP output, the hidden state the next chained draft reads.
+    out: DeviceBuffer,
+    /// A verify in flight: its width and tokens, and per GDP layer the states after each of its rows.
+    verify: Option<Vec<u32>>,
+    gdp_snap: Vec<DeviceBuffer>,
+    conv_snap: Vec<DeviceBuffer>,
+    /// A call's hidden rows while the head runs on the buffers they came from, and the pending rows' next tokens.
+    hold: DeviceBuffer,
+    tok: DeviceBuffer,
+}
+
+/// Whether drafting uses the MTP head: the file carries it and `MALLEUS_NC_MTP=1` (opt-in until it is measured).
+pub(crate) fn has_draft(model: &Model) -> bool {
+    model.nemochonk.as_ref().is_some_and(|w| w.mtp.is_some()) && std::env::var("MALLEUS_NC_MTP").is_ok_and(|v| v == "1")
+}
+
+/// Chained drafts per block: the head was trained to depth 3 (`MALLEUS_NC_MTP_DEPTH`).
+fn mtp_depth() -> usize {
+    std::env::var("MALLEUS_NC_MTP_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
 }
 
 fn conn(src: &dyn TensorSource, up: &mut Uploader, prefix: &str, writes: bool) -> Result<Conn> {
@@ -311,6 +376,56 @@ fn f32_vec(src: &dyn TensorSource, name: &str, n: usize) -> Result<Vec<f32>> {
     })
 }
 
+fn load_mqa(src: &dyn TensorSource, up: &mut Uploader, a: &str, g: &Geometry) -> Result<Mqa> {
+    let (hd, nq, d, ih, idim) = (g.hidden, g.mqa_heads, g.mqa_dim, g.index_heads, g.index_dim);
+    let ix = format!("{a}.indexer");
+    let pair = |up: &mut Uploader, n: &str, len: usize| -> Result<(DeviceBuffer, DeviceBuffer)> {
+        Ok((
+            up.tensor(src, &format!("{ix}.{n}.weight"), &[len])?,
+            up.tensor(src, &format!("{ix}.{n}.bias"), &[len])?,
+        ))
+    };
+    Ok(Mqa {
+        wq: up.linear(src, &format!("{a}.wq"), nq * d, hd)?,
+        wk: up.linear(src, &format!("{a}.wk"), d, hd)?,
+        wv: up.linear(src, &format!("{a}.wv"), d, hd)?,
+        wo: up.linear(src, &format!("{a}.wo"), hd, nq * d)?,
+        ix: Indexer {
+            q_norm: pair(up, "q_input_norm", hd)?,
+            wq: up.linear(src, &format!("{ix}.wq_b"), ih * idim, hd)?,
+            wk: up.linear(src, &format!("{ix}.wk"), idim, hd)?,
+            k_norm: pair(up, "k_norm", idim)?,
+            weights: up.tensor(src, &format!("{ix}.weights_proj.weight"), &[ih, hd])?,
+        },
+    })
+}
+
+fn load_experts(src: &dyn TensorSource, up: &mut Uploader, p: &str, g: &Geometry) -> Result<Experts> {
+    let (hd, e, l, eh) = (g.hidden, g.experts, g.latent, g.expert_hidden);
+    let ex = |name: &str, rows: usize, k: usize, up: &mut Uploader| -> Result<(DeviceBuffer, DeviceBuffer)> {
+        Ok((
+            up.typed(src, &format!("{p}.experts.{name}"), DType::F4E2M1, &[e, rows, k / 2])?,
+            up.typed(
+                src,
+                &format!("{p}.experts.{name}.scales"),
+                DType::F8E8M0,
+                &[e, rows, k / 32],
+            )?,
+        ))
+    };
+    Ok(Experts {
+        gate: up.linear(src, &format!("{p}.gate"), e, hd)?,
+        bias: DeviceBuffer::from_slice(&f32_vec(src, &format!("{p}.router_biases"), e)?)?,
+        down: up.linear(src, &format!("{p}.routed_expert_down_proj"), l, hd)?,
+        up: up.linear(src, &format!("{p}.routed_expert_up_proj"), hd, l)?,
+        latent_norm: up.tensor(src, &format!("{p}.routed_expert_norm.weight"), &[l])?,
+        shared_w1: up.linear(src, &format!("{p}.shared_experts.w1"), eh, hd)?,
+        shared_w2: up.linear(src, &format!("{p}.shared_experts.w2"), hd, eh)?,
+        w1: ex("w1", eh, l, up)?,
+        w2: ex("w2", l, eh, up)?,
+    })
+}
+
 impl Weights {
     pub(crate) fn load(
         src: &dyn TensorSource,
@@ -343,30 +458,7 @@ impl Weights {
                     o_norm: up.tensor(src, &format!("{a}.o_norm.weight"), &[h * dv])?,
                 }
             } else {
-                let (nq, d) = (g.mqa_heads, g.mqa_dim);
-                Mixer::Mqa {
-                    wq: up.linear(src, &format!("{a}.wq"), nq * d, hd)?,
-                    wk: up.linear(src, &format!("{a}.wk"), d, hd)?,
-                    wv: up.linear(src, &format!("{a}.wv"), d, hd)?,
-                    wo: up.linear(src, &format!("{a}.wo"), hd, nq * d)?,
-                    ix: {
-                        let (ih, idim) = (g.index_heads, g.index_dim);
-                        let ix = format!("{a}.indexer");
-                        let pair = |up: &mut Uploader, n: &str, len: usize| -> Result<(DeviceBuffer, DeviceBuffer)> {
-                            Ok((
-                                up.tensor(src, &format!("{ix}.{n}.weight"), &[len])?,
-                                up.tensor(src, &format!("{ix}.{n}.bias"), &[len])?,
-                            ))
-                        };
-                        Indexer {
-                            q_norm: pair(up, "q_input_norm", hd)?,
-                            wq: up.linear(src, &format!("{ix}.wq_b"), ih * idim, hd)?,
-                            wk: up.linear(src, &format!("{ix}.wk"), idim, hd)?,
-                            k_norm: pair(up, "k_norm", idim)?,
-                            weights: up.tensor(src, &format!("{ix}.weights_proj.weight"), &[ih, hd])?,
-                        }
-                    },
-                }
+                Mixer::Mqa(load_mqa(src, up, &a, &g)?)
             };
             let ffn = match spec.ffn {
                 FfnKind::None => Ffn::None,
@@ -379,39 +471,13 @@ impl Weights {
                         w2: up.linear(src, &format!("{f}.ffn.ffn.w2"), hd, g.dense_hidden)?,
                     }
                 }
-                FfnKind::Moe => {
-                    let (e, l, eh) = (g.experts, g.latent, g.expert_hidden);
-                    let ex = |name: &str,
-                              rows: usize,
-                              k: usize,
-                              up: &mut Uploader|
-                     -> Result<(DeviceBuffer, DeviceBuffer)> {
-                        Ok((
-                            up.typed(src, &format!("{p}.experts.{name}"), DType::F4E2M1, &[e, rows, k / 2])?,
-                            up.typed(
-                                src,
-                                &format!("{p}.experts.{name}.scales"),
-                                DType::F8E8M0,
-                                &[e, rows, k / 32],
-                            )?,
-                        ))
-                    };
-                    Ffn::Moe(Box::new(Moe {
-                        conn: conn(src, up, &format!("{p}.ffn_connection"), true)?,
-                        norm: up.tensor(src, &format!("{p}.ffn_norm.weight"), &[hd])?,
-                        shortcut: conn(src, up, &format!("{p}.shortcut_moe_reader"), false)?,
-                        shortcut_norm: up.tensor(src, &format!("{p}.shortcut_moe_pre_norm.weight"), &[hd])?,
-                        gate: up.linear(src, &format!("{p}.gate"), e, hd)?,
-                        bias: DeviceBuffer::from_slice(&f32_vec(src, &format!("{p}.router_biases"), e)?)?,
-                        down: up.linear(src, &format!("{p}.routed_expert_down_proj"), l, hd)?,
-                        up: up.linear(src, &format!("{p}.routed_expert_up_proj"), hd, l)?,
-                        latent_norm: up.tensor(src, &format!("{p}.routed_expert_norm.weight"), &[l])?,
-                        shared_w1: up.linear(src, &format!("{p}.shared_experts.w1"), eh, hd)?,
-                        shared_w2: up.linear(src, &format!("{p}.shared_experts.w2"), hd, eh)?,
-                        w1: ex("w1", eh, l, up)?,
-                        w2: ex("w2", l, eh, up)?,
-                    }))
-                }
+                FfnKind::Moe => Ffn::Moe(Box::new(Moe {
+                    conn: conn(src, up, &format!("{p}.ffn_connection"), true)?,
+                    norm: up.tensor(src, &format!("{p}.ffn_norm.weight"), &[hd])?,
+                    shortcut: conn(src, up, &format!("{p}.shortcut_moe_reader"), false)?,
+                    shortcut_norm: up.tensor(src, &format!("{p}.shortcut_moe_pre_norm.weight"), &[hd])?,
+                    x: load_experts(src, up, &p, &g)?,
+                })),
             };
             blocks.push(Block {
                 spec: *spec,
@@ -422,13 +488,31 @@ impl Weights {
             });
             progress(bi + 1, g.blocks.len());
         }
+        let mtp = if src.info("mtp_linear.weight").is_some() {
+            let p = "mtp_layers.0";
+            Some(Mtp {
+                norm_e: up.tensor(src, "mtp_norm_e.weight", &[hd])?,
+                norm_h: up.tensor(src, "mtp_norm_h.weight", &[hd])?,
+                linear: up.linear(src, "mtp_linear", hd, 2 * hd)?,
+                attn_norm: up.tensor(src, &format!("{p}.attention_norm.weight"), &[hd])?,
+                attn: load_mqa(src, up, &format!("{p}.attention"), &g)?,
+                ffn_norm: up.tensor(src, &format!("{p}.ffn_norm.weight"), &[hd])?,
+                shortcut_norm: up.tensor(src, &format!("{p}.shortcut_moe_pre_norm.weight"), &[hd])?,
+                x: load_experts(src, up, p, &g)?,
+                norm: up.tensor(src, "mtp_norm.weight", &[hd])?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
+            mtp,
             readout: up.tensor(src, "wide_residual_readout.read_logit", &[3])?,
             norm: up.tensor(src, "norm.weight", &[hd])?,
             g,
             blocks,
             bufs: std::sync::Mutex::new(None),
             scores: std::sync::Mutex::new(None),
+            head: std::sync::Mutex::new(None),
         })
     }
 }
@@ -483,7 +567,28 @@ pub(crate) fn new_session(model: &Model, max_ctx: usize) -> Result<Session> {
         ix_gk: Vec::new(),
         ix_pooled: Vec::new(),
         ix_pos: None,
+        nemochonk: None,
     };
+    if has_draft(model) {
+        let gdp = w.blocks.iter().filter(|b| b.spec.gdp).count();
+        let state = g.gdp_heads * g.gdp_dv * g.gdp_dk;
+        s.nemochonk = Some(Box::new(Spec {
+            kv: (f32s(max_ctx * g.mqa_dim)?, f32s(max_ctx * g.mqa_dim)?),
+            ikb: f32s(max_ctx * g.index_dim)?,
+            len: 0,
+            h: f32s(SPEC_ROWS * g.hidden)?,
+            pend: 0,
+            pend_next: Vec::new(),
+            out: f32s(g.hidden)?,
+            verify: None,
+            gdp_snap: (0..gdp).map(|_| f32s(SPEC_ROWS * state)).collect::<Result<_, _>>()?,
+            conv_snap: (0..gdp)
+                .map(|_| f32s(SPEC_ROWS * g.qkv_width() * 3))
+                .collect::<Result<_, _>>()?,
+            hold: f32s(g.hidden)?,
+            tok: DeviceBuffer::alloc((SPEC_ROWS + 1) * 4)?,
+        }));
+    }
     for b in &w.blocks {
         if b.spec.gdp {
             s.conv.push(DeviceBuffer::zeroed(g.qkv_width() * 3 * 4)?);
@@ -502,8 +607,9 @@ pub(crate) fn session_bytes(cfg: &Config, ctx: usize) -> u64 {
     let gdp = cfg.kind.len() as u64 - mqa;
     let per_gdp = (cfg.lin_nk * cfg.lin_dk * 4 + cfg.lin_nv * cfg.lin_dv * 3) as u64 * 3 * 4
         + (cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4) as u64;
-    // K and V, and the indexer's key of 128
-    mqa * (2 * cfg.head_dim + 128) as u64 * ctx as u64 * 4 + gdp * per_gdp
+    // K and V, and the indexer's key of 128; the MTP layer's cache is one more, and its verify snapshots are fixed
+    let spec = (SPEC_ROWS as u64) * gdp * ((cfg.lin_nv * cfg.lin_dv * cfg.lin_dk) as u64 * 4 + per_gdp);
+    (mqa + 1) * (2 * cfg.head_dim + 128) as u64 * ctx as u64 * 4 + gdp * per_gdp + spec
 }
 
 /// The buffers of a forward of up to `cap` rows.
@@ -597,7 +703,15 @@ fn ptr(b: &DeviceBuffer, byte_off: usize) -> Arg {
     Arg::Ptr(b.addr() + byte_off as u64)
 }
 
-pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logits: usize) -> Result<Vec<f32>> {
+/// One call over `tokens`; `verify`: the drafts of a speculative step, whose GDP states are kept per row so that
+/// `rollback` can drop the rejected ones.
+pub(crate) fn forward(
+    model: &Model,
+    sess: &mut Session,
+    tokens: &[u32],
+    n_logits: usize,
+    verify: bool,
+) -> Result<Vec<f32>> {
     let w = model.nemochonk.as_ref().context("no nemochonk weights")?;
     let g = &w.g;
     let t = tokens.len();
@@ -612,11 +726,11 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
     let k = &model.k;
     let hd = g.hidden;
     let pos0 = sess.len;
-    let mut bufs = w.bufs.lock().unwrap_or_else(|e| e.into_inner());
-    if bufs.as_ref().is_none_or(|b| b.cap < t) {
-        *bufs = None;
-        *bufs = Some(Step::new(g, t)?);
-    }
+    ensure!(
+        !verify || (sess.nemochonk.is_some() && t <= SPEC_ROWS),
+        "nemochonk: a verify of {t} rows without the MTP state"
+    );
+    let mut bufs = step_bufs(w, t)?;
     let sp = bufs.as_mut().context("nemochonk buffers")?;
     let ids: Vec<i32> = tokens.iter().map(|&v| v as i32).collect();
     sp.tok.upload(&ids)?;
@@ -703,6 +817,9 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                 let qw = g.qkv_width();
                 let widths = [h * dk, h * nh * dk, h * nh * dv];
                 let conv_state = &sess.conv[gi];
+                let snaps = sess.nemochonk.as_deref().filter(|_| verify);
+                let csnap = snaps.map_or(Arg::Ptr(0), |sp| (&sp.conv_snap[gi]).into());
+                let gsnap = snaps.map_or(Arg::Ptr(0), |sp| (&sp.gdp_snap[gi]).into());
                 // q, k and v one after the other into `b`, convolved into one row of `qw` in `a`.
                 let mut off = 0;
                 for (lin, (cw, wd)) in [wq, wk, wv].into_iter().zip(conv.iter().zip(widths)) {
@@ -720,6 +837,9 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                             t.into(),
                             wd.into(),
                             wd.into(),
+                            qw.into(),
+                            csnap,
+                            off.into(),
                             qw.into(),
                         ],
                     )?;
@@ -745,6 +865,7 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                         t.into(),
                         h.into(),
                         nh.into(),
+                        gsnap,
                     ],
                 )?;
                 k.get("nc_gated_norm").launch(
@@ -766,120 +887,9 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                 gemm(&sp.u, &sp.a, wo)?;
                 gi += 1;
             }
-            Mixer::Mqa { wq, wk, wv, wo, ix } => {
-                let (nq, d) = (g.mqa_heads, g.mqa_dim);
+            Mixer::Mqa(a) => {
                 let (kc, vc) = &sess.kv[mi];
-                let ikc = &sess.idx_kb[mi];
-                // The indexer: its keys are cached from the first position; its selection is needed only once a query
-                // sees more than `topk` keys.
-                let (ih, idim) = (g.index_heads, g.index_dim);
-                gemm(&sp.e, &sp.x, &ix.wk)?;
-                k.get("nc_ix_key").launch(
-                    (t as u32, 1, 1),
-                    (idim as u32, 1, 1),
-                    0,
-                    st,
-                    &[
-                        ikc.into(),
-                        (&sp.e).into(),
-                        (&ix.k_norm.0).into(),
-                        (&ix.k_norm.1).into(),
-                        pos0.into(),
-                        g.index_eps.into(),
-                    ],
-                )?;
-                let sel = if pos0 + t > g.index_topk {
-                    let n = pos0 + t;
-                    let mut sg = w.scores.lock().unwrap_or_else(|e| e.into_inner());
-                    if sg.as_ref().is_none_or(|b| b.len() < t * n * 4) {
-                        // an earlier layer of this forward may still be reading the old one
-                        st.synchronize()?;
-                        *sg = None;
-                        // room for more of the context at this width, so a long prompt grows it a few times only
-                        *sg = Some(f32s(t * (n + 8 * t).min(sess.max_ctx))?);
-                    }
-                    let scores = sg.as_ref().context("indexer scores")?;
-                    let (sel, wts) = (&sp.ix_sel, &sp.ix_wts);
-                    k.get("nc_ix_prep").launch(
-                        (t as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        st,
-                        &[
-                            (&sp.f).into(),
-                            wts.into(),
-                            (&sp.x).into(),
-                            (&ix.q_norm.0).into(),
-                            (&ix.q_norm.1).into(),
-                            (&ix.weights).into(),
-                            hd.into(),
-                            ih.into(),
-                            ((idim as f32).powf(-0.5) * (ih as f32).powf(-0.5)).into(),
-                            g.index_eps.into(),
-                        ],
-                    )?;
-                    gemm(&sp.e, &sp.f, &ix.wq)?;
-                    k.get("nc_ix_score").launch(
-                        (t as u32, n.div_ceil(64) as u32, 1),
-                        (256, 1, 1),
-                        0,
-                        st,
-                        &[
-                            scores.into(),
-                            (&sp.e).into(),
-                            wts.into(),
-                            ikc.into(),
-                            ih.into(),
-                            pos0.into(),
-                            n.into(),
-                        ],
-                    )?;
-                    k.get("nc_ix_topk").launch(
-                        (t as u32, 1, 1),
-                        (1024, 1, 1),
-                        0,
-                        st,
-                        &[sel.into(), scores.into(), pos0.into(), n.into(), g.index_topk.into()],
-                    )?;
-                    Some(sel)
-                } else {
-                    None
-                };
-                gemm(&sp.a, &sp.x, wq)?;
-                gemm(&sp.b, &sp.x, wk)?;
-                gemm(&sp.c, &sp.x, wv)?;
-                model.ew(
-                    st,
-                    "nc_kv_append",
-                    t * d,
-                    &[
-                        kc.into(),
-                        vc.into(),
-                        (&sp.b).into(),
-                        (&sp.c).into(),
-                        t.into(),
-                        d.into(),
-                        pos0.into(),
-                    ],
-                )?;
-                k.get("nc_mqa").launch(
-                    (t as u32, nq as u32, 1),
-                    (256, 1, 1),
-                    0,
-                    st,
-                    &[
-                        (&sp.d).into(),
-                        (&sp.a).into(),
-                        kc.into(),
-                        vc.into(),
-                        nq.into(),
-                        pos0.into(),
-                        (d as f32).powf(-0.5).into(),
-                        sel.map_or(Arg::Ptr(0), |s| s.into()),
-                        (if sel.is_some() { g.index_topk } else { 0 }).into(),
-                    ],
-                )?;
-                gemm(&sp.u, &sp.d, wo)?;
+                mqa(model, w, sp, a, (kc, vc, &sess.idx_kb[mi]), t, pos0, sess.max_ctx)?;
                 mi += 1;
             }
         }
@@ -895,10 +905,7 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
             }
             Ffn::Moe(m) => {
                 read(&sp.f, &m.conn, &m.norm)?;
-                gemm(&sp.a, &sp.f, &m.shared_w1)?;
-                relu2(&sp.a, t * g.expert_hidden)?;
-                gemm(&sp.u, &sp.a, &m.shared_w2)?;
-                routed(model, sp, g, m, t)?;
+                moe(model, sp, g, &m.x, t)?;
                 write(&m.conn, &sp.u, Some(&sp.u2))?;
             }
         }
@@ -924,29 +931,435 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
             g.eps.into(),
         ],
     )?;
-    let mut rows = f32s(n_logits * hd)?;
+    let mut head = w.head.lock().unwrap_or_else(|e| e.into_inner());
+    if head.as_ref().is_none_or(|(n, _)| *n < n_logits) {
+        *head = None;
+        *head = Some((
+            n_logits,
+            [
+                f32s(n_logits * hd)?,
+                f32s(n_logits * g.vocab)?,
+                f32s(n_logits * hd)?,
+                DeviceBuffer::alloc(n_logits * hd * 2)?,
+                f32s(n_logits * hd / 128)?,
+            ],
+        ));
+    }
+    let [rows, logits, xr, xh, xsc] = &mut head.as_mut().context("nemochonk head")?.1;
     rows.copy_from(0, &sp.x, (t - n_logits) * hd * 4, n_logits * hd * 4, st)?;
-    let logits = f32s(n_logits * g.vocab)?;
-    let (xr, xh, xsc) = (
-        f32s(n_logits * hd)?,
-        DeviceBuffer::alloc(n_logits * hd * 2)?,
-        f32s(n_logits * hd / 128)?,
-    );
-    model.gemm(
-        st,
-        &xr,
-        &xh,
-        &xsc,
-        &logits,
-        Act::X(&rows),
-        &model.lm_head,
-        n_logits,
-        false,
-    )?;
+    model.gemm(st, xr, xh, xsc, logits, Act::X(rows), &model.lm_head, n_logits, false)?;
+    if let Some(spec) = sess.nemochonk.as_deref_mut() {
+        let mtp = w.mtp.as_ref().context("nemochonk: MTP state without the head")?;
+        if verify {
+            // the rows wait for the rollback, which says how many of them are kept
+            spec.h.copy_from(0, &sp.x, 0, t * hd * 4, st)?;
+            spec.verify = Some(tokens.to_vec());
+            spec.pend = 0;
+            spec.pend_next.clear();
+        } else {
+            flush(model, w, mtp, spec, sp, tokens, sess.max_ctx)?;
+        }
+    }
     st.synchronize()?;
     sess.len += t;
     sess.next_pos += t as i64;
     Ok(logits.download(n_logits * g.vocab)?)
+}
+
+fn gemm(model: &Model, sp: &Step, out: &DeviceBuffer, x: &DeviceBuffer, l: &Linear, t: usize) -> Result<()> {
+    model.gemm(&model.stream, &sp.xr, &sp.xh, &sp.xsc, out, Act::X(x), l, t, false)
+}
+
+/// A sparse MQA mixer over `t` rows at positions `pos0..`: reads `sp.x`, writes `sp.u`, appends to `cache` (K, V and
+/// the indexer key).
+#[allow(clippy::too_many_arguments)]
+fn mqa(
+    model: &Model,
+    w: &Weights,
+    sp: &Step,
+    a: &Mqa,
+    cache: (&DeviceBuffer, &DeviceBuffer, &DeviceBuffer),
+    t: usize,
+    pos0: usize,
+    max_ctx: usize,
+) -> Result<()> {
+    let (g, st, k) = (&w.g, &model.stream, &model.k);
+    let (hd, nq, d) = (g.hidden, g.mqa_heads, g.mqa_dim);
+    let (kc, vc, ikc) = cache;
+    // The indexer: its keys are cached from the first position; its selection is needed only once a query
+    // sees more than `topk` keys.
+    let (ih, idim) = (g.index_heads, g.index_dim);
+    gemm(model, sp, &sp.e, &sp.x, &a.ix.wk, t)?;
+    k.get("nc_ix_key").launch(
+        (t as u32, 1, 1),
+        (idim as u32, 1, 1),
+        0,
+        st,
+        &[
+            ikc.into(),
+            (&sp.e).into(),
+            (&a.ix.k_norm.0).into(),
+            (&a.ix.k_norm.1).into(),
+            pos0.into(),
+            g.index_eps.into(),
+        ],
+    )?;
+    let sel = if pos0 + t > g.index_topk {
+        let n = pos0 + t;
+        let mut sg = w.scores.lock().unwrap_or_else(|e| e.into_inner());
+        if sg.as_ref().is_none_or(|b| b.len() < t * n * 4) {
+            // an earlier layer of this forward may still be reading the old one
+            st.synchronize()?;
+            *sg = None;
+            // room for more of the context at this width, so a long prompt grows it a few times only
+            *sg = Some(f32s(t * (n + 8 * t).min(max_ctx))?);
+        }
+        let scores = sg.as_ref().context("indexer scores")?;
+        let (sel, wts) = (&sp.ix_sel, &sp.ix_wts);
+        k.get("nc_ix_prep").launch(
+            (t as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            st,
+            &[
+                (&sp.f).into(),
+                wts.into(),
+                (&sp.x).into(),
+                (&a.ix.q_norm.0).into(),
+                (&a.ix.q_norm.1).into(),
+                (&a.ix.weights).into(),
+                hd.into(),
+                ih.into(),
+                ((idim as f32).powf(-0.5) * (ih as f32).powf(-0.5)).into(),
+                g.index_eps.into(),
+            ],
+        )?;
+        gemm(model, sp, &sp.e, &sp.f, &a.ix.wq, t)?;
+        k.get("nc_ix_score").launch(
+            (t as u32, n.div_ceil(64) as u32, 1),
+            (256, 1, 1),
+            0,
+            st,
+            &[
+                scores.into(),
+                (&sp.e).into(),
+                wts.into(),
+                ikc.into(),
+                ih.into(),
+                pos0.into(),
+                n.into(),
+            ],
+        )?;
+        k.get("nc_ix_topk").launch(
+            (t as u32, 1, 1),
+            (1024, 1, 1),
+            0,
+            st,
+            &[sel.into(), scores.into(), pos0.into(), n.into(), g.index_topk.into()],
+        )?;
+        Some(sel)
+    } else {
+        None
+    };
+    gemm(model, sp, &sp.a, &sp.x, &a.wq, t)?;
+    gemm(model, sp, &sp.b, &sp.x, &a.wk, t)?;
+    gemm(model, sp, &sp.c, &sp.x, &a.wv, t)?;
+    model.ew(
+        st,
+        "nc_kv_append",
+        t * d,
+        &[
+            kc.into(),
+            vc.into(),
+            (&sp.b).into(),
+            (&sp.c).into(),
+            t.into(),
+            d.into(),
+            pos0.into(),
+        ],
+    )?;
+    k.get("nc_mqa").launch(
+        (t as u32, nq as u32, 1),
+        (256, 1, 1),
+        0,
+        st,
+        &[
+            (&sp.d).into(),
+            (&sp.a).into(),
+            kc.into(),
+            vc.into(),
+            nq.into(),
+            pos0.into(),
+            (d as f32).powf(-0.5).into(),
+            sel.map_or(Arg::Ptr(0), |s| s.into()),
+            (if sel.is_some() { g.index_topk } else { 0 }).into(),
+        ],
+    )?;
+    gemm(model, sp, &sp.u, &sp.d, &a.wo, t)?;
+    Ok(())
+}
+
+/// A latent MoE over `t` rows: the shared expert reads `sp.f` into `sp.u`, the routed experts the shortcut `sp.sc`
+/// into `sp.u2`.
+fn moe(model: &Model, sp: &Step, g: &Geometry, x: &Experts, t: usize) -> Result<()> {
+    gemm(model, sp, &sp.a, &sp.f, &x.shared_w1, t)?;
+    model.ew(
+        &model.stream,
+        "nc_relu2",
+        t * g.expert_hidden,
+        &[(&sp.a).into(), g.clamp.into(), (t * g.expert_hidden).into()],
+    )?;
+    gemm(model, sp, &sp.u, &sp.a, &x.shared_w2, t)?;
+    routed(model, sp, g, x, t)
+}
+
+/// The forward buffers, grown to `t` rows when a call needs more.
+fn step_bufs(w: &Weights, t: usize) -> Result<std::sync::MutexGuard<'_, Option<Step>>> {
+    let mut bufs = w.bufs.lock().unwrap_or_else(|e| e.into_inner());
+    if bufs.as_ref().is_none_or(|b| b.cap < t) {
+        *bufs = None;
+        *bufs = Some(Step::new(&w.g, t)?);
+    }
+    Ok(bufs)
+}
+
+/// The MTP rows a call makes ready: the row pending from before with this call's first token, then this call's rows
+/// but the last with the tokens that follow them; the last row waits. `sp.x` holds this call's hidden rows.
+fn flush(
+    model: &Model,
+    w: &Weights,
+    mtp: &Mtp,
+    spec: &mut Spec,
+    sp: &Step,
+    tokens: &[u32],
+    max_ctx: usize,
+) -> Result<()> {
+    let (st, hd, t) = (&model.stream, w.g.hidden, tokens.len());
+    if spec.hold.len() < t * hd * 4 {
+        spec.hold = f32s(t * hd)?;
+    }
+    spec.hold.copy_from(0, &sp.x, 0, t * hd * 4, st)?;
+    if spec.pend > 0 {
+        let mut ids: Vec<i32> = spec.pend_next.iter().map(|&v| v as i32).collect();
+        ids.push(tokens[0] as i32);
+        spec.tok.upload(&ids)?;
+        let k = spec.pend;
+        mtp_rows(
+            model,
+            w,
+            mtp,
+            spec,
+            sp,
+            &spec.h,
+            (&spec.tok).into(),
+            k,
+            spec.len,
+            max_ctx,
+            false,
+        )?;
+        spec.len += k;
+    }
+    if t > 1 {
+        mtp_rows(
+            model,
+            w,
+            mtp,
+            spec,
+            sp,
+            &spec.hold,
+            ptr(&sp.tok, 4),
+            t - 1,
+            spec.len,
+            max_ctx,
+            false,
+        )?;
+        spec.len += t - 1;
+    }
+    spec.h.copy_from(0, &spec.hold, (t - 1) * hd * 4, hd * 4, st)?;
+    spec.pend = 1;
+    spec.pend_next.clear();
+    Ok(())
+}
+
+/// The MTP head over `k` rows of hidden states `h` paired with the tokens at `ids`, at positions `pos0..` of its
+/// cache. The last row's output goes to `spec.out`; with `logits`, also its greedy token.
+#[allow(clippy::too_many_arguments)]
+fn mtp_rows(
+    model: &Model,
+    w: &Weights,
+    m: &Mtp,
+    spec: &Spec,
+    sp: &Step,
+    h: &DeviceBuffer,
+    ids: Arg,
+    k: usize,
+    pos0: usize,
+    max_ctx: usize,
+    logits: bool,
+) -> Result<Option<u32>> {
+    let (g, st, kk) = (&w.g, &model.stream, &model.k);
+    let hd = g.hidden;
+    ensure!(pos0 + k <= max_ctx, "nemochonk MTP: context full");
+    let norm = |out: Arg, x: Arg, wt: &DeviceBuffer, rows: usize| -> Result<()> {
+        kk.get("nc_rmsnorm").launch(
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            st,
+            &[out, x, wt.into(), hd.into(), g.eps.into()],
+        )?;
+        Ok(())
+    };
+    let add = |y: &DeviceBuffer, a: &DeviceBuffer| -> Result<()> {
+        model.ew(st, "nc_add", k * hd, &[y.into(), a.into(), (k * hd).into()])
+    };
+    // h is read first: it may be one of the buffers below
+    norm((&sp.c).into(), h.into(), &m.norm_h, k)?;
+    kk.get("embed_bf16").launch(
+        (k as u32, 1, 1),
+        (256, 1, 1),
+        0,
+        st,
+        &[(&sp.f).into(), (&model.embed).into(), ids, hd.into()],
+    )?;
+    norm((&sp.b).into(), (&sp.f).into(), &m.norm_e, k)?;
+    model.ew(
+        st,
+        "nc_cat2",
+        k * 2 * hd,
+        &[(&sp.d).into(), (&sp.b).into(), (&sp.c).into(), k.into(), hd.into()],
+    )?;
+    // one residual stream in `sp.s`: x, + attention, + feed-forward
+    gemm(model, sp, &sp.s, &sp.d, &m.linear, k)?;
+    norm((&sp.x).into(), (&sp.s).into(), &m.attn_norm, k)?;
+    norm((&sp.sc).into(), (&sp.s).into(), &m.shortcut_norm, k)?;
+    mqa(
+        model,
+        w,
+        sp,
+        &m.attn,
+        (&spec.kv.0, &spec.kv.1, &spec.ikb),
+        k,
+        pos0,
+        max_ctx,
+    )?;
+    add(&sp.s, &sp.u)?;
+    norm((&sp.f).into(), (&sp.s).into(), &m.ffn_norm, k)?;
+    moe(model, sp, g, &m.x, k)?;
+    add(&sp.s, &sp.u)?;
+    add(&sp.s, &sp.u2)?;
+    norm((&spec.out).into(), ptr(&sp.s, (k - 1) * hd * 4), &m.norm, 1)?;
+    if !logits {
+        return Ok(None);
+    }
+    let mut head = w.head.lock().unwrap_or_else(|e| e.into_inner());
+    if head.as_ref().is_none_or(|(n, _)| *n < 1) {
+        *head = None;
+        *head = Some((
+            1,
+            [
+                f32s(hd)?,
+                f32s(g.vocab)?,
+                f32s(hd)?,
+                DeviceBuffer::alloc(hd * 2)?,
+                f32s(hd / 128)?,
+            ],
+        ));
+    }
+    let [_, lg, xr, xh, xsc] = &head.as_ref().context("nemochonk head")?.1;
+    model.gemm(st, xr, xh, xsc, lg, Act::X(&spec.out), &model.lm_head, 1, false)?;
+    st.synchronize()?;
+    let row: Vec<f32> = lg.download(g.vocab)?;
+    let best = row
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(0, |(i, _)| i);
+    Ok(Some(best as u32))
+}
+
+/// Up to `n` greedy drafts after `bonus`, the token the target just produced: the pending rows go through the head
+/// with their next tokens (the last with `bonus`), then the head is reapplied to its own output.
+pub(crate) fn draft(model: &Model, sess: &mut Session, bonus: u32, n: usize) -> Result<Vec<u32>> {
+    let w = model.nemochonk.as_ref().context("no nemochonk weights")?;
+    let mtp = w.mtp.as_ref().context("nemochonk: no MTP head")?;
+    let max_ctx = sess.max_ctx;
+    let spec = sess.nemochonk.as_deref_mut().context("nemochonk: no MTP state")?;
+    let n = n.min(mtp_depth()).min(SPEC_ROWS - 1);
+    if n == 0 || spec.pend == 0 {
+        return Ok(Vec::new());
+    }
+    let mut bufs = step_bufs(w, SPEC_ROWS + 1)?;
+    let sp = bufs.as_mut().context("nemochonk buffers")?;
+    let mut ids: Vec<i32> = spec.pend_next.iter().map(|&v| v as i32).collect();
+    ids.push(bonus as i32);
+    sp.tok.upload(&ids)?;
+    let k = spec.pend;
+    let sp_ref = &*sp;
+    let d = mtp_rows(
+        model,
+        w,
+        mtp,
+        spec,
+        sp_ref,
+        &spec.h,
+        (&sp_ref.tok).into(),
+        k,
+        spec.len,
+        max_ctx,
+        true,
+    )?;
+    spec.len += k;
+    spec.pend = 0;
+    spec.pend_next.clear();
+    let mut out = vec![d.context("MTP draft")?];
+    // the chained rows write the cache past its committed length: the next rows overwrite them
+    while out.len() < n {
+        sp.tok.upload(&[*out.last().unwrap_or(&bonus) as i32])?;
+        let sp_ref = &*sp;
+        let pos = spec.len + out.len() - 1;
+        let d = mtp_rows(
+            model,
+            w,
+            mtp,
+            spec,
+            sp_ref,
+            &spec.out,
+            (&sp_ref.tok).into(),
+            1,
+            pos,
+            max_ctx,
+            true,
+        )?;
+        out.push(d.context("MTP draft")?);
+    }
+    Ok(out)
+}
+
+/// Drops the last `n` rows of the preceding verify: the GDP states go back to those after the last kept row, the
+/// caches are positional, and the kept rows wait for the head with the tokens that follow them.
+pub(crate) fn rollback(model: &Model, sess: &mut Session, n: usize) -> Result<()> {
+    let w = model.nemochonk.as_ref().context("no nemochonk weights")?;
+    let g = &w.g;
+    let spec = sess.nemochonk.as_deref_mut().context("nemochonk: no MTP state")?;
+    let toks = spec.verify.take().context("nemochonk: rollback without a verify")?;
+    let t = toks.len();
+    ensure!(n < t, "nemochonk: rollback of {n} rows after a {t}-row verify");
+    let keep = t - n;
+    if n > 0 {
+        let st = &model.stream;
+        let (sb, cb) = (g.gdp_heads * g.gdp_dv * g.gdp_dk * 4, g.qkv_width() * 3 * 4);
+        for (i, (rec, conv)) in sess.rec.iter_mut().zip(sess.conv.iter_mut()).enumerate() {
+            rec.copy_from(0, &spec.gdp_snap[i], (keep - 1) * sb, sb, st)?;
+            conv.copy_from(0, &spec.conv_snap[i], (keep - 1) * cb, cb, st)?;
+        }
+        st.synchronize()?;
+    }
+    sess.len -= n;
+    sess.next_pos -= n as i64;
+    spec.pend = keep;
+    spec.pend_next = toks[1..keep].to_vec();
+    Ok(())
 }
 
 /// From this many tokens the routed experts run as two grouped GEMMs over the expert-sorted pairs; below it, one
@@ -954,7 +1367,7 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
 const GROUPED_T: usize = 16;
 
 /// The routed half of a MoE block into `sp.u2`: the router on the device, then the chosen experts.
-fn routed(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result<()> {
+fn routed(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Result<()> {
     let st = &model.stream;
     let (e, l, topk) = (g.experts, g.latent, g.top_k);
     model.gemm(st, &sp.xr, &sp.xh, &sp.xsc, &sp.b, Act::X(&sp.sc), &m.gate, t, false)?;
@@ -1000,7 +1413,7 @@ fn routed(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result<(
 }
 
 /// Every (token, slot) pair of both projections in one launch each, in f32, then the ordered sum into `acc`.
-fn slotwise(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result<()> {
+fn slotwise(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Result<()> {
     let st = &model.stream;
     let (l, eh, topk) = (g.latent, g.expert_hidden, g.top_k);
     let r = t * topk;
@@ -1039,7 +1452,7 @@ fn slotwise(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result
 /// The pairs sorted by expert, the latent rows quantized to int8 per 128-group (the MXFP4 experts are not rotated)
 /// and gathered in that order, a grouped GEMM per projection with the clamped squared ReLU between, and the weighted
 /// combine back into each token's row of `acc`.
-fn grouped(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result<()> {
+fn grouped(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Result<()> {
     let (lat, ids, wts, acc) = (&sp.c, &sp.r_ids, &sp.r_wts, &sp.acc);
     let (offs, perm, pos, tiles, ntiles) = (&sp.offs, &sp.perm, &sp.pos, &sp.tiles, &sp.ntiles);
     let st = &model.stream;
