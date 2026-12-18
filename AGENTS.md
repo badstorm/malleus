@@ -167,6 +167,10 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
 - **The name says which one it is**: `<model>-mls4.malleus` for a single copy, `<model>-mls4-mls8.malleus` for
   the double one. The converter warns when the name and the content disagree; never hide a second copy behind a
   name that does not say so.
+- **One Hugging Face repo per model, named after the model only** (`duckpage/<model>`, e.g. `duckpage/hy4-flash`):
+  every file of that model (MLS4, MLS2, banded, an MLS8 prefill copy) goes in the same repo under its own name,
+  and the card lists them. Never put the format in the repo name: the older `duckpage/<model>-mls4` repos predate
+  this rule. `malleus pull` still expects one `.malleus` per repo, so a second file needs `pull` to choose by file name.
 - Prepare model files on the big disk (`/srv/llm/models`), keep **only the model in production** on the fast one
   (`/srv/containers/aitools/models`). When swapping the production model, move the old file back to the big disk
   first.
