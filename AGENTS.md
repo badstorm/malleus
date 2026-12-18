@@ -176,9 +176,9 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
 - `malleus golden` (KL / argmax / top-1 against the reference blobs). Where possible, aim for
   **bitwise-identical** and verify it.
 - **One requirement to publish a model file on Hugging Face: at least one test on real tasks, on one platform,
-  against the cloud model of the same weights** (#357). Either `bench/task_compare.py` on `bench/code-set.jsonl` or
-  an agent task from `bench/agent/`. The reference is the bf16 checkpoint when a provider serves it, else the
-  provider's precision, named on the card. The Hugging Face card carries the result.
+  against the cloud model of the same weights at fp8 or above** (#357). Either `bench/task_compare.py` on
+  `bench/code-set.jsonl` or an agent task from `bench/agent/`. bf16 is preferred when a provider serves it; many
+  models are served only at fp8, which is enough. The card names the reference's precision and carries the result.
 - **Recommended, not required:** the token level against bf16 (`golden`, see
   [docs/quality.md](docs/quality.md#against-bf16)), every platform and the numbers at depth. What is not measured
   says "not measured" on the page and on the card.
