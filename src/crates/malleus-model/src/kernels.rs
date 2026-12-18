@@ -103,6 +103,22 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "nemochonk",
+        &[
+            "nc_wide_read",
+            "nc_wide_write",
+            "nc_streams_init",
+            "nc_relu2",
+            "nc_rmsnorm",
+            "nc_mxfp4_gemv",
+            "nc_conv_silu",
+            "nc_gdp",
+            "nc_gated_norm",
+            "nc_kv_append",
+            "nc_mqa",
+        ],
+    ),
+    (
         "vision",
         &[
             "layernorm",

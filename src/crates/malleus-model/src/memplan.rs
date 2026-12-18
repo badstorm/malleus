@@ -449,6 +449,9 @@ pub fn session_bytes(cfg: &Config, ctx: usize, mtp: bool, arch: &str) -> u64 {
         // same `slot_shape` the allocator asks for, so this is the state and not an estimate of it.
         return crate::inkling2::session_bytes(cfg, ctx);
     }
+    if cfg.family == crate::config::Family::Nemochonk {
+        return crate::nemochonk::session_bytes(cfg, ctx);
+    }
     if cfg.family == crate::config::Family::Hy4 {
         // The latent and the 64 rotated dims per layer, plus a split buffer for the indexed layers' decode.
         return crate::hy4::session_bytes(cfg, ctx);

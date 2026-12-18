@@ -103,6 +103,8 @@ pub struct Model {
     /// DeepSeek-V4.1's device graph (`crate::deepseek_dev`), the alternate backend the engine serves when
     /// `MALLEUS_DEEPSEEK_DEVICE=1`: the whole backbone resident on the GPU. Mutex for the same reason.
     pub(crate) deepseek_dev: Option<std::sync::Mutex<DeepseekDev>>,
+    /// NemoChonk-Nano's graph (`crate::nemochonk`, #359): wide residual, GDP, sparse MQA, latent MoE in MXFP4.
+    pub(crate) nemochonk: Option<Box<crate::nemochonk::Weights>>,
 }
 
 /// DeepSeek-V4.1's host graph, as a served model holds it: the streamer (the backbone, the Engram tables, their
@@ -186,6 +188,9 @@ impl Model {
         let c = &cfg;
         if c.family == Family::Hy4 {
             return Self::load_hy4(cfg, src, opts, kernels, progress);
+        }
+        if c.family == Family::Nemochonk {
+            return Self::load_nemochonk(cfg, src, opts, kernels, progress);
         }
         // DeepSeek-V4.1 has its own graph (`crate::deepseek_text`), which streams the backbone from the file: it
         // owns its sources, so it opens them itself and none of the device loader below is involved.
@@ -502,6 +507,7 @@ impl Model {
             inkling2: None,
             deepseek: None,
             deepseek_dev: None,
+            nemochonk: None,
         })
     }
 
@@ -549,6 +555,7 @@ impl Model {
             inkling2: None,
             deepseek: None,
             deepseek_dev: None,
+            nemochonk: None,
         })
     }
 
@@ -679,6 +686,60 @@ impl Model {
             inkling2: None,
             deepseek: None,
             deepseek_dev: None,
+            nemochonk: None,
+        })
+    }
+
+    /// NemoChonk-Nano (#359): the embedding and the head here, the blocks in `crate::nemochonk::Weights`.
+    fn load_nemochonk(
+        cfg: Config,
+        src: &dyn TensorSource,
+        opts: &LoadOptions,
+        kernels: Kernels,
+        progress: &dyn Fn(usize, usize),
+    ) -> Result<Self> {
+        let c = &cfg;
+        let mut up = Uploader::new()?;
+        let geometry = c.nemochonk.clone().context("no nemochonk geometry")?;
+        let embed = up.tensor(src, "tok_embeddings.weight", &[c.vocab, c.hidden])?;
+        let lm_head = up.linear(src, "output", c.vocab, c.hidden)?;
+        let weights = crate::nemochonk::Weights::load(src, geometry, &mut up, progress)?;
+        Ok(Model {
+            weight_bytes: up.bytes,
+            expert_stage: None,
+            attn_mass: None,
+            prefill_copies: false,
+            cfg,
+            k: kernels,
+            embed,
+            layers: Vec::new(),
+            norm: None,
+            hc_final: None,
+            ngram: None,
+            lm_head,
+            mtp: None,
+            mtp_post_norm: false,
+            mtp_chain_post: false,
+            draft_head: None,
+            draft_map: None,
+            signs: DeviceBuffer::from_slice(&malleus_gguf::quant::hadamard_signs(opts.hadamard_seed))?,
+            d16p: DeviceBuffer::zeroed(D16_PART_BYTES)?,
+            d16q: std::sync::Mutex::new(HashMap::new()),
+            d16: d16_mode(),
+            scratch_cache: std::sync::Mutex::new(None),
+            stream: Stream::new()?,
+            quant_mode: std::sync::atomic::AtomicU8::new(0),
+            prefill_a8: false,
+            w4_max_t: 0,
+            moe_w4a4: 0,
+            moe_y_half: false,
+            vision: None,
+            hy4: None,
+            hy4_vision: None,
+            inkling2: None,
+            deepseek: None,
+            deepseek_dev: None,
+            nemochonk: Some(Box::new(weights)),
         })
     }
 
@@ -730,6 +791,9 @@ impl Model {
     pub fn new_session(&self, max_ctx: usize) -> Result<Session> {
         if self.hy4.is_some() {
             return crate::hy4::new_session(self, max_ctx);
+        }
+        if self.nemochonk.is_some() {
+            return crate::nemochonk::new_session(self, max_ctx);
         }
         // The DeepSeek-V4.1 graph (host or device) keeps its own state and serves one request at a time: there is
         // no session.
@@ -2178,14 +2242,19 @@ impl Model {
     /// returns its logits on the host already, the others keep their own state — so a greedy step for them keeps the
     /// host fold it always had.
     pub fn supports_step_argmax(&self) -> bool {
-        self.hy4.is_none() && self.inkling2.is_none() && self.deepseek.is_none() && self.deepseek_dev.is_none()
+        self.hy4.is_none()
+            && self.inkling2.is_none()
+            && self.deepseek.is_none()
+            && self.deepseek_dev.is_none()
+            && self.nemochonk.is_none()
     }
 
     /// Whether this model can run one token for several sessions in one pass over the weights: a flat model (no
     /// MoE, hyper-connections, PLE, indexer, KDA or MLA) and no MTP head, whose chain is per session.
     pub fn can_batch(&self) -> bool {
         let c = &self.cfg;
-        c.moe.is_none()
+        self.nemochonk.is_none()
+            && c.moe.is_none()
             && c.hc.is_none()
             && c.ple.is_none()
             && c.indexer.is_none()
@@ -2341,6 +2410,9 @@ impl Model {
     pub fn rollback(&self, sess: &mut Session, n: usize) -> Result<()> {
         if self.hy4.is_some() {
             return crate::hy4::rollback(self, sess, n);
+        }
+        if self.nemochonk.is_some() {
+            bail!("nemochonk: no speculative verify yet, so nothing to roll back ({n} tokens)");
         }
         if sess.inkling2.is_some() {
             let len = {
@@ -2667,6 +2739,19 @@ impl Model {
         verify: bool,
         argmax_only: bool,
     ) -> Result<Vec<f32>> {
+        if self.nemochonk.is_some() {
+            ensure!(
+                positions.is_none() && inserts.is_empty() && !verify,
+                "nemochonk: text only for now"
+            );
+            let logits = crate::nemochonk::forward(self, sess, tokens, n_logits)?;
+            if argmax_only {
+                let v = &logits[logits.len() - self.cfg.vocab..];
+                let best = (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b });
+                return Ok(vec![best as f32]);
+            }
+            return Ok(logits);
+        }
         if self.hy4.is_some() {
             let logits = crate::hy4::forward(self, sess, tokens, positions, n_logits, inserts)?;
             // `argmax_only` callers read the token id from the first element, not a row of logits.

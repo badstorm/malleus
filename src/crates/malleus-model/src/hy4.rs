@@ -236,6 +236,7 @@ pub(crate) fn config(cfg: &Value, generation_config: Option<&str>) -> Result<Con
         hy4: Some(hy4),
         inkling2: None,
         deepseek: None,
+        nemochonk: None,
     };
     c.validate()?;
     Ok(c)
