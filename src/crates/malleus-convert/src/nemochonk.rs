@@ -247,8 +247,38 @@ pub fn e4m3_round(x: f32) -> f32 {
     (r * step).min(448.0).copysign(x)
 }
 
-pub fn convert(model_dir: &Path, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
+/// How the dense linears are written.
+#[derive(Clone, Copy, PartialEq)]
+enum Dense {
+    /// MLS4, what decode reads (the default).
+    Mls4,
+    /// MLS4 plus an MLS8 copy that prefill reads (`--prefill-int8`).
+    Mls4Mls8,
+    /// MLS8 only (`MALLEUS_NC_DENSE=mls8`): the first layout, kept for comparisons.
+    Mls8,
+    /// bf16 (`MALLEUS_NC_BF16=1`): a diagnostic file whose GEMMs read the f32 input as is.
+    Bf16,
+}
+
+/// The head keeps 8 bits in the MLS4 layouts, as every family's `lm_head` does: one copy, read by prefill and decode.
+fn head_dense(name: &str, dense: Dense) -> Dense {
+    match dense {
+        Dense::Mls4 | Dense::Mls4Mls8 if name == "output.weight" => Dense::Mls8,
+        d => d,
+    }
+}
+
+/// `calib`: the GPTQ nibbles and scales of scripts/nemochonk_calibrate.py, used for the MLS4 linears they cover
+/// instead of round-to-nearest.
+pub fn convert(
+    model_dir: &Path,
+    out: &Path,
+    prefill_int8: bool,
+    calib: Option<&Path>,
+    log: &dyn Fn(&str),
+) -> Result<()> {
     let st = SafeTensors::open_dir(model_dir)?;
+    let calib = calib.map(SafeTensors::open_dir).transpose()?;
     let read = |f: &str| std::fs::read_to_string(model_dir.join(f)).with_context(|| f.to_string());
     let params = read("params.json")?;
     let tekken = read("tekken.json")?;
@@ -276,8 +306,37 @@ pub fn convert(model_dir: &Path, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
     w.meta("tokenizer.chat_template", Value::Str(CHAT_TEMPLATE.to_string()));
     w.meta("tokenizer.tekken.json", Value::Str(tekken));
 
-    // `MALLEUS_NC_BF16=1`: the linears in bf16 instead of MLS8, a diagnostic file whose GEMMs read the f32 input as is.
-    let bf16 = std::env::var("MALLEUS_NC_BF16").is_ok_and(|v| v == "1");
+    let dense = if std::env::var("MALLEUS_NC_BF16").is_ok_and(|v| v == "1") {
+        Dense::Bf16
+    } else if std::env::var("MALLEUS_NC_DENSE").is_ok_and(|v| v == "mls8") {
+        Dense::Mls8
+    } else if prefill_int8 {
+        Dense::Mls4Mls8
+    } else {
+        Dense::Mls4
+    };
+    // every calibrated tensor checked before writing: a shape found wrong after 60 GB is no use
+    let mut calibrated = 0usize;
+    if let Some(c) = &calib {
+        for o in &plan {
+            if let Out::Mls8 { name, n, k, .. } = o
+                && matches!(head_dense(name, dense), Dense::Mls4 | Dense::Mls4Mls8)
+                && let Some(q) = c.info(name)
+            {
+                let sc = c
+                    .info(&format!("{name}.scales"))
+                    .with_context(|| format!("{name}: calibrated, no scales"))?;
+                ensure!(
+                    q.shape == [*n, k / 2] && sc.shape == [*n, k / 128] && sc.dtype == DType::F16,
+                    "{name}: calibrated tensors of the wrong shape"
+                );
+                calibrated += 1;
+            }
+        }
+        log(&format!(
+            "{calibrated} dense linears from the GPTQ calibration, the rest round-to-nearest"
+        ));
+    }
     let mut bytes = 0usize;
     let (mut mls8, mut raw, mut experts) = (0usize, 0usize, 0usize);
     for o in &plan {
@@ -287,14 +346,27 @@ pub fn convert(model_dir: &Path, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
                 bytes += dtype.size_of_elems(shape.iter().product());
                 raw += 1;
             }
-            Out::Mls8 { name, n, k, .. } if bf16 => {
-                w.add_tensor(name, DType::BF16, &[*n, *k]);
-                bytes += n * k * 2;
-            }
             Out::Mls8 { name, n, k, .. } => {
-                w.add_tensor(name, DType::Mls8, &[*n, *k]);
-                w.add_tensor(&format!("{name}.scales"), DType::F32, &[*n]);
-                bytes += n * k + n * 4;
+                let dense = head_dense(name, dense);
+                if dense == Dense::Bf16 {
+                    w.add_tensor(name, DType::BF16, &[*n, *k]);
+                    bytes += n * k * 2;
+                }
+                if matches!(dense, Dense::Mls4 | Dense::Mls4Mls8) {
+                    w.add_tensor(name, DType::Mls4, &[*n, *k]);
+                    w.add_tensor(&format!("{name}.scales"), DType::F16, &[*n, k / 128]);
+                    bytes += n * k / 2 + n * k / 64;
+                }
+                let copy = match dense {
+                    Dense::Mls8 => Some(name.clone()),
+                    Dense::Mls4Mls8 => Some(format!("{name}.prefill")),
+                    _ => None,
+                };
+                if let Some(c) = copy {
+                    w.add_tensor(&c, DType::Mls8, &[*n, *k]);
+                    w.add_tensor(&format!("{c}.scales"), DType::F32, &[*n]);
+                    bytes += n * k + n * 4;
+                }
                 mls8 += 1;
             }
             Out::Experts {
@@ -313,7 +385,7 @@ pub fn convert(model_dir: &Path, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
         }
     }
     log(&format!(
-        "{} output tensors ({mls8} MLS8, {experts} fused MXFP4 expert tensors, {raw} as stored), {:.2} GB",
+        "{} output tensors ({mls8} dense linears, {experts} fused MXFP4 expert tensors, {raw} as stored), {:.2} GB",
         plan.len(),
         bytes as f64 / 1e9
     ));
@@ -334,26 +406,36 @@ pub fn convert(model_dir: &Path, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
                 }
             }
             Out::Mls8 { name, n, k, scale } => {
-                // 64 MB of f32 at a time, and every row's scale after the whole weight.
-                let rows = ((16 << 20) / k).max(1);
-                let mut scales = Vec::with_capacity(n * 4);
-                for r0 in (0..*n).step_by(rows) {
-                    let r = rows.min(n - r0);
-                    let w32 = read_rows(&st, name, scale.as_deref(), r0, r, *k)?;
-                    if bf16 {
-                        let b: Vec<u8> = w32
-                            .iter()
-                            .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
-                            .collect();
-                        sink.write(&b)?;
-                        continue;
-                    }
-                    let (q, s) = quantize_mls8(&w32, r, *k);
-                    sink.write(&q)?;
-                    scales.extend_from_slice(&s);
+                // the whole weight at once (150 MB of f32 at most), each form in its header order
+                let dense = head_dense(name, dense);
+                let w32 = read_rows(&st, name, scale.as_deref(), 0, *n, *k)?;
+                if dense == Dense::Bf16 {
+                    let b: Vec<u8> = w32
+                        .iter()
+                        .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+                        .collect();
+                    sink.write(&b)?;
                 }
-                if !bf16 {
-                    sink.write(&scales)?;
+                if matches!(dense, Dense::Mls4 | Dense::Mls4Mls8) {
+                    match calib.as_ref().filter(|c| c.info(name).is_some()) {
+                        Some(c) => {
+                            for (t, len) in [(name.clone(), n * k / 2), (format!("{name}.scales"), n * k / 64)] {
+                                let mut b = vec![0u8; len];
+                                c.read(&t, 0, &mut b)?;
+                                sink.write(&b)?;
+                            }
+                        }
+                        None => {
+                            let (q, s) = crate::quantize_mls4(&w32, *n, *k);
+                            sink.write(&q)?;
+                            sink.write(&s)?;
+                        }
+                    }
+                }
+                if matches!(dense, Dense::Mls8 | Dense::Mls4Mls8) {
+                    let (q, s) = quantize_mls8(&w32, *n, *k);
+                    sink.write(&q)?;
+                    sink.write(&s)?;
                 }
             }
             Out::Experts {

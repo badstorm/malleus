@@ -1109,9 +1109,9 @@ fn plan(
 
 pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str)) -> Result<()> {
     // NemoChonk (Mistral 5) ships `params.json` and consolidated shards, and keeps its experts in MXFP4: its own
-    // converter, which takes none of the generic options.
+    // converter; of the generic options it reads only --prefill-int8 and --mls4-from.
     if nemochonk::is_release(model_dir) {
-        return nemochonk::convert(model_dir, out, log);
+        return nemochonk::convert(model_dir, out, opts.prefill_int8, opts.mls4_from.as_deref(), log);
     }
     let st = SafeTensors::open_dir(model_dir)?;
     let mut names: Vec<String> = st.names().into_iter().map(String::from).collect();
