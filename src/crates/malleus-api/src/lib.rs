@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use text::{
-    Delta, MessageSplitter, THINK_END, TOOL_START, holdback, openai_tool_calls, parse_message_output,
-    parse_message_output_prefilled, parse_output_with,
+    Delta, Dialect, HY_THINK_END, MessageSplitter, holdback, openai_tool_calls, parse_message_output,
+    parse_message_output_prefilled, parse_output_in,
 };
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
@@ -705,6 +705,8 @@ struct Prepared {
     /// The output is written in message tokens (`<|content_thinking|>`, `<|content_text|>`,
     /// `<|content_invoke_tool_json|>`, Inkling-2) instead of the `thinking` block and the XML tool calls.
     msg: bool,
+    /// The tags of the XML turn: Qwen's, or Hy4's `:opensource` ones (#354).
+    dialect: Dialect,
     /// The prompt ends inside a text segment: the request asked thinking off and the template only offers a level, so
     /// the renderer closed the reasoning block itself (`malleus_chat::Chat::generation_suffix`). The output then
     /// starts with the text, with no segment token, and the parser has to know it.
@@ -927,6 +929,7 @@ fn prepare(
         tools: tools.is_some(),
         schemas: text::ToolSchemas::from_tools(tools_conv.as_ref()),
         msg: chat.has_message_tokens(),
+        dialect: dialect(chat),
         no_think_prefill: !suffix.is_empty(),
         tail,
         max_tokens,
@@ -959,7 +962,21 @@ fn reasoning_budget(body: &Value) -> Option<usize> {
 }
 
 /// Appended when the budget runs out inside the reasoning: a reason to stop, then the tag, so the model answers (#317).
-const BUDGET_CLOSE: &str = "\n\nThe reasoning budget is spent, so I answer now with what I have.\n</think>\n\n";
+fn budget_close(d: Dialect) -> String {
+    format!(
+        "\n\nThe reasoning budget is spent, so I answer now with what I have.\n{}\n\n",
+        d.think_end()
+    )
+}
+
+/// The tags a model writes its XML turn with: a tokenizer that has Hy4's closing tag is Hy4 (#354).
+fn dialect(chat: &Chat) -> Dialect {
+    if chat.token_id(HY_THINK_END).is_some() {
+        Dialect::Hy4
+    } else {
+        Dialect::Qwen
+    }
+}
 
 /// Sampling parameters the way an OpenAI-style body asks for them; `thinking` picks the temperature/top_p defaults.
 /// The request's sampling: what the body sets, else the model's defaults (`SamplingDefaults`: its
@@ -1004,8 +1021,8 @@ fn repeat_guard(body: &Value, d: &malleus_sched::catalog::SamplingDefaults, chat
             .or(d.guard_allowed)
             .unwrap_or(32)
             .max(1),
-        open: chat.token_id("<think>")?,
-        close: chat.token_id("</think>")?,
+        open: chat.token_id(dialect(chat).think_open())?,
+        close: chat.token_id(dialect(chat).think_end())?,
     })
 }
 
@@ -1157,12 +1174,12 @@ impl Gen {
     /// The first request of a budgeted one ended at the budget: resume it, closing the reasoning when it is still
     /// open. Returns the text appended to the stream, if any.
     fn resume(&mut self, c: Continuation, f: &Finish) -> Result<Option<String>, ApiError> {
-        let close = if self.text.contains(THINK_END) {
+        let close = if self.text.contains(c.p.dialect.think_end()) {
             None
         } else {
-            Some(BUDGET_CLOSE)
+            Some(budget_close(c.p.dialect))
         };
-        let close_ids = match close {
+        let close_ids = match &close {
             Some(t) => {
                 c.r.chat
                     .encode(t)
@@ -1185,10 +1202,10 @@ impl Gen {
             prefill_s: f.prefill_s,
             decode_s: f.decode_s,
         });
-        if let Some(t) = close {
+        if let Some(t) = &close {
             self.text.push_str(t);
         }
-        Ok(close.map(str::to_string))
+        Ok(close)
     }
 
     async fn next(&mut self, chat: &Chat) -> Result<Piece, ApiError> {
@@ -1281,6 +1298,7 @@ impl Gen {
 
 /// Incremental splitter of reasoning / content, holding back partial tags and stopping at tool calls.
 struct Splitter {
+    dialect: Dialect,
     in_reasoning: bool,
     tools: bool,
     in_tool: bool,
@@ -1303,7 +1321,7 @@ impl StreamSplitter {
                 MessageSplitter::new()
             })
         } else {
-            StreamSplitter::Qwen(Splitter::new(p.thinking, p.tools))
+            StreamSplitter::Qwen(Splitter::new(p.dialect, p.thinking, p.tools))
         }
     }
 
@@ -1316,8 +1334,9 @@ impl StreamSplitter {
 }
 
 impl Splitter {
-    fn new(thinking: bool, tools: bool) -> Self {
+    fn new(dialect: Dialect, thinking: bool, tools: bool) -> Self {
         Splitter {
+            dialect,
             in_reasoning: thinking,
             tools,
             in_tool: false,
@@ -1335,16 +1354,17 @@ impl Splitter {
                 return out;
             }
             if self.in_reasoning {
-                if let Some(i) = self.buf.find(THINK_END) {
+                let end = self.dialect.think_end();
+                if let Some(i) = self.buf.find(end) {
                     let r = self.buf[..i].to_string();
                     if !r.is_empty() {
                         out.push(Delta::Reasoning(r));
                     }
-                    self.buf.drain(..i + THINK_END.len());
+                    self.buf.drain(..i + end.len());
                     self.in_reasoning = false;
                     continue;
                 }
-                let keep = if last { 0 } else { holdback(&self.buf, &[THINK_END]) };
+                let keep = if last { 0 } else { holdback(&self.buf, &[end]) };
                 let n = self.buf.len() - keep;
                 if n > 0 {
                     out.push(Delta::Reasoning(self.buf[..n].to_string()));
@@ -1360,8 +1380,9 @@ impl Splitter {
                 }
                 self.content_started = true;
             }
+            let starts = self.dialect.tool_starts();
             if self.tools
-                && let Some(i) = self.buf.find(TOOL_START)
+                && let Some(i) = starts.iter().filter_map(|t| self.buf.find(t)).min()
             {
                 let c = self.buf[..i].trim_end().to_string();
                 if !c.is_empty() {
@@ -1373,7 +1394,7 @@ impl Splitter {
             let keep = if last || !self.tools {
                 0
             } else {
-                holdback(&self.buf, &[TOOL_START])
+                holdback(&self.buf, starts)
             };
             let n = self.buf.len() - keep;
             if n > 0 {
@@ -1394,7 +1415,7 @@ fn parse_turn(p: &Prepared, text: &str) -> text::Parsed {
             parse_message_output(text, p.tools)
         }
     } else {
-        parse_output_with(text, p.thinking, p.tools, &p.schemas)
+        parse_output_in(p.dialect, text, p.thinking, p.tools, &p.schemas)
     }
 }
 
@@ -1569,6 +1590,7 @@ async fn completions(State(st): State<Shared>, h: HeaderMap, Json(body): Json<Va
         // A raw completion returns the model's text as it is: no turn to split, and nothing appended after the
         // prompt itself.
         msg: false,
+        dialect: Dialect::Qwen,
         no_think_prefill: false,
         tail: 0,
         max_tokens,
@@ -1983,13 +2005,16 @@ mod tests {
 
     #[test]
     fn the_budget_close_ends_the_reasoning_block() {
-        assert!(BUDGET_CLOSE.trim_end().ends_with(THINK_END));
-        assert_eq!(BUDGET_CLOSE.matches(THINK_END).count(), 1);
+        for d in [Dialect::Qwen, Dialect::Hy4] {
+            let close = budget_close(d);
+            assert!(close.trim_end().ends_with(d.think_end()));
+            assert_eq!(close.matches(d.think_end()).count(), 1);
+        }
     }
 
     #[test]
     fn splitter_streams_reasoning_then_content() {
-        let mut s = Splitter::new(true, true);
+        let mut s = Splitter::new(Dialect::Qwen, true, true);
         let mut all = Vec::new();
         for piece in [
             "I think",
@@ -2023,6 +2048,27 @@ mod tests {
             .collect();
         assert_eq!(r, "I think so");
         assert_eq!(c, "Hello world");
+    }
+
+    /// Hy4's tags, fed byte by byte (#354): the reasoning ends at `</think:opensource>` and the text stops at the
+    /// calls, whose wrapper never reaches the client as text.
+    #[test]
+    fn splitter_streams_a_hy4_turn() {
+        let out = "17*23 is 391</think:opensource>391.<tool_calls:opensource><tool_call:opensource>bash\
+<arg_key:opensource>command</arg_key:opensource><arg_value:opensource>ls</arg_value:opensource>\
+</tool_call:opensource></tool_calls:opensource>";
+        let mut s = Splitter::new(Dialect::Hy4, true, true);
+        let (mut r, mut c) = (String::new(), String::new());
+        for (i, ch) in out.char_indices() {
+            let last = i + ch.len_utf8() == out.len();
+            for d in s.push(&out[i..i + ch.len_utf8()], last) {
+                match d {
+                    Delta::Reasoning(x) => r.push_str(&x),
+                    Delta::Content(x) => c.push_str(&x),
+                }
+            }
+        }
+        assert_eq!((r.as_str(), c.as_str()), ("17*23 is 391", "391."));
     }
 
     #[test]

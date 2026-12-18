@@ -1,11 +1,55 @@
-//! Splits model output into reasoning, content and tool calls: the `thinking`/`<tool_call>` XML of the Qwen family,
-//! and the message tokens of the families whose template writes them (Inkling-2).
+//! Splits model output into reasoning, content and tool calls: the `thinking`/`<tool_call>` XML of the Qwen family
+//! (and its Hy4 dialect), and the message tokens of the families whose template writes them (Inkling-2).
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
 pub const THINK_END: &str = "</think>";
 pub const TOOL_START: &str = "<tool_call>";
+
+/// Hy4's tags: the same shape as Qwen's, suffixed `:opensource`, with the arguments as key/value pairs (#354).
+pub const HY_THINK_OPEN: &str = "<think:opensource>";
+pub const HY_THINK_END: &str = "</think:opensource>";
+const HY_CALLS_START: &str = "<tool_calls:opensource>";
+const HY_CALLS_END: &str = "</tool_calls:opensource>";
+const HY_CALL_START: &str = "<tool_call:opensource>";
+const HY_CALL_END: &str = "</tool_call:opensource>";
+const HY_KEY_START: &str = "<arg_key:opensource>";
+const HY_KEY_END: &str = "</arg_key:opensource>";
+const HY_VALUE_START: &str = "<arg_value:opensource>";
+const HY_VALUE_END: &str = "</arg_value:opensource>";
+
+/// The tags a model of the XML family writes its turn with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Dialect {
+    #[default]
+    Qwen,
+    Hy4,
+}
+
+impl Dialect {
+    pub fn think_open(self) -> &'static str {
+        match self {
+            Dialect::Qwen => "<think>",
+            Dialect::Hy4 => HY_THINK_OPEN,
+        }
+    }
+
+    pub fn think_end(self) -> &'static str {
+        match self {
+            Dialect::Qwen => THINK_END,
+            Dialect::Hy4 => HY_THINK_END,
+        }
+    }
+
+    /// The tags that open the calls. Hy4 wraps them in `<tool_calls:opensource>`; a bare call is read too.
+    pub fn tool_starts(self) -> &'static [&'static str] {
+        match self {
+            Dialect::Qwen => &[TOOL_START],
+            Dialect::Hy4 => &[HY_CALLS_START, HY_CALL_START],
+        }
+    }
+}
 
 /// The message-token format: an assistant turn is one or more segments, each opened by a role token and a content
 /// token and closed by `<|end_message|>`. Thinking, text and a tool call are three segments, so the same turn can
@@ -330,6 +374,56 @@ pub fn parse_tool_calls_with(s: &str, schemas: &ToolSchemas) -> (String, Vec<Too
     (text.trim().to_string(), calls)
 }
 
+/// Hy4's calls: `<tool_call:opensource>NAME` then `<arg_key:opensource>K</arg_key:opensource>` and
+/// `<arg_value:opensource>V</arg_value:opensource>` pairs. The template writes a non-string value as JSON, so the
+/// declared types read the values as they do the Qwen calls.
+fn parse_hy4_tool_calls(s: &str, schemas: &ToolSchemas) -> (String, Vec<ToolCall>) {
+    let between = |s: &str, open: &str, close: &str| -> Option<(usize, usize, usize)> {
+        let a = s.find(open)? + open.len();
+        let b = a + s[a..].find(close)?;
+        Some((a, b, b + close.len()))
+    };
+    let mut calls = Vec::new();
+    let mut text = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find(HY_CALL_START) {
+        text.push_str(&rest[..i]);
+        let after = &rest[i + HY_CALL_START.len()..];
+        let Some(end) = after.find(HY_CALL_END) else {
+            text.push_str(&rest[i..]);
+            rest = "";
+            break;
+        };
+        let body = &after[..end];
+        let name = body[..body.find(HY_KEY_START).unwrap_or(body.len())].trim().to_string();
+        let mut args = serde_json::Map::new();
+        let mut p = body;
+        while let Some((ka, kb, knext)) = between(p, HY_KEY_START, HY_KEY_END) {
+            let key = p[ka..kb].trim().to_string();
+            let Some((va, vb, vnext)) = between(&p[knext..], HY_VALUE_START, HY_VALUE_END) else {
+                break;
+            };
+            let raw = &p[knext..][va..vb];
+            args.insert(key.clone(), schemas.value(&name, &key, raw));
+            p = &p[knext + vnext..];
+        }
+        let next = i + HY_CALL_START.len() + end + HY_CALL_END.len();
+        if name.is_empty() {
+            // Not a call the client could run: kept as text rather than dropped.
+            text.push_str(&rest[i..next]);
+        } else {
+            calls.push(ToolCall {
+                name,
+                arguments: Value::Object(args),
+            });
+        }
+        rest = &rest[next..];
+    }
+    text.push_str(rest);
+    let text = text.replace(HY_CALLS_START, "").replace(HY_CALLS_END, "");
+    (text.trim().to_string(), calls)
+}
+
 /// `thinking`: the prompt ended inside an open `<think>` block, so the output starts with reasoning.
 pub fn parse_output(out: &str, thinking: bool, tools: bool) -> Parsed {
     parse_output_with(out, thinking, tools, &ToolSchemas::default())
@@ -337,16 +431,25 @@ pub fn parse_output(out: &str, thinking: bool, tools: bool) -> Parsed {
 
 /// `parse_output` with the request's tool schemas, which decide how each parameter's text is read.
 pub fn parse_output_with(out: &str, thinking: bool, tools: bool, schemas: &ToolSchemas) -> Parsed {
+    parse_output_in(Dialect::Qwen, out, thinking, tools, schemas)
+}
+
+/// `parse_output_with` for the tags of `dialect`.
+pub fn parse_output_in(dialect: Dialect, out: &str, thinking: bool, tools: bool, schemas: &ToolSchemas) -> Parsed {
+    let end = dialect.think_end();
     let (reasoning, content) = if thinking {
-        match out.find(THINK_END) {
-            Some(i) => (out[..i].trim().to_string(), out[i + THINK_END.len()..].to_string()),
+        match out.find(end) {
+            Some(i) => (out[..i].trim().to_string(), out[i + end.len()..].to_string()),
             None => (out.trim().to_string(), String::new()),
         }
     } else {
         (String::new(), out.to_string())
     };
     let (content, tool_calls) = if tools {
-        parse_tool_calls_with(&content, schemas)
+        match dialect {
+            Dialect::Qwen => parse_tool_calls_with(&content, schemas),
+            Dialect::Hy4 => parse_hy4_tool_calls(&content, schemas),
+        }
     } else {
         (content.trim().to_string(), vec![])
     };
@@ -492,6 +595,38 @@ mod tests {
         }
         assert_eq!(reasoning, "think");
         assert_eq!(content, "Ciao!");
+    }
+
+    /// A Hy4 turn as its template writes it (#354): the reasoning, a line of text, two calls with typed values.
+    #[test]
+    fn hy4_turn_splits_into_reasoning_text_and_calls() {
+        let tools = json!([
+            {"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}, "content": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {
+                "command": {"type": "string"}, "timeout": {"type": "number"}}}}}
+        ]);
+        let s = ToolSchemas::from_tools(Some(&tools));
+        let out = "need two tools</think:opensource>Writing it.<tool_calls:opensource>\
+<tool_call:opensource>write<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.json</arg_value:opensource>\
+<arg_key:opensource>content</arg_key:opensource><arg_value:opensource>{\"a\": 1}</arg_value:opensource></tool_call:opensource>\
+<tool_call:opensource>bash<arg_key:opensource>command</arg_key:opensource><arg_value:opensource>ls\n-la</arg_value:opensource>\
+<arg_key:opensource>timeout</arg_key:opensource><arg_value:opensource>30</arg_value:opensource></tool_call:opensource>\
+</tool_calls:opensource>";
+        let p = parse_output_in(Dialect::Hy4, out, true, true, &s);
+        assert_eq!(p.reasoning, "need two tools");
+        assert_eq!(p.content, "Writing it.");
+        assert_eq!(p.tool_calls.len(), 2);
+        assert_eq!(p.tool_calls[0].name, "write");
+        assert_eq!(
+            p.tool_calls[0].arguments,
+            json!({"path": "a.json", "content": "{\"a\": 1}"})
+        );
+        assert_eq!(p.tool_calls[1].arguments, json!({"command": "ls\n-la", "timeout": 30}));
+        // A turn without calls, and the Qwen reading of the same text, which knows none of these tags.
+        let p = parse_output_in(Dialect::Hy4, "391 obviously</think:opensource>391.", true, true, &s);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("391 obviously", "391."));
+        assert!(parse_output_with(out, true, true, &s).content.is_empty());
     }
 
     #[test]
