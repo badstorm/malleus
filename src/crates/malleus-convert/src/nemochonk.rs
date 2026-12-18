@@ -276,6 +276,8 @@ pub fn convert(model_dir: &Path, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
     w.meta("tokenizer.chat_template", Value::Str(CHAT_TEMPLATE.to_string()));
     w.meta("tokenizer.tekken.json", Value::Str(tekken));
 
+    // `MALLEUS_NC_BF16=1`: the linears in bf16 instead of MLS8, a diagnostic file whose GEMMs read the f32 input as is.
+    let bf16 = std::env::var("MALLEUS_NC_BF16").is_ok_and(|v| v == "1");
     let mut bytes = 0usize;
     let (mut mls8, mut raw, mut experts) = (0usize, 0usize, 0usize);
     for o in &plan {
@@ -284,6 +286,10 @@ pub fn convert(model_dir: &Path, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
                 w.add_tensor(name, *dtype, shape);
                 bytes += dtype.size_of_elems(shape.iter().product());
                 raw += 1;
+            }
+            Out::Mls8 { name, n, k, .. } if bf16 => {
+                w.add_tensor(name, DType::BF16, &[*n, *k]);
+                bytes += n * k * 2;
             }
             Out::Mls8 { name, n, k, .. } => {
                 w.add_tensor(name, DType::Mls8, &[*n, *k]);
@@ -334,11 +340,21 @@ pub fn convert(model_dir: &Path, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
                 for r0 in (0..*n).step_by(rows) {
                     let r = rows.min(n - r0);
                     let w32 = read_rows(&st, name, scale.as_deref(), r0, r, *k)?;
+                    if bf16 {
+                        let b: Vec<u8> = w32
+                            .iter()
+                            .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+                            .collect();
+                        sink.write(&b)?;
+                        continue;
+                    }
                     let (q, s) = quantize_mls8(&w32, r, *k);
                     sink.write(&q)?;
                     scales.extend_from_slice(&s);
                 }
-                sink.write(&scales)?;
+                if !bf16 {
+                    sink.write(&scales)?;
+                }
             }
             Out::Experts {
                 prefix,

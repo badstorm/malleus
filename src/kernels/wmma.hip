@@ -283,6 +283,14 @@ extern "C" __global__ void __launch_bounds__(128) rot_quant_i4(int8_t* q4, float
 }
 
 // Eight int4 (two's complement, nibble j = element j) -> eight int8 in two u32.
+// An e2m1 code as the int8 level 2 * value, shifted by `sh` (right shifts round to nearest).
+__device__ __forceinline__ int8_t mx4_level(uint32_t code, int sh) {
+    constexpr int8_t L[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+    int v = L[code & 7];
+    v = sh >= 0 ? v << sh : (v + ((1 << (-sh)) >> 1)) >> (-sh);
+    return (int8_t)((code & 8) ? -v : v);
+}
+
 __device__ __forceinline__ void nib_to_s8(uint32_t w, uint32_t& lo, uint32_t& hi) {
     const uint32_t e = w & 0x0f0f0f0fu, o = (w >> 4) & 0x0f0f0f0fu;
     const uint32_t es = e | ((e & 0x08080808u) * 30u), os = o | ((o & 0x08080808u) * 30u);
@@ -705,11 +713,16 @@ GEMM_A4(gemm_w4a4_m32, 32, 1)
 // Otherwise, as gemm_a8_impl: the weight group is widened to int8 in LDS,
 // int32 WMMA per 128-group folded into fp32 with both scales. GLU: N = 2I, per expert I gate rows then I up rows;
 // a 128-column tile takes 16-row blocks of gate and up in turn and writes silu(gate) * up to out [P, I].
-template <int BM, int WAVES_T, bool GLU, bool A4, bool YB = false, bool W2 = false>
+// MX4: the experts in MXFP4 instead (q the same nibble layout, low nibble first, as e2m1 codes; `sc` [E1, N, K / 32]
+// e8m0 bytes). A 128-group widens to int8 as 2 * e2m1 shifted by its 32-block's exponent over the group's largest
+// minus 3 (|level| <= 96): exact while the four exponents of a group span at most four steps, and the group scale is
+// a power of two.
+template <int BM, int WAVES_T, bool GLU, bool A4, bool YB = false, bool W2 = false, bool MX4 = false>
 __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const float* xsc, const uint8_t* q,
                                             const __half* sc, const int* offs, const int2* tiles, const int* ntiles,
                                             int N, int K) {
     static_assert(!(A4 && W2), "the int4 path is for MLS4 weights");
+    static_assert(!(MX4 && (A4 || W2 || GLU)), "the MXFP4 path is int8 activations without GLU");
     constexpr int WAVES_N = 8 / WAVES_T, WT = BM / WAVES_T, WN = BN / WAVES_N, FA = WT / 16, FB = WN / 16;
     // Bytes of one 128-wide K group held in LDS per row: 128 with the activations widened to int8, 64 when both
     // operands stay nibbles (A4). The 72-byte A4 row stride keeps the fragment loads bank-conflict free but is only
@@ -753,6 +766,7 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
     const VT* qp = (const VT*)(qe + (size_t)n * (W2 ? K / 4 : K / 2) + wpart * WGB);
     VT xv[XV], wv[WVN];
     float wscv = 1.f, xscv = 0.f;
+    uint32_t mxe = 0;  // MX4: the group's four e8m0 exponents
     // int8 activations: the activation scale is read with the group's operands, not after them (-8 % on the
     // grouped GEMMs). The int4 path keeps the late read, which measured faster there.
     auto load = [&](int g) {
@@ -760,7 +774,10 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
         for (int i = 0; i < XV; ++i) xv[i] = xp[g * XGS + i];
 #pragma unroll
         for (int i = 0; i < WVN; ++i) wv[i] = qp[g * WGS + i];
-        wscv = __half2float(se[(size_t)n * G + g]) * (W2 ? 0.5f : 1.0f);
+        if constexpr (MX4)
+            mxe = *(const uint32_t*)((const uint8_t*)sc + ((size_t)e * N + n) * (K / 32) + 4 * g);
+        else
+            wscv = __half2float(se[(size_t)n * G + g]) * (W2 ? 0.5f : 1.0f);
         if constexpr (!A4) {
             if (tid < BM) xscv = xsc[(size_t)(r0 + min(tid, T - 1)) * G + g];
         }
@@ -775,7 +792,26 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
             if (tid < BM) xgs[pb][tid] = xscv;
         }
         VT* d = (VT*)&ws[pb][wrow][wpart * WOB];
-        if constexpr (W2) {
+        if constexpr (MX4) {
+            const int e0 = mxe & 255, e1 = (mxe >> 8) & 255, e2 = (mxe >> 16) & 255, e3 = mxe >> 24;
+            const int base = max(max(e0, e1), max(e2, e3)) - 3;
+            const uint8_t* b = (const uint8_t*)wv;  // 32 bytes: this thread's two 32-blocks of the group
+            int8_t o8[64];
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int eb = (mxe >> (8 * (2 * wpart + half))) & 255, sh = eb - base;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint32_t v = b[half * 16 + j];
+                    o8[half * 32 + 2 * j] = mx4_level(v & 15, sh);
+                    o8[half * 32 + 2 * j + 1] = mx4_level(v >> 4, sh);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) d[i] = ((const uint4*)o8)[i];
+            // 2^(base - 127) / 2, built from its exponent bits (base - 1 >= 1 for every real expert scale)
+            wscv = __uint_as_float((uint32_t)max(base - 1, 1) << 23);
+        } else if constexpr (W2) {
             const uint32_t* w2 = (const uint32_t*)wv;
             uint32_t o[16];
 #pragma unroll
@@ -915,6 +951,16 @@ MOE_A4(moe_w4a8, 64, 2, false, MOE_WPE_DN, false, false)
     }
 MOE_A8DB(moe_w4a8_glu_m128, true, false)
 MOE_A4(moe_w4a8_m128, 128, 4, false, 8, false, false)
+// The MXFP4 experts (NemoChonk): 64- and 32-row tiles, no GLU (its activation is a clamped squared ReLU).
+#define MOE_MX4(NAME, BM, WT)                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))                      \
+        NAME(float* out, const int8_t* xq, const float* xsc, const uint8_t* q, const uint8_t* sc, const int* offs, \
+             const int2* tiles, const int* ntiles, int N, int K) {                                                \
+        moe_a4_impl<BM, WT, false, false, false, false, true>(out, xq, xsc, q, (const __half*)sc, offs, tiles,     \
+                                                              ntiles, N, K);                                      \
+    }
+MOE_MX4(moe_mx4a8, 64, 2)
+MOE_MX4(moe_mx4a8_m32, 32, 2)
 MOE_A4(moe_w4a8_glu_m32, 32, 2, true, 8, false, false)
 MOE_A4(moe_w4a8_m32, 32, 2, false, 8, false, false)
 // Same tiles with int4 activations: the int4 WMMA is double rate and the weight nibbles reach it unmodified.

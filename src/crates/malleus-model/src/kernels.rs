@@ -75,6 +75,8 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "moe_w4a8",
             "moe_w4a8_glu_m128",
             "moe_w4a8_m128",
+            "moe_mx4a8",
+            "moe_mx4a8_m32",
             "moe_w4a4_glu",
             "moe_w4a4_glu_m32",
             "moe_w4a4_m32",
@@ -105,6 +107,14 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
     (
         "nemochonk",
         &[
+            "nc_quant_i8_g",
+            "nc_route",
+            "nc_mx4_slots",
+            "nc_slot_sum",
+            "nc_ix_prep",
+            "nc_ix_key",
+            "nc_ix_score",
+            "nc_ix_topk",
             "nc_wide_read",
             "nc_wide_write",
             "nc_streams_init",

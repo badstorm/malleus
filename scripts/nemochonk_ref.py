@@ -26,6 +26,7 @@ and `<blob-dir>/text/<id>/logits_last.f32`; with `--dump` also every block's str
 import argparse
 import json
 import math
+import random
 import sys
 import time
 from pathlib import Path
@@ -248,6 +249,28 @@ class Model:
         return torch.cat([h @ out_w[i : i + 32768].float().T for i in range(0, out_w.shape[0], 32768)], dim=-1)
 
 
+def long_prompt(tok, effort: str, n: int) -> list[int]:
+    """About `n` tokens of distinct records and a question on an early one: past the indexer's top-k, every query has
+    to choose which earlier keys it reads."""
+    from mistral_common.protocol.instruct.messages import UserMessage
+    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+
+    names = ["Alba", "Bruno", "Chiara", "Dario", "Elena", "Fabio", "Giulia", "Hugo", "Irene", "Jonas", "Karim", "Livia"]
+    cities = ["Lisbon", "Oslo", "Turin", "Quito", "Hanoi", "Perth", "Tunis", "Lyon", "Osaka", "Lima", "Graz", "Cork"]
+    jobs = ["baker", "pilot", "nurse", "welder", "teacher", "chemist", "farmer", "tailor", "judge", "potter"]
+    rng = random.Random(359)
+    lines, i = [], 0
+    while True:
+        i += 1
+        lines.append(f"Entry {i}: {rng.choice(names)} lives in {rng.choice(cities)}, works as a {rng.choice(jobs)}, "
+                     f"and keeps locker code {rng.randrange(1000, 9999)}.")
+        text = "Here is a register.\n" + "\n".join(lines) + "\nWhat is the locker code in entry 3? Answer briefly."
+        req = ChatCompletionRequest(messages=[UserMessage(content=text)], reasoning_effort=effort)
+        ids = tok.encode_chat_completion(req).tokens
+        if len(ids) >= n:
+            return ids
+
+
 def prompts(tok, effort: str) -> list[tuple[str, list[int]]]:
     from mistral_common.protocol.instruct.messages import UserMessage
     from mistral_common.protocol.instruct.request import ChatCompletionRequest
@@ -274,6 +297,8 @@ def main() -> None:
     ap.add_argument("--dump", action="store_true", help="also write every block's streams")
     ap.add_argument("--from-final", action="store_true", help="read the saved final streams and run only the head")
     ap.add_argument("--no-act-quant", action="store_true", help="keep the FP8 linears' inputs unrounded")
+    ap.add_argument("--cut", type=int, help="keep only the first N tokens of every prompt (a causality check)")
+    ap.add_argument("--long", type=int, help="also a prompt of about this many tokens, past the indexer's top-k")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -284,6 +309,10 @@ def main() -> None:
     ck = Checkpoint(args.model, args.device)
     model = Model(ck, params, act_quant=not args.no_act_quant)
     todo = [(pid, ids) for pid, ids in prompts(tok, args.effort) if not args.only or pid in args.only]
+    if args.long:
+        todo.append((f"long-{args.long}", long_prompt(tok, args.effort, args.long)))
+    if args.cut:
+        todo = [(pid, ids[: args.cut]) for pid, ids in todo]
     args.out.mkdir(parents=True, exist_ok=True)
     args.blob_dir.mkdir(parents=True, exist_ok=True)
 

@@ -211,7 +211,18 @@ enum Mixer {
         wk: Linear,
         wv: Linear,
         wo: Linear,
+        ix: Indexer,
     },
+}
+
+/// The sparse attention's indexer: a LayerNorm'd query of `index_heads` x 128, a LayerNorm'd key of 128 cached per
+/// position, and a weight per head.
+struct Indexer {
+    q_norm: (DeviceBuffer, DeviceBuffer),
+    wq: Linear,
+    wk: Linear,
+    k_norm: (DeviceBuffer, DeviceBuffer),
+    weights: DeviceBuffer,
 }
 
 // One per block, built once at load: the size of the larger variant costs nothing.
@@ -233,7 +244,7 @@ struct Moe {
     shortcut: Conn,
     shortcut_norm: DeviceBuffer,
     gate: Linear,
-    bias: Vec<f32>,
+    bias: DeviceBuffer,
     down: Linear,
     up: Linear,
     latent_norm: DeviceBuffer,
@@ -333,6 +344,23 @@ impl Weights {
                     wk: up.linear(src, &format!("{a}.wk"), d, hd)?,
                     wv: up.linear(src, &format!("{a}.wv"), d, hd)?,
                     wo: up.linear(src, &format!("{a}.wo"), hd, nq * d)?,
+                    ix: {
+                        let (ih, idim) = (g.index_heads, g.index_dim);
+                        let ix = format!("{a}.indexer");
+                        let pair = |up: &mut Uploader, n: &str, len: usize| -> Result<(DeviceBuffer, DeviceBuffer)> {
+                            Ok((
+                                up.tensor(src, &format!("{ix}.{n}.weight"), &[len])?,
+                                up.tensor(src, &format!("{ix}.{n}.bias"), &[len])?,
+                            ))
+                        };
+                        Indexer {
+                            q_norm: pair(up, "q_input_norm", hd)?,
+                            wq: up.linear(src, &format!("{ix}.wq_b"), ih * idim, hd)?,
+                            wk: up.linear(src, &format!("{ix}.wk"), idim, hd)?,
+                            k_norm: pair(up, "k_norm", idim)?,
+                            weights: up.tensor(src, &format!("{ix}.weights_proj.weight"), &[ih, hd])?,
+                        }
+                    },
                 }
             };
             let ffn = match spec.ffn {
@@ -369,7 +397,7 @@ impl Weights {
                         shortcut: conn(src, up, &format!("{p}.shortcut_moe_reader"), false)?,
                         shortcut_norm: up.tensor(src, &format!("{p}.shortcut_moe_pre_norm.weight"), &[hd])?,
                         gate: up.linear(src, &format!("{p}.gate"), e, hd)?,
-                        bias: f32_vec(src, &format!("{p}.router_biases"), e)?,
+                        bias: DeviceBuffer::from_slice(&f32_vec(src, &format!("{p}.router_biases"), e)?)?,
                         down: up.linear(src, &format!("{p}.routed_expert_down_proj"), l, hd)?,
                         up: up.linear(src, &format!("{p}.routed_expert_up_proj"), hd, l)?,
                         latent_norm: up.tensor(src, &format!("{p}.routed_expert_norm.weight"), &[l])?,
@@ -455,6 +483,7 @@ pub(crate) fn new_session(model: &Model, max_ctx: usize) -> Result<Session> {
             s.rec.push(DeviceBuffer::zeroed(g.gdp_heads * g.gdp_dv * g.gdp_dk * 4)?);
         } else {
             s.kv.push((f32s(max_ctx * g.mqa_dim)?, f32s(max_ctx * g.mqa_dim)?));
+            s.idx_kb.push(f32s(max_ctx * g.index_dim)?);
         }
     }
     Ok(s)
@@ -466,7 +495,8 @@ pub(crate) fn session_bytes(cfg: &Config, ctx: usize) -> u64 {
     let gdp = cfg.kind.len() as u64 - mqa;
     let per_gdp = (cfg.lin_nk * cfg.lin_dk * 4 + cfg.lin_nv * cfg.lin_dv * 3) as u64 * 3 * 4
         + (cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4) as u64;
-    mqa * 2 * (ctx * cfg.head_dim * 4) as u64 + gdp * per_gdp
+    // K and V, and the indexer's key of 128
+    mqa * (2 * cfg.head_dim + 128) as u64 * ctx as u64 * 4 + gdp * per_gdp
 }
 
 /// The buffers of one forward of `t` rows.
@@ -680,14 +710,84 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                 gemm(&sp.u, &sp.a, wo)?;
                 gi += 1;
             }
-            Mixer::Mqa { wq, wk, wv, wo } => {
+            Mixer::Mqa { wq, wk, wv, wo, ix } => {
                 let (nq, d) = (g.mqa_heads, g.mqa_dim);
-                ensure!(
-                    pos0 + t <= g.index_topk,
-                    "nemochonk: past {} positions the sparse attention needs its indexer, not written yet",
-                    g.index_topk
-                );
                 let (kc, vc) = &sess.kv[mi];
+                let ikc = &sess.idx_kb[mi];
+                // The indexer: its keys are cached from the first position; its selection is needed only once a query
+                // sees more than `topk` keys.
+                let (ih, idim) = (g.index_heads, g.index_dim);
+                gemm(&sp.e, &sp.x, &ix.wk)?;
+                k.get("nc_ix_key").launch(
+                    (t as u32, 1, 1),
+                    (idim as u32, 1, 1),
+                    0,
+                    st,
+                    &[
+                        ikc.into(),
+                        (&sp.e).into(),
+                        (&ix.k_norm.0).into(),
+                        (&ix.k_norm.1).into(),
+                        pos0.into(),
+                        g.index_eps.into(),
+                    ],
+                )?;
+                let sel = if pos0 + t > g.index_topk {
+                    let n = pos0 + t;
+                    let scores = f32s(t * n)?;
+                    let sel = DeviceBuffer::alloc(t * g.index_topk * 4)?;
+                    let wts = f32s(t * ih)?;
+                    k.get("nc_ix_prep").launch(
+                        (t as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        st,
+                        &[
+                            (&sp.f).into(),
+                            (&wts).into(),
+                            (&sp.x).into(),
+                            (&ix.q_norm.0).into(),
+                            (&ix.q_norm.1).into(),
+                            (&ix.weights).into(),
+                            hd.into(),
+                            ih.into(),
+                            ((idim as f32).powf(-0.5) * (ih as f32).powf(-0.5)).into(),
+                            g.index_eps.into(),
+                        ],
+                    )?;
+                    gemm(&sp.e, &sp.f, &ix.wq)?;
+                    k.get("nc_ix_score").launch(
+                        (t as u32, n.div_ceil(64) as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        st,
+                        &[
+                            (&scores).into(),
+                            (&sp.e).into(),
+                            (&wts).into(),
+                            ikc.into(),
+                            ih.into(),
+                            pos0.into(),
+                            n.into(),
+                        ],
+                    )?;
+                    k.get("nc_ix_topk").launch(
+                        (t as u32, 1, 1),
+                        (1024, 1, 1),
+                        0,
+                        st,
+                        &[
+                            (&sel).into(),
+                            (&scores).into(),
+                            pos0.into(),
+                            n.into(),
+                            g.index_topk.into(),
+                        ],
+                    )?;
+                    Some((sel, scores, wts))
+                } else {
+                    None
+                };
                 gemm(&sp.a, &sp.x, wq)?;
                 gemm(&sp.b, &sp.x, wk)?;
                 gemm(&sp.c, &sp.x, wv)?;
@@ -718,10 +818,14 @@ pub(crate) fn forward(model: &Model, sess: &mut Session, tokens: &[u32], n_logit
                         nq.into(),
                         pos0.into(),
                         (d as f32).powf(-0.5).into(),
-                        Arg::Ptr(0),
-                        0i32.into(),
+                        sel.as_ref().map_or(Arg::Ptr(0), |(s, _, _)| s.into()),
+                        (if sel.is_some() { g.index_topk } else { 0 }).into(),
                     ],
                 )?;
+                // the selection's buffers live until the stream has used them
+                if sel.is_some() {
+                    st.synchronize()?;
+                }
                 gemm(&sp.u, &sp.d, wo)?;
                 mi += 1;
             }
@@ -798,84 +902,55 @@ fn routed(model: &Model, sp: &Step, g: &Geometry, m: &Moe, t: usize) -> Result<(
     let (e, l, eh, topk) = (g.experts, g.latent, g.expert_hidden, g.top_k);
     model.gemm(st, &sp.xr, &sp.xh, &sp.xsc, &sp.b, Act::X(&sp.sc), &m.gate, t, false)?;
     model.gemm(st, &sp.xr, &sp.xh, &sp.xsc, &sp.c, Act::X(&sp.sc), &m.down, t, false)?;
-    st.synchronize()?;
-    let logits: Vec<f32> = sp.b.download(t * e)?;
-    // Per expert, its token rows and their weights.
-    let mut by: Vec<Vec<(i32, f32)>> = vec![Vec::new(); e];
-    for r in 0..t {
-        let row = &logits[r * e..(r + 1) * e];
-        let score: Vec<f32> = row.iter().map(|x| 1.0 / (1.0 + (-x).exp())).collect();
-        let mut idx: Vec<usize> = (0..e).collect();
-        idx.sort_by(|&a, &b| (score[b] + m.bias[b]).total_cmp(&(score[a] + m.bias[a])));
-        let top = &idx[..topk];
-        let sum: f32 = top.iter().map(|&i| score[i]).sum();
-        for &i in top {
-            by[i].push((r as i32, score[i] / sum * g.routed_scale));
-        }
-    }
-    let mut rows = Vec::with_capacity(t * topk);
-    let mut wts = Vec::with_capacity(t * topk);
-    let mut runs = Vec::new();
-    for (x, list) in by.iter().enumerate() {
-        if list.is_empty() {
-            continue;
-        }
-        runs.push((x, rows.len(), list.len()));
-        for &(r, wt) in list {
-            rows.push(r);
-            wts.push(wt);
-        }
-    }
-    let rows_d = DeviceBuffer::from_slice(&rows)?;
-    let wts_d = DeviceBuffer::from_slice(&wts)?;
+    let r = t * topk;
+    let ids = DeviceBuffer::alloc(r * 4)?;
+    let wts = f32s(r)?;
+    model.k.get("nc_route").launch(
+        (t as u32, 1, 1),
+        (256, 1, 1),
+        0,
+        st,
+        &[
+            (&ids).into(),
+            (&wts).into(),
+            (&sp.b).into(),
+            (&m.bias).into(),
+            e.into(),
+            topk.into(),
+            g.routed_scale.into(),
+        ],
+    )?;
+    let hidden = f32s(r * eh)?;
+    let slots = f32s(r * l)?;
     let acc = f32s(t * l)?;
-    let zero = vec![0f32; t * l];
-    let mut acc = acc;
-    acc.upload(&zero)?;
-    for &(x, off, n) in &runs {
-        let (q1, s1) = &m.w1;
-        let (q2, s2) = &m.w2;
-        model.k.get("nc_mxfp4_gemv").launch(
-            ((eh / 8) as u32, n as u32, 1),
+    for (out, x, (q, sc), n, k, mode) in [(&hidden, &sp.c, &m.w1, eh, l, 1i32), (&slots, &hidden, &m.w2, l, eh, 3)] {
+        model.k.get("nc_mx4_slots").launch(
+            ((n / 8) as u32, r as u32, 1),
             (256, 1, 1),
             0,
             st,
             &[
-                (&sp.d).into(),
-                (&sp.c).into(),
-                ptr(&rows_d, off * 4),
-                Arg::Ptr(0),
-                Arg::Ptr(0),
-                ptr(q1, x * eh * l / 2),
-                ptr(s1, x * eh * l / 32),
+                out.into(),
+                x.into(),
+                (&ids).into(),
+                (&wts).into(),
+                q.into(),
+                sc.into(),
+                r.into(),
                 n.into(),
-                eh.into(),
-                l.into(),
-                1i32.into(),
+                k.into(),
+                mode.into(),
                 g.clamp.into(),
-            ],
-        )?;
-        model.k.get("nc_mxfp4_gemv").launch(
-            ((l / 8) as u32, n as u32, 1),
-            (256, 1, 1),
-            0,
-            st,
-            &[
-                (&acc).into(),
-                (&sp.d).into(),
-                Arg::Ptr(0),
-                ptr(&rows_d, off * 4),
-                ptr(&wts_d, off * 4),
-                ptr(q2, x * l * eh / 2),
-                ptr(s2, x * l * eh / 32),
-                n.into(),
-                l.into(),
-                eh.into(),
-                2i32.into(),
-                g.clamp.into(),
+                topk.into(),
             ],
         )?;
     }
+    model.ew(
+        st,
+        "nc_slot_sum",
+        t * l,
+        &[(&acc).into(), (&slots).into(), t.into(), l.into(), topk.into()],
+    )?;
     model.k.get("nc_rmsnorm").launch(
         (t as u32, 1, 1),
         (256, 1, 1),
