@@ -1295,6 +1295,13 @@ impl Worker {
                     cached.len(),
                     req.snapshot_at
                 );
+                // Where the two part: the tokens on each side say which re-rendered text diverged (#351).
+                let at = |t: &[u32]| t[lcp.min(t.len())..(lcp + 12).min(t.len())].to_vec();
+                eprintln!(
+                    "  diverge at {lcp}: prompt {:?} cached {:?}",
+                    at(prompt),
+                    at(&cached[..])
+                );
                 for (toks, snap) in snaps.iter() {
                     eprintln!(
                         "  snap toks {} len {} restorable {} prefix {}",
