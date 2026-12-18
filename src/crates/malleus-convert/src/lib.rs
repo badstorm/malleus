@@ -16,6 +16,7 @@ pub mod codebook;
 pub mod deepseek;
 pub mod dequant;
 pub mod grid;
+pub mod nemochonk;
 
 use anyhow::{Context, Result, bail, ensure};
 use malleus_gguf::fpquant::{MXFP8_BLOCK, NVFP4_BLOCK, mxfp8_rows, nvfp4_rows};
@@ -1106,6 +1107,11 @@ fn plan(
 }
 
 pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str)) -> Result<()> {
+    // NemoChonk (Mistral 5) ships `params.json` and consolidated shards, and keeps its experts in MXFP4: its own
+    // converter, which takes none of the generic options.
+    if nemochonk::is_release(model_dir) {
+        return nemochonk::convert(model_dir, out, log);
+    }
     let st = SafeTensors::open_dir(model_dir)?;
     let mut names: Vec<String> = st.names().into_iter().map(String::from).collect();
     names.sort();
