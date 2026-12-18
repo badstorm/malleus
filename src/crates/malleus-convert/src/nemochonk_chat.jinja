@@ -1,0 +1,43 @@
+{#- NemoChonk-Nano (Mistral 5, Tekken v15): the prompt mistral-common builds for a chat request.
+    A leading system message, then the tools, then the reasoning setting, then the turns; reasoning effort is one
+    of low, high (the default) and max; an assistant turn keeps its reasoning ([THINK]...[/THINK]) in the history;
+    a trailing assistant message is continued (no </s>). -#}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort else 'high' -%}
+{%- if effort not in ['low', 'high', 'max'] -%}
+{{- raise_exception("reasoning_effort must be 'low', 'high' or 'max', not '" ~ effort ~ "'") -}}
+{%- endif -%}
+{%- macro text(content) -%}
+{%- if content is string -%}{{ content }}
+{%- elif content -%}{%- for c in content -%}{%- if c.type == 'text' -%}{{ c.text }}{%- elif c.type in ['image', 'image_url'] -%}[IMG]{%- endif -%}{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+<s>
+{%- set first = 0 -%}
+{%- if messages and messages[0].role == 'system' -%}
+[SYSTEM_PROMPT]{{ text(messages[0].content) }}[/SYSTEM_PROMPT]
+{%- set first = 1 -%}
+{%- endif -%}
+{%- if tools -%}
+[AVAILABLE_TOOLS]{{ tools|tojson }}[/AVAILABLE_TOOLS]
+{%- endif -%}
+[MODEL_SETTINGS]{"reasoning_effort": "{{ effort }}"}[/MODEL_SETTINGS]
+{%- for m in messages[first:] -%}
+{%- if m.role == 'user' -%}
+[INST]{{ text(m.content) }}[/INST]
+{%- elif m.role == 'system' -%}
+[SYSTEM_PROMPT]{{ text(m.content) }}[/SYSTEM_PROMPT]
+{%- elif m.role == 'assistant' -%}
+{%- set thinking = m.reasoning_content if m.reasoning_content is defined and m.reasoning_content else (m.thinking if m.thinking is defined and m.thinking else '') -%}
+{%- if thinking -%}[THINK]{{ thinking }}[/THINK]{%- endif -%}
+{{- text(m.content) -}}
+{%- if m.tool_calls is defined and m.tool_calls -%}
+{%- for call in m.tool_calls -%}
+{%- set f = call.function if call.function is defined else call -%}
+[TOOL_CALLS]{{ f.name }}[ARGS]{{ f.arguments if f.arguments is string else f.arguments|tojson }}
+{%- endfor -%}
+{%- endif -%}
+{%- if not loop.last or add_generation_prompt -%}</s>{%- endif -%}
+{%- elif m.role == 'tool' -%}
+[TOOL_RESULTS]{{ text(m.content) }}[/TOOL_RESULTS]
+{%- endif -%}
+{%- endfor -%}

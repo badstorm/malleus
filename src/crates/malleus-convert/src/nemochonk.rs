@@ -23,6 +23,9 @@ use malleus_gguf::{DType, TensorSource};
 
 use crate::quantize_mls8;
 
+/// The chat template: the prompt the release's own tokenizer (Tekken v15) builds for a chat request.
+pub const CHAT_TEMPLATE: &str = include_str!("nemochonk_chat.jinja");
+
 /// The architecture name the file carries.
 pub const ARCH: &str = "nemochonk";
 
@@ -262,7 +265,15 @@ pub fn convert(model_dir: &Path, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
         Value::U32(malleus_gguf::quant::LAYOUT_VERSION),
     );
     w.meta("malleus.hadamard_seed", Value::U64(malleus_gguf::quant::HADAMARD_SEED));
-    w.meta("malleus.params", Value::Str(params));
+    // The engine reads a config with a `model_type`: the release's `params.json`, tagged.
+    let mut cfg: serde_json::Value = serde_json::from_str(&params).context("params.json")?;
+    cfg["model_type"] = serde_json::json!(ARCH);
+    w.meta("malleus.hf_config", Value::Str(serde_json::to_string(&cfg)?));
+    w.meta(
+        "tokenizer.huggingface.json",
+        Value::Str(crate::tekken::tokenizer_json(&tekken)?),
+    );
+    w.meta("tokenizer.chat_template", Value::Str(CHAT_TEMPLATE.to_string()));
     w.meta("tokenizer.tekken.json", Value::Str(tekken));
 
     let mut bytes = 0usize;

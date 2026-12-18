@@ -17,6 +17,7 @@ pub mod deepseek;
 pub mod dequant;
 pub mod grid;
 pub mod nemochonk;
+pub mod tekken;
 
 use anyhow::{Context, Result, bail, ensure};
 use malleus_gguf::fpquant::{MXFP8_BLOCK, NVFP4_BLOCK, mxfp8_rows, nvfp4_rows};
