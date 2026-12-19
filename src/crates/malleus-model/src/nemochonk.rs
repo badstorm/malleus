@@ -184,6 +184,7 @@ pub(crate) fn config(cfg: &Value) -> Result<Config> {
         inkling2: None,
         deepseek: None,
         nemochonk: Some(g),
+        muse: None,
     })
 }
 

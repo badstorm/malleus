@@ -20,6 +20,7 @@ pub mod layer;
 pub mod ling3;
 pub mod memplan;
 pub mod mrope;
+pub mod muse;
 pub mod nemochonk;
 pub mod nemochonk_vision;
 pub mod qwen35;

@@ -206,6 +206,7 @@ pub(crate) fn config(cfg: &Value, generation_config: Option<&str>) -> Result<Con
         inkling2: Some(inkling2),
         deepseek: None,
         nemochonk: None,
+        muse: None,
     };
     c.validate()?;
     Ok(c)

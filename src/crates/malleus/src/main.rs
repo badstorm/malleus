@@ -599,7 +599,15 @@ fn open_converted(path: &Path) -> Result<Gguf> {
     anyhow::ensure!(
         matches!(
             arch,
-            "qwen35" | "qwen4" | "qwen4exp" | "ling3" | "hy4" | "inkling2" | "deepseek_v41" | "nemochonk"
+            "qwen35"
+                | "qwen4"
+                | "qwen4exp"
+                | "ling3"
+                | "hy4"
+                | "inkling2"
+                | "deepseek_v41"
+                | "nemochonk"
+                | "muse_glimmer"
         ),
         "unsupported model family `{arch}`"
     );
@@ -854,7 +862,11 @@ fn load_model(path: &Path) -> Result<Model> {
         // graph has no vision span yet (issue #121).
         if matches!(
             m.cfg.family,
-            Family::Hy4 | Family::Inkling2 | Family::Deepseek41 | Family::Nemochonk
+            Family::Hy4
+                | Family::Inkling2
+                | Family::Deepseek41
+                | Family::Nemochonk
+                | Family::Muse
         ) {
             return Ok(());
         }
