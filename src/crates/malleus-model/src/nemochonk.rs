@@ -1057,21 +1057,43 @@ fn mqa(
             ],
         )?;
         gemm(model, sp, &sp.e, &sp.f, &a.ix.wq, t)?;
-        k.get("nc_ix_score").launch(
-            (t as u32, n.div_ceil(64) as u32, 1),
-            (256, 1, 1),
-            0,
-            st,
-            &[
-                scores.into(),
-                (&sp.e).into(),
-                wts.into(),
-                ikc.into(),
-                ih.into(),
-                pos0.into(),
-                n.into(),
-            ],
-        )?;
+        // a prompt chunk scores 16 rows a block, so a key is read once per 16 queries; a step or a verify, one row
+        if t >= 16 && std::env::var("NC_IXT").map_or(true, |v| v != "0") {
+            const KT: usize = 8;
+            k.get("nc_ix_score_t").launch(
+                (n.div_ceil(32 * KT) as u32, t.div_ceil(16) as u32, 1),
+                (512, 1, 1),
+                0,
+                st,
+                &[
+                    scores.into(),
+                    (&sp.e).into(),
+                    wts.into(),
+                    ikc.into(),
+                    ih.into(),
+                    pos0.into(),
+                    n.into(),
+                    t.into(),
+                    KT.into(),
+                ],
+            )?;
+        } else {
+            k.get("nc_ix_score").launch(
+                (t as u32, n.div_ceil(64) as u32, 1),
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    scores.into(),
+                    (&sp.e).into(),
+                    wts.into(),
+                    ikc.into(),
+                    ih.into(),
+                    pos0.into(),
+                    n.into(),
+                ],
+            )?;
+        }
         k.get("nc_ix_topk").launch(
             (t as u32, 1, 1),
             (1024, 1, 1),

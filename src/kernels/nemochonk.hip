@@ -343,6 +343,63 @@ extern "C" __global__ void __launch_bounds__(256) nc_ix_score(float* score, cons
     }
 }
 
+// nc_ix_score with 16 query rows resident and `kt` tiles of 32 keys per block: a key is read once per 16 queries
+// instead of once per query. Each thread sums one (query, key) pair over c in the same order, and the heads in the
+// same order, so the scores are nc_ix_score's bit for bit. nh <= 4.
+#define NC_IXQ 16
+#define NC_IXK 32
+extern "C" __global__ void __launch_bounds__(512) nc_ix_score_t(float* score, const float* q, const float* wts,
+                                                                const float* keys, int nh, int pos0, int stride,
+                                                                int T, int kt) {
+    constexpr int D = 128;
+    __shared__ float qs[NC_IXQ * 4 * D];
+    __shared__ float ks[NC_IXK][D + 1];
+    __shared__ float ws[NC_IXQ * 4];
+    const int tid = threadIdx.x, t0 = blockIdx.y * NC_IXQ;
+    const int ql = tid / NC_IXK, kl = tid % NC_IXK, t = t0 + ql;
+    const int nmax = pos0 + min(t0 + NC_IXQ, T);  // keys of the tile's last row
+    const int k0 = blockIdx.x * kt * NC_IXK;
+    if (k0 >= nmax) return;
+    for (int i = tid; i < NC_IXQ * nh * D; i += 512) {
+        const int r = i / (nh * D);
+        qs[r * 4 * D + i % (nh * D)] = t0 + r < T ? q[(size_t)(t0 + r) * nh * D + i % (nh * D)] : 0.f;
+    }
+    for (int i = tid; i < NC_IXQ * nh; i += 512) {
+        const int r = i / nh;
+        ws[r * 4 + i % nh] = t0 + r < T ? wts[(size_t)(t0 + r) * nh + i % nh] : 0.f;
+    }
+    const int n = t < T ? pos0 + t + 1 : 0;
+    const float* qr = qs + ql * 4 * D;
+    for (int s0 = k0; s0 < min(nmax, k0 + kt * NC_IXK); s0 += NC_IXK) {
+        __syncthreads();
+        for (int i = tid; i < NC_IXK * D / 4; i += 512) {
+            const int r = i / (D / 4), c = (i % (D / 4)) * 4;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (s0 + r < nmax) v = *(const float4*)(keys + (size_t)(s0 + r) * D + c);
+            ks[r][c] = v.x;
+            ks[r][c + 1] = v.y;
+            ks[r][c + 2] = v.z;
+            ks[r][c + 3] = v.w;
+        }
+        __syncthreads();
+        const int s = s0 + kl;
+        if (s >= n) continue;
+        // nc_ix_score's arithmetic: the dot as fmas, the weighted product rounded before the head sum (it goes
+        // through LDS there), so no contraction here
+        {
+#pragma clang fp contract(off)
+            float sc = 0.f;
+            for (int h = 0; h < nh; ++h) {
+                float d = 0.f;
+                for (int c = 0; c < D; ++c) d = __builtin_fmaf(qr[h * D + c], ks[kl][c], d);
+                const float p = fmaxf(d, 0.f) * ws[ql * 4 + h];
+                sc = sc + p;
+            }
+            score[(size_t)t * stride + s] = sc;
+        }
+    }
+}
+
 __device__ __forceinline__ uint32_t ord_key(float f) {
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
