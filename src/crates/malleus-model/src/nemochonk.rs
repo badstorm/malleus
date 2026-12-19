@@ -633,6 +633,17 @@ pub(crate) fn session_bytes(cfg: &Config, ctx: usize) -> u64 {
     (mqa + 1) * (2 * cfg.head_dim * 2 + 128 * 4) as u64 * (ctx as u64 + 32) + gdp * per_gdp + spec
 }
 
+/// Up to this many rows (a decode step, a speculative verify) the sparse attention splits each query's keys over
+/// blocks of GATHER_SPLIT_KEYS: one query alone would otherwise run on one block of one CU (#371). The serial step
+/// and the verify rows take the same path, so `spec-exact` stays bit-identical.
+const GATHER_SPLIT_ROWS: usize = 16;
+const GATHER_SPLIT_KEYS: usize = 64;
+
+/// How many splits a query's key list needs: it holds at most `index_topk` keys.
+fn gather_splits(g: &Geometry) -> usize {
+    g.index_topk.div_ceil(GATHER_SPLIT_KEYS)
+}
+
 /// The buffers of a forward of up to `cap` rows.
 struct Step {
     cap: usize,
@@ -660,6 +671,8 @@ struct Step {
     // the keys each query reads, and the list 0, 1, ... of the queries that read every earlier key
     ix_cnt: DeviceBuffer,
     ix_all: DeviceBuffer,
+    // the sparse attention's per-split partials, for a forward of at most GATHER_SPLIT_ROWS rows
+    attn_part: DeviceBuffer,
     s: DeviceBuffer,
     x: DeviceBuffer,
     sc: DeviceBuffer,
@@ -711,6 +724,7 @@ impl Step {
                 b.upload(&(0..g.index_topk as i32).collect::<Vec<_>>())?;
                 b
             },
+            attn_part: f32s(t.min(GATHER_SPLIT_ROWS) * g.mqa_heads * gather_splits(g) * (g.mqa_dim + 2))?,
             s: f32s(t * 3 * g.hidden)?,
             x: f32s(t * g.hidden)?,
             sc: f32s(t * g.hidden)?,
@@ -1146,28 +1160,65 @@ fn mqa(
     )?;
     // all 16 query heads of a row share its one K/V head: they are the rows of the WMMA tiles (#359)
     let (list, stride) = sel.map_or((&sp.ix_all, 0), |s| (s, g.index_topk));
-    k.get("attention_gather_q1").launch(
-        (t as u32, 1, 1),
-        (128, 1, 1),
-        0,
-        st,
-        &[
-            (&sp.d).into(),
-            (&sp.a).into(),
-            kc.into(),
-            vc.into(),
-            list.into(),
-            (&sp.ix_cnt).into(),
-            t.into(),
-            pos0.into(),
-            (max_ctx.div_ceil(32) * 32).into(),
-            nq.into(),
-            1usize.into(),
-            stride.into(),
-            1usize.into(),
-            (d as f32).powf(-0.5).into(),
-        ],
-    )?;
+    let ctx_pad = max_ctx.div_ceil(32) * 32;
+    let scale = (d as f32).powf(-0.5);
+    if t <= GATHER_SPLIT_ROWS {
+        let ns = gather_splits(g);
+        k.get("attention_gather_q1s").launch(
+            (t as u32, 1, ns as u32),
+            (128, 1, 1),
+            0,
+            st,
+            &[
+                (&sp.attn_part).into(),
+                (&sp.a).into(),
+                kc.into(),
+                vc.into(),
+                list.into(),
+                (&sp.ix_cnt).into(),
+                t.into(),
+                pos0.into(),
+                ctx_pad.into(),
+                nq.into(),
+                1usize.into(),
+                stride.into(),
+                1usize.into(),
+                scale.into(),
+                GATHER_SPLIT_KEYS.into(),
+                ns.into(),
+            ],
+        )?;
+        k.get("attention_combine").launch(
+            ((t * nq) as u32, 1, 1),
+            (d as u32, 1, 1),
+            0,
+            st,
+            &[(&sp.d).into(), (&sp.attn_part).into(), ns.into()],
+        )?;
+    } else {
+        k.get("attention_gather_q1").launch(
+            (t as u32, 1, 1),
+            (128, 1, 1),
+            0,
+            st,
+            &[
+                (&sp.d).into(),
+                (&sp.a).into(),
+                kc.into(),
+                vc.into(),
+                list.into(),
+                (&sp.ix_cnt).into(),
+                t.into(),
+                pos0.into(),
+                ctx_pad.into(),
+                nq.into(),
+                1usize.into(),
+                stride.into(),
+                1usize.into(),
+                scale.into(),
+            ],
+        )?;
+    }
     gemm(model, sp, &sp.u, &sp.d, &a.wo, t)?;
     Ok(())
 }
