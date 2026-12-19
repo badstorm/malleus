@@ -150,12 +150,24 @@ def load_on_gpu(model_dir: str):
     cfg = AutoConfig.from_pretrained(model_dir)
     if cfg.model_type.startswith("inkling2"):
         return load_inkling2_on_gpu(model_dir)
+    if cfg.model_type == "muse_glimmer":
+        # Muse's loader is a conditional-generation class, so the generic auto mapping cannot load it.
+        from transformers import MuseGlimmerForConditionalGeneration
+        with torch.device("cuda"):
+            model = MuseGlimmerForConditionalGeneration.from_config(cfg, dtype=torch.bfloat16)
+        return copy_shards_to_device(model, model_dir, "cuda")
     with torch.device("cuda"):
         model = AutoModelForImageTextToText.from_config(cfg, dtype=torch.bfloat16)
+    return copy_shards_to_device(model, model_dir, "cuda")
+
+
+def copy_shards_to_device(model, model_dir: str, device: str):
+    from safetensors import safe_open
+
     params = dict(model.named_parameters())
     loaded = set()
     for f in sorted(Path(model_dir).glob("*.safetensors")):
-        with safe_open(str(f), framework="pt", device="cuda:0") as st:
+        with safe_open(str(f), framework="pt", device=device) as st:
             for k in st.keys():
                 if k.startswith("mtp."):
                     continue
@@ -167,6 +179,20 @@ def load_on_gpu(model_dir: str):
     missing = set(params) - loaded
     if missing:
         raise KeyError(f"parameters not in checkpoint: {sorted(missing)[:5]}")
+    model.eval()
+    return model
+
+
+def load_on_cpu(model_dir: str):
+    """The bf16 reference on the host, for a machine without a supported torch GPU."""
+    from transformers import AutoConfig, AutoModelForImageTextToText
+
+    cfg = AutoConfig.from_pretrained(model_dir)
+    if cfg.model_type == "muse_glimmer":
+        from transformers import MuseGlimmerForConditionalGeneration
+        model = MuseGlimmerForConditionalGeneration.from_pretrained(model_dir, dtype=torch.bfloat16)
+    else:
+        model = AutoModelForImageTextToText.from_pretrained(model_dir, dtype=torch.bfloat16)
     model.eval()
     return model
 
@@ -312,8 +338,22 @@ def save_f32(path: Path, t: torch.Tensor):
     t.detach().float().cpu().contiguous().numpy().tofile(path)
 
 
+class _TokenizerAsProcessor:
+    """Expose a tokenizer through the processor's `.tokenizer`/`.apply_chat_template` shape for text-only runs."""
+
+    def __init__(self, tok):
+        self.tokenizer = tok
+
+    def apply_chat_template(self, *a, **kw):
+        return self.tokenizer.apply_chat_template(*a, **kw)
+
+    def __call__(self, *a, **kw):
+        return self.tokenizer(*a, **kw)
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--cpu", action="store_true", help="run the bf16 reference on the host instead of a torch GPU")
     ap.add_argument("--model", default="/models/Qwen3.8-27B")
     ap.add_argument("--out", default="golden/qwen38-27b")
     ap.add_argument("--blob-dir", default="/golden/qwen38-27b")
@@ -339,7 +379,14 @@ def main():
     out, blob = Path(args.out), Path(args.blob_dir)
     out.mkdir(parents=True, exist_ok=True)
     blob.mkdir(parents=True, exist_ok=True)
-    proc = AutoProcessor.from_pretrained(args.model)
+    proc = None
+    if args.skip_images:
+        # Text only: the tokenizer renders the chat template and avoids the image processor's optional
+        # vision deps. Normalize `proc.tokenizer` -> itself so the text path below reads unchanged.
+        from transformers import AutoTokenizer
+        proc = _TokenizerAsProcessor(AutoTokenizer.from_pretrained(args.model))
+    else:
+        proc = AutoProcessor.from_pretrained(args.model)
     if args.tower_only:
         # The tower alone: sharp fixtures without the 40 GB the whole reference needs, and the text entries of an
         # earlier run stay where they are.
@@ -364,11 +411,13 @@ def main():
         print("done", flush=True)
         return
     t0 = time.time()
-    model = load_on_gpu(args.model)
+    model = load_on_cpu(args.model) if args.cpu else load_on_gpu(args.model)
+    device = "cpu" if args.cpu else "cuda"
     if args.loop_passes is not None and hasattr(model.config, "text_config"):
         model.config.text_config.loop_num_passes = args.loop_passes
         model.model.language_model.config.loop_num_passes = args.loop_passes
     inkling2 = model.config.model_type.startswith("inkling2")
+    muse = model.config.model_type == "muse_glimmer"
     print(f"loaded in {time.time() - t0:.0f}s", flush=True)
 
     meta = {"transformers": transformers.__version__, "torch": torch.__version__, "dtype": "bfloat16", "text": [], "images": []}
@@ -378,10 +427,13 @@ def main():
                 ids = proc.tokenizer(RAW_TEXT, return_tensors="pt").input_ids
             else:
                 msgs = [{"role": "user", "content": text}]
-                ids = proc.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False,
-                                               reasoning_effort=args.reasoning_effort,
-                                               tokenize=True, return_tensors="pt", return_dict=True)["input_ids"]
-            ids = ids.to("cuda")
+                # Muse's template rejects enable_thinking=False and an unset reasoning_effort; render at a fixed
+                # effort so the golden ids are reproducible and match what the port renders for the same prompt.
+                kwargs = ({"reasoning_effort": args.reasoning_effort or "low"} if muse else
+                          {"enable_thinking": False, "reasoning_effort": args.reasoning_effort})
+                ids = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True,
+                                               return_tensors="pt", return_dict=True, **kwargs)["input_ids"]
+            ids = ids.to(device)
             logits = model(input_ids=ids).logits[0].float()
             save_f32(blob / "text" / pid / "logits_last.f32", logits[-1])
             lp = torch.log_softmax(logits, -1)
