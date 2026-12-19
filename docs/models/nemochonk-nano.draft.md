@@ -2,7 +2,7 @@
 
 **Not published.** The file names and the numbers below are work in progress (#359), not a download.
 
-`mistralai/NemoChonk-Nano-95B-A7B-Preview` (Mistral 5 Nano), Apache-2.0: a 95B / 7B-active hybrid. 40 blocks of one
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` (Mistral 5 Nano), under the Mistral 5 Ecosystem Open-Weight License (a modified MIT: attribution in every copy, and a separate commercial license from Mistral for a model-as-a-service business or above 1 billion USD of yearly revenue): a 95B / 7B-active hybrid. 40 blocks of one
 mixer and at most one feed-forward: 32 Gated DeltaProduct mixers (24 heads, three Householder steps) and 8 sparse
 MQA mixers (16 query heads, one K/V head of 256, no positions, a ReLU indexer that keeps 2048 keys per query past
 2048 tokens), a latent MoE (512 experts, 10 active, latent 768) on 28 blocks and a dense feed-forward on 4, joined by
