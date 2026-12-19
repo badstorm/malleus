@@ -559,46 +559,91 @@ extern "C" __global__ void __launch_bounds__(256) nc_route(int* ids, float* wts,
     }
 }
 
+typedef _Float16 nc_h2 __attribute__((ext_vector_type(2)));
+
+// Bytes k of a word of e2m1 codes as two fp16 scaled by 2^-14: the code's three magnitude bits land on the fp16
+// exponent and top mantissa bit (code 1 is a subnormal), so the dot needs no table (#359).
+__device__ __forceinline__ nc_h2 mx4_h2(uint32_t v, int k) {
+    const uint32_t u = v >> (8 * k);
+    const uint32_t h = ((u & 7u) << 9) | ((u & 8u) << 12) | ((u & 0x70u) << 21) | ((u & 0x80u) << 24);
+    return __builtin_bit_cast(nc_h2, h);
+}
+
 // The routed projection of every slot r = token * topk + k with expert ids[r]: mode 1 reads x[r / topk] and stores the
-// clamped squared ReLU (the up projection), mode 3 reads x[r] and stores wts[r] * value (the down projection). One
-// warp per output, as nc_mxfp4_gemv; `q` [E, N, K/2], `s` [E, N, K/32].
-extern "C" __global__ void __launch_bounds__(256) nc_mx4_slots(float* out, const float* x, const int* ids,
-                                                               const float* wts, const uint8_t* q, const uint8_t* s,
-                                                               int R, int N, int K, int mode, float clamp, int topk) {
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int n = blockIdx.x * 8 + warp;
+// clamped squared ReLU (the up projection), mode 3 reads x[r] and stores wts[r] * value (the down projection); `q`
+// [E, N, K/2], `s` [E, N, K/32]. x is staged in LDS as fp16, each wave on 4 rows: 32 rows of one expert a block.
+// The first pair on an expert computes every pair on it, so a verify reads each expert once; a pair's sums do not
+// depend on the others, so a verify row is the single-row step bit for bit (#359). K <= 4096, at most 16 pairs on an
+// expert.
+#define NC_XS 2
+extern "C" __global__ void __launch_bounds__(256) nc_mx4_slots_h(float* out, const float* x, const int* ids,
+                                                                 const float* wts, const uint8_t* q, const uint8_t* s,
+                                                                 int R, int N, int K, int mode, float clamp, int topk) {
+    __shared__ nc_h2 xs[NC_XS][2048];
+    __shared__ int pairs[16];
+    __shared__ int npairs;
     const int r = blockIdx.y;
-    if (n >= N || r >= R) return;
-    const size_t e = ids[r];
-    const float* xr = x + (size_t)(mode == 1 ? r / topk : r) * K;
-    const uint8_t* qn = q + (e * N + n) * (K / 2);
-    const uint8_t* sn = s + (e * N + n) * (K / 32);
-    float acc = 0.f;
-    for (int g = lane; g < K / 32; g += 32) {
-        const float sc = __uint_as_float(((uint32_t)sn[g]) << 23);
-        const uint4* qb = (const uint4*)(qn + g * 16);
-        const uint4 qv = *qb;
-        const uint32_t wq[4] = {qv.x, qv.y, qv.z, qv.w};
-        const float4* xb = (const float4*)(xr + g * 32);
-        float part = 0.f;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float4 a = xb[2 * j], b = xb[2 * j + 1];
-            const uint32_t v = wq[j];
-            part += e2m1(v & 15) * a.x + e2m1((v >> 4) & 15) * a.y + e2m1((v >> 8) & 15) * a.z +
-                    e2m1((v >> 12) & 15) * a.w + e2m1((v >> 16) & 15) * b.x + e2m1((v >> 20) & 15) * b.y +
-                    e2m1((v >> 24) & 15) * b.z + e2m1(v >> 28) * b.w;
-        }
-        acc += part * sc;
+    const int ex = ids[r];
+    if (threadIdx.x == 0) {
+        int c = 0;
+        for (int i = 0; i < R && c >= 0; ++i)
+            if (ids[i] == ex) c = i < r ? -1 : (pairs[c] = i, c + 1);
+        npairs = c < 0 ? 0 : c;
     }
-    acc = warp_sum32(acc);
-    if (lane) return;
-    if (mode == 1) {
-        const float c = clamp * tanhf(acc / clamp);
-        const float v = c > 0.f ? c : 0.f;
-        out[(size_t)r * N + n] = v * v;
-    } else {
-        out[(size_t)r * N + n] = wts[r] * acc;
+    __syncthreads();
+    const int cnt = npairs;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const size_t e = ex;
+    for (int c0 = 0; c0 < cnt; c0 += NC_XS) {
+        const int m = min(NC_XS, cnt - c0);
+        __syncthreads();
+        for (int j = 0; j < m; ++j) {
+            const int p = pairs[c0 + j];
+            const float* xr = x + (size_t)(mode == 1 ? p / topk : p) * K;
+            for (int i = threadIdx.x; i < K / 2; i += 256) {
+                const float2 v = ((const float2*)xr)[i];
+                xs[j][i] = nc_h2{(_Float16)v.x, (_Float16)v.y};
+            }
+        }
+        __syncthreads();
+        for (int jn = 0; jn < 4; ++jn) {
+            const int n = blockIdx.x * 32 + warp * 4 + jn;
+            if (n >= N) break;
+            const uint8_t* qn = q + (e * N + n) * (K / 2);
+            const uint8_t* sn = s + (e * N + n) * (K / 32);
+            float acc[NC_XS] = {};
+            for (int g = lane; g < K / 32; g += 32) {
+                const float sc = __uint_as_float(((uint32_t)sn[g]) << 23) * 16384.f;
+                const uint4 qv = *(const uint4*)(qn + g * 16);
+                const uint32_t wq[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+                for (int j = 0; j < NC_XS; ++j) {
+                    if (j >= m) break;
+                    const nc_h2* xb = xs[j] + g * 16;
+                    float part = 0.f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+                            part = __builtin_amdgcn_fdot2(mx4_h2(wq[i], k), xb[4 * i + k], part, false);
+                    acc[j] += part * sc;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NC_XS; ++j) {
+                if (j >= m) break;
+                const float a = warp_sum32(acc[j]);
+                if (lane) continue;
+                const int p = pairs[c0 + j];
+                if (mode == 1) {
+                    const float c = clamp * tanhf(a / clamp);
+                    const float v = c > 0.f ? c : 0.f;
+                    out[(size_t)p * N + n] = v * v;
+                } else {
+                    out[(size_t)p * N + n] = wts[p] * a;
+                }
+            }
+        }
     }
 }
 

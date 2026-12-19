@@ -114,7 +114,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "nc_cat2",
             "nc_add",
             "nc_route",
-            "nc_mx4_slots",
+            "nc_mx4_slots_h",
             "nc_slot_sum",
             "nc_ix_prep",
             "nc_ix_key",

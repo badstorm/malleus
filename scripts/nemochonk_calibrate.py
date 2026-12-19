@@ -73,6 +73,14 @@ def samples(tok, src: dict, n: int, length: int, seed: int) -> list[list[int]]:
     return out
 
 
+def unpack(packed, scales):
+    """The dequantized rotated weights of a `pack`ed tensor: signed 4-bit codes times their group's scale."""
+    lo, hi = (packed & 0xF).to(torch.int8), (packed >> 4).to(torch.int8)
+    q = torch.stack([lo, hi], -1).flatten(-2)
+    q = ((q ^ 8) - 8).float()
+    return q * scales.float().repeat_interleave(BLOCK, 1)
+
+
 class Calibrating(Model):
     """The reference with two hooks on its linears: H of the inputs being collected, and the dequantized weights of
     the linears already calibrated."""
@@ -101,6 +109,8 @@ def main():
     ap.add_argument("--damp", type=float, default=0.01)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--resume", type=int, default=0,
+                    help="first block to calibrate: the earlier ones are read back from --out and only propagated")
     args = ap.parse_args()
 
     from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
@@ -121,9 +131,19 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     report = []
     t0 = time.time()
+    if args.resume:
+        report = json.loads((args.out / "report.json").read_text()) if (args.out / "report.json").exists() else []
     for b in range(len(model.mixers)):
         layers = {model.mixers[b][0]} | ({model.ffns[b][0]} if model.ffns[b] else set())
         mine = [n for n in names if int(n.split(".")[1]) in layers]
+        if b < args.resume:
+            from safetensors.torch import load_file
+            saved = load_file(str(args.out / f"layer_{b:02d}.safetensors"), device=args.device)
+            for name in mine:
+                model.deq[name] = unrotate(unpack(saved[name], saved[name + ".scales"]), rot)
+            states = model.block(b, states, None)
+            print(f"block {b:2} read back: {time.time() - t0:.0f}s", flush=True)
+            continue
         # collect H with this block's weights as released, then quantize, then run it again on what the file holds
         model.collect, model.h = set(mine), {}
         model.block(b, states, None)
@@ -149,6 +169,7 @@ def main():
         save_file(tensors, str(args.out / f"layer_{b:02d}.safetensors"), metadata={"format": "mls4-gptq"})
         torch.cuda.empty_cache()
         print(f"block {b:2} ({len(mine)} linears): {time.time() - t0:.0f}s", flush=True)
+        (args.out / "report.json").write_text(json.dumps(report, indent=1))
     (args.out / "report.json").write_text(json.dumps(report, indent=1))
 
 

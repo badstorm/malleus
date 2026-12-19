@@ -1285,10 +1285,15 @@ pub(crate) fn draft(model: &Model, sess: &mut Session, bonus: u32, n: usize) -> 
     let mtp = w.mtp.as_ref().context("nemochonk: no MTP head")?;
     let max_ctx = sess.max_ctx;
     let spec = sess.nemochonk.as_deref_mut().context("nemochonk: no MTP state")?;
-    let n = n.min(mtp_depth()).min(SPEC_ROWS - 1);
-    if n == 0 || spec.pend == 0 {
+    if spec.pend == 0 {
         return Ok(Vec::new());
     }
+    // the block follows the drafts accepted lately, and stops while a verify would not pay
+    let n = crate::hy4::draft_len(sess, n.min(mtp_depth()).min(SPEC_ROWS - 1));
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let spec = sess.nemochonk.as_deref_mut().context("nemochonk: no MTP state")?;
     let mut bufs = step_bufs(w, SPEC_ROWS + 1)?;
     let sp = bufs.as_mut().context("nemochonk buffers")?;
     let mut ids: Vec<i32> = spec.pend_next.iter().map(|&v| v as i32).collect();
@@ -1342,6 +1347,11 @@ pub(crate) fn rollback(model: &Model, sess: &mut Session, n: usize) -> Result<()
     let w = model.nemochonk.as_ref().context("no nemochonk weights")?;
     let g = &w.g;
     let spec = sess.nemochonk.as_deref_mut().context("nemochonk: no MTP state")?;
+    // a round whose draft came back empty ran a plain step, which already flushed the MTP rows
+    if n == 0 && spec.verify.is_none() {
+        crate::hy4::draft_fared(sess, 0);
+        return Ok(());
+    }
     let toks = spec.verify.take().context("nemochonk: rollback without a verify")?;
     let t = toks.len();
     ensure!(n < t, "nemochonk: rollback of {n} rows after a {t}-row verify");
@@ -1359,6 +1369,7 @@ pub(crate) fn rollback(model: &Model, sess: &mut Session, n: usize) -> Result<()
     sess.next_pos -= n as i64;
     spec.pend = keep;
     spec.pend_next = toks[1..keep].to_vec();
+    crate::hy4::draft_fared(sess, n);
     Ok(())
 }
 
@@ -1412,16 +1423,17 @@ fn routed(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Resu
     model.gemm(st, &sp.xr, &sp.xh, &sp.xsc, &sp.u2, Act::X(&sp.e), &m.up, t, false)
 }
 
-/// Every (token, slot) pair of both projections in one launch each, in f32, then the ordered sum into `acc`.
+/// Every (token, slot) pair of both projections in one launch each, then the ordered sum into `acc`.
 fn slotwise(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Result<()> {
     let st = &model.stream;
     let (l, eh, topk) = (g.latent, g.expert_hidden, g.top_k);
     let r = t * topk;
     let (lat, ids, wts, acc) = (&sp.c, &sp.r_ids, &sp.r_wts, &sp.acc);
     let (hidden, slots) = (&sp.hidden, &sp.yout);
+    let rows = 32;
     for (out, x, (q, sc), n, k, mode) in [(hidden, lat, &m.w1, eh, l, 1i32), (slots, hidden, &m.w2, l, eh, 3)] {
-        model.k.get("nc_mx4_slots").launch(
-            ((n / 8) as u32, r as u32, 1),
+        model.k.get("nc_mx4_slots_h").launch(
+            (n.div_ceil(rows) as u32, r as u32, 1),
             (256, 1, 1),
             0,
             st,
