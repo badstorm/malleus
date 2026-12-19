@@ -26,6 +26,13 @@ const OWNER: &str = "duckpage";
 const HUB: &str = "https://huggingface.co";
 /// The extension a model file has, and the one the channel publishes.
 const EXT: &str = "malleus";
+/// What a channel repo is named: `<model>-malleus`, so the Hub says which files it holds (#369).
+const REPO_SUFFIX: &str = "-malleus";
+
+/// The repo a name typed without the suffix may mean: `qwen4-35b-a3b` → `qwen4-35b-a3b-malleus`.
+fn suffixed(repo: &str) -> Option<String> {
+    (!repo.ends_with(REPO_SUFFIX)).then(|| format!("{repo}{REPO_SUFFIX}"))
+}
 
 // ---- the directory, and the ids that live in it ----
 
@@ -385,14 +392,20 @@ impl RemoteModel {
         self.repo.rsplit('/').next().unwrap_or(&self.repo)
     }
 
-    /// How a user pulls one file of this repo: the bare name when the file is named like the repo, else
-    /// `<model>/<file>`.
+    /// The model's name as a user types it: the repo without the owner and without `-malleus`.
+    fn name(&self) -> &str {
+        let id = self.id();
+        id.strip_suffix(REPO_SUFFIX).filter(|n| !n.is_empty()).unwrap_or(id)
+    }
+
+    /// How a user pulls one file of this repo: the bare file name when it starts with the model's name (`pull`
+    /// finds its repo from that prefix), else `<model>/<file>`.
     fn pull_name(&self, file: &RemoteFile) -> String {
         let s = stem(&file.name);
-        if s == self.id() {
+        if s == self.id() || s.starts_with(self.name()) {
             s.to_string()
         } else {
-            format!("{}/{s}", self.id())
+            format!("{}/{s}", self.name())
         }
     }
 
@@ -566,7 +579,10 @@ impl Hub {
     /// The repo of the channel that holds `<file>.malleus`: a name that is a file and not a repo (one of several
     /// files of a model, or the name a renamed repo had).
     fn holding(&self, file: &str) -> Result<Option<(RemoteModel, String)>> {
-        for m in self.models()? {
+        let mut models = self.models()?;
+        // A file is named after its model (`qwen4-35b-a3b-mls4` in `qwen4-35b-a3b-malleus`): ask those repos first.
+        models.sort_by_key(|m| !file.starts_with(m.name()));
+        for m in models {
             let Some(d) = self.model_opt(m.id())? else { continue };
             if d.files.iter().any(|f| stem(&f.name) == file) {
                 return Ok(Some((d, file.to_string())));
@@ -798,13 +814,13 @@ pub fn list(layout: &Layout, json: bool) -> Result<()> {
         return Ok(());
     }
     let head = format!(
-        "{:<28} {:>9}  {:<10} {:<18} PATH",
+        "{:<34} {:>9}  {:<10} {:<18} PATH",
         "MODEL", "SIZE", "PUBLISHED", "LOCAL"
     );
     println!("{head}");
     for r in &rows {
         println!(
-            "{:<28} {:>9}  {:<10} {:<18} {}",
+            "{:<34} {:>9}  {:<10} {:<18} {}",
             r.model,
             r.size.map(human).unwrap_or_else(|| "-".into()),
             r.published,
@@ -833,9 +849,16 @@ pub fn pull(layout: &Layout, said: &str, revision: Option<&str>, force: bool) ->
     let revision = pinned.or(revision);
     let hub = Hub::new()?;
     let asked = format!("{OWNER}/{}", t.repo);
-    let (model, file) = match hub.model_opt(&t.repo)? {
+    let found = match hub.model_opt(&t.repo)? {
+        Some(m) => Some(m),
+        None => match suffixed(&t.repo) {
+            Some(r) => hub.model_opt(&r)?,
+            None => None,
+        },
+    };
+    let (model, file) = match found {
         Some(m) => {
-            if m.repo != asked {
+            if m.repo != asked && m.repo != format!("{asked}{REPO_SUFFIX}") {
                 eprintln!("{asked} is now {}", m.repo);
             }
             (m, t.file.clone())
@@ -1476,6 +1499,24 @@ mod tests {
         assert_eq!(one.pick(Some("m")).unwrap().name, "m.malleus");
         assert!(one.pick(Some("other")).is_err());
         assert_eq!(one.pull_name(&one.files[1]), "m");
+        let named = RemoteModel {
+            repo: "duckpage/q-malleus".into(),
+            files: vec![RemoteFile {
+                name: "q-mls4.malleus".into(),
+                size: 20,
+                sha256: Some("ab".into()),
+            }],
+            ..one.clone()
+        };
+        assert_eq!(named.name(), "q");
+        assert_eq!(named.pull_name(&named.files[0]), "q-mls4");
+        let other = RemoteFile {
+            name: "x-mls2.malleus".into(),
+            ..named.files[0].clone()
+        };
+        assert_eq!(named.pull_name(&other), "q/x-mls2");
+        assert_eq!(suffixed("q").as_deref(), Some("q-malleus"));
+        assert_eq!(suffixed("q-malleus"), None);
         let two = RemoteModel {
             files: vec![
                 RemoteFile {

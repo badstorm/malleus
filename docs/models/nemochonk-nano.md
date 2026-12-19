@@ -11,7 +11,7 @@ dense feed-forward on 4, joined by a wide residual of three streams. One MTP lay
 
 ## Files
 
-On Hugging Face: [`duckpage/nemochonk-nano-95b-a7b-preview`](https://huggingface.co/duckpage/nemochonk-nano-95b-a7b-preview).
+On Hugging Face: [`duckpage/nemochonk-nano-95b-a7b-preview-malleus`](https://huggingface.co/duckpage/nemochonk-nano-95b-a7b-preview-malleus).
 
 | file | dense linears | experts | on disk | on the device |
 |---|---|---|---|---|

@@ -13,6 +13,7 @@ there are several.
 ```sh
 malleus list                            # what the duckpage channel publishes and what is on disk
 malleus pull inkling-2-mini-mls4        # pinned revision, <file>.part, sha256 check, then moved into place
+malleus pull qwen4-35b-a3b              # the model name finds its repo, duckpage/qwen4-35b-a3b-malleus
 malleus pull hy4-flash/hy4-flash-mls423 # one file of a model whose repo holds several
 malleus show inkling-2-mini-mls4        # what is this file
 malleus verify --remote                 # is it the one the channel published
