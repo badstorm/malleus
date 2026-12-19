@@ -2039,6 +2039,11 @@ impl Model {
         self.inkling2.as_ref().and_then(|i| i.vision.as_ref())
     }
 
+    /// NemoChonk-Nano's vision tower (`crate::nemochonk_vision`), when the file carries one.
+    pub fn nemochonk_vision(&self) -> Option<&crate::nemochonk_vision::Vision> {
+        self.nemochonk.as_ref().and_then(|w| w.vision.as_ref())
+    }
+
     /// Inkling-2's standalone generation: the prompt in one forward, then a token at a time against a cache of its
     /// own. Returns the generated ids after `tokens`. `prefill` and `steps` are the diagnostics of
     /// [`crate::inkling2::generate_dump`]: the logits of the prompt's last position and of every decode step.
@@ -2770,11 +2775,8 @@ impl Model {
         argmax_only: bool,
     ) -> Result<Vec<f32>> {
         if self.nemochonk.is_some() {
-            ensure!(
-                positions.is_none() && inserts.is_empty(),
-                "nemochonk: text only for now"
-            );
-            let logits = crate::nemochonk::forward(self, sess, tokens, n_logits, verify)?;
+            ensure!(positions.is_none(), "nemochonk: no position ids");
+            let logits = crate::nemochonk::forward(self, sess, tokens, n_logits, verify, inserts)?;
             if argmax_only {
                 let v = &logits[logits.len() - self.cfg.vocab..];
                 let best = (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b });

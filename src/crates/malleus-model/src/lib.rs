@@ -21,6 +21,7 @@ pub mod ling3;
 pub mod memplan;
 pub mod mrope;
 pub mod nemochonk;
+pub mod nemochonk_vision;
 pub mod qwen35;
 pub mod qwen4exp;
 pub mod session;

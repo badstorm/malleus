@@ -2449,10 +2449,51 @@ fn bench_vision(
     save: Option<&Path>,
     against: Option<&Path>,
 ) -> Result<()> {
-    use malleus_model::image_pre::{PreConfig, decode, preprocess_rgb};
+    use malleus_model::image_pre::{PreConfig, decode, preprocess_nemochonk, preprocess_rgb};
     let m = load_model(model)?;
-    let v = m.vision.as_ref().context("model has no generic vision tower")?;
     let (rgb, h, w) = decode(&std::fs::read(image)?, &PreConfig::default())?;
+    // NemoChonk's tower (#359): the rows it puts in the prompt, image rows and break/end embeddings
+    if let Some(v) = m.nemochonk_vision() {
+        let g = &v.g;
+        let (mean, std) = (
+            malleus_model::nemochonk_vision::MEAN,
+            malleus_model::nemochonk_vision::STD,
+        );
+        let pre = preprocess_nemochonk(&rgb, h, w, g.patch, g.merge, g.max_side, max_patches, mean, std)?;
+        println!(
+            "image {w}x{h}: grid {}x{}, {} patches",
+            pre.grid_h,
+            pre.grid_w,
+            pre.n_patches()
+        );
+        let mut rows = None;
+        for r in 0..runs.max(1) {
+            if r + 1 == runs.max(1) {
+                malleus_device::ktime::section("encode", 1)?;
+            }
+            let t0 = Instant::now();
+            rows = Some(v.encode(&m, &pre)?);
+            println!("encode {r}: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        malleus_device::ktime::section("end", 1)?;
+        malleus_device::ktime::report(20)?;
+        let (buf, n) = rows.context("no encode")?;
+        let out = buf.download::<f32>(buf.len() / 4)?;
+        println!("{n} prompt rows");
+        if let Some(p) = save {
+            // the pixels too, so a reference can run the tower on the same input
+            let px: Vec<u8> = pre.pixels.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(p.with_extension("pixels"), px)?;
+            std::fs::write(p, out.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        }
+        if let Some(p) = against {
+            let r = read_f32(p)?;
+            anyhow::ensure!(r.len() == out.len(), "{} values against {}", out.len(), r.len());
+            println!("against {}: rel {:.3e}", p.display(), rel_err(&out, &r));
+        }
+        return Ok(());
+    }
+    let v = m.vision.as_ref().context("model has no generic vision tower")?;
     let pc = PreConfig {
         max_pixels: max_patches * v.cfg.patch * v.cfg.patch,
         ..Default::default()

@@ -313,3 +313,67 @@ mod tests {
         assert_eq!(resize_bicubic(&img, 4, 4, 4, 4), img);
     }
 }
+
+/// NemoChonk's processor (Mistral's, #359): an image whose longer side is over `max_side` is scaled to it (aspect
+/// kept), then each side is rounded *up* to a multiple of `patch * merge` and the image resized there (bicubic), so
+/// the merged grid covers it; mean/std normalisation, one patch of `[c][y][x]` per row in raster order over the
+/// `grid_h x grid_w` patch grid. `max_patches` bounds the grid: an image over it is scaled down first, the tower's
+/// attention being quadratic in the patches.
+#[allow(clippy::too_many_arguments)]
+pub fn preprocess_nemochonk(
+    rgb: &[u8],
+    h: usize,
+    w: usize,
+    patch: usize,
+    merge: usize,
+    max_side: usize,
+    max_patches: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Result<Preprocessed> {
+    ensure!(h > 0 && w > 0, "empty image");
+    let unit = patch * merge;
+    let (mut fh, mut fw) = (h as f64, w as f64);
+    let ratio = (fh / max_side as f64).max(fw / max_side as f64);
+    if ratio > 1.0 {
+        fh = (fh / ratio).round().max(1.0);
+        fw = (fw / ratio).round().max(1.0);
+    }
+    let grid = |fh: f64, fw: f64| ((fh as usize - 1) / unit + 1, (fw as usize - 1) / unit + 1);
+    let (mut th, mut tw) = grid(fh, fw);
+    // over the patch budget: shrink until the merged grid fits, aspect kept
+    while th * tw * merge * merge > max_patches.max(merge * merge) {
+        let s = ((max_patches as f64) / (th * tw * merge * merge) as f64)
+            .sqrt()
+            .min(0.98);
+        fh = (fh * s).max(1.0);
+        fw = (fw * s).max(1.0);
+        (th, tw) = grid(fh, fw);
+    }
+    let (nh, nw) = (th * unit, tw * unit);
+    let img = if (nh, nw) == (h, w) {
+        rgb.to_vec()
+    } else {
+        resize_bicubic(rgb, h, w, nh, nw)
+    };
+    let (gh, gw) = (nh / patch, nw / patch);
+    let mut pixels = Vec::with_capacity(gh * gw * 3 * patch * patch);
+    for py in 0..gh {
+        for px in 0..gw {
+            for c in 0..3 {
+                for y in 0..patch {
+                    for x in 0..patch {
+                        let v = img[((py * patch + y) * nw + px * patch + x) * 3 + c] as f32 / 255.0;
+                        pixels.push((v - mean[c]) / std[c]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Preprocessed {
+        pixels,
+        grid_t: 1,
+        grid_h: gh,
+        grid_w: gw,
+    })
+}

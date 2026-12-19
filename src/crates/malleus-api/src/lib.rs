@@ -308,6 +308,8 @@ fn image_pad_id(chat: &Chat) -> Option<u32> {
         "<|image_pad|>",
         "<\u{ff5c}hy_image\u{2581}pad:opensource\u{ff5c}>",
         "<|unused_200054|>",
+        // NemoChonk (Mistral's Tekken): one `[IMG]` per image, expanded into its rows by the scheduler
+        "[IMG]",
     ]
     .iter()
     .find_map(|t| chat.token_id(t))

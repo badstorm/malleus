@@ -42,6 +42,8 @@ pub struct Geometry {
     pub expert_hidden: usize,
     pub dense_hidden: usize,
     pub clamp: f32,
+    /// The vision tower, when the release has one.
+    pub vision: Option<crate::nemochonk_vision::VisionGeometry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +127,7 @@ impl Geometry {
             expert_hidden: u(m, "expert_hidden_dim")?,
             dense_hidden: u(p, "hidden_dim")?,
             clamp: p["squared_relu_tanh_clamp_scale"].as_f64().context("params: clamp")? as f32,
+            vision: crate::nemochonk_vision::VisionGeometry::parse(&p["vision_encoder"])?,
         })
     }
 
@@ -284,6 +287,7 @@ pub(crate) struct Weights {
     /// The head's rows, GEMM scratch and logits, for up to `.0` rows of logits.
     head: std::sync::Mutex<Option<(usize, [DeviceBuffer; 5])>>,
     mtp: Option<Mtp>,
+    pub(crate) vision: Option<crate::nemochonk_vision::Vision>,
 }
 
 /// The MTP head (depth 3 by reapplication): `[norm_e(embed(token)) | norm_h(h)]` projected to the hidden size, one
@@ -504,8 +508,15 @@ impl Weights {
         } else {
             None
         };
+        let vision = match g.vision.clone() {
+            Some(vg) if src.info("vision_encoder.ln_pre.weight").is_some() => {
+                Some(crate::nemochonk_vision::Vision::load(src, vg, g.hidden, up)?)
+            }
+            _ => None,
+        };
         Ok(Self {
             mtp,
+            vision,
             readout: up.tensor(src, "wide_residual_readout.read_logit", &[3])?,
             norm: up.tensor(src, "norm.weight", &[hd])?,
             g,
@@ -723,12 +734,14 @@ fn ptr(b: &DeviceBuffer, byte_off: usize) -> Arg {
 
 /// One call over `tokens`; `verify`: the drafts of a speculative step, whose GDP states are kept per row so that
 /// `rollback` can drop the rejected ones.
+/// `inserts`: rows `[start, start + n)` of the input embeddings replaced by an image's rows ([n, hidden] f32).
 pub(crate) fn forward(
     model: &Model,
     sess: &mut Session,
     tokens: &[u32],
     n_logits: usize,
     verify: bool,
+    inserts: &[(usize, &DeviceBuffer)],
 ) -> Result<Vec<f32>> {
     let w = model.nemochonk.as_ref().context("no nemochonk weights")?;
     let g = &w.g;
@@ -761,6 +774,14 @@ pub(crate) fn forward(
         st,
         &[(&sp.x).into(), (&model.embed).into(), ids.into(), hd.into()],
     )?;
+    for &(start, buf) in inserts {
+        let n = buf.len() / (hd * 4);
+        ensure!(
+            start + n <= t,
+            "nemochonk: an image of {n} rows at {start} past the {t}-row call"
+        );
+        sp.x.copy_from_shared(start * hd * 4, buf, 0, n * hd * 4, st)?;
+    }
     model.ew(
         st,
         "nc_streams_init",
