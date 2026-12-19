@@ -517,8 +517,8 @@ impl Weights {
     }
 }
 
-/// The session: per sparse-attention block its K and V `[max_ctx, 256]` f32, per GDP block its convolution history
-/// `[qkv_width, 3]` and its recurrent state `[heads, dv, dk]`.
+/// The session: per sparse-attention block its K and V (`kv_cache`) and its indexer keys `[max_ctx, 128]` f32, per
+/// GDP block its convolution history `[qkv_width, 3]` and its recurrent state `[heads, dv, dk]`.
 pub(crate) fn new_session(model: &Model, max_ctx: usize) -> Result<Session> {
     let w = model.nemochonk.as_ref().context("no nemochonk weights")?;
     let g = &w.g;
@@ -573,7 +573,7 @@ pub(crate) fn new_session(model: &Model, max_ctx: usize) -> Result<Session> {
         let gdp = w.blocks.iter().filter(|b| b.spec.gdp).count();
         let state = g.gdp_heads * g.gdp_dv * g.gdp_dk;
         s.nemochonk = Some(Box::new(Spec {
-            kv: (f32s(max_ctx * g.mqa_dim)?, f32s(max_ctx * g.mqa_dim)?),
+            kv: kv_cache(max_ctx, g.mqa_dim)?,
             ikb: f32s(max_ctx * g.index_dim)?,
             len: 0,
             h: f32s(SPEC_ROWS * g.hidden)?,
@@ -594,11 +594,20 @@ pub(crate) fn new_session(model: &Model, max_ctx: usize) -> Result<Session> {
             s.conv.push(DeviceBuffer::zeroed(g.qkv_width() * 3 * 4)?);
             s.rec.push(DeviceBuffer::zeroed(g.gdp_heads * g.gdp_dv * g.gdp_dk * 4)?);
         } else {
-            s.kv.push((f32s(max_ctx * g.mqa_dim)?, f32s(max_ctx * g.mqa_dim)?));
+            s.kv.push(kv_cache(max_ctx, g.mqa_dim)?);
             s.idx_kb.push(f32s(max_ctx * g.index_dim)?);
         }
     }
     Ok(s)
+}
+
+/// One sparse-attention cache of `max_ctx` rows, fp16: K blocked by 32 keys (the row count rounded up to them) and V
+/// row-major, as the gather attention reads them.
+fn kv_cache(max_ctx: usize, d: usize) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    Ok((
+        DeviceBuffer::alloc(max_ctx.div_ceil(32) * 32 * d * 2)?,
+        DeviceBuffer::alloc(max_ctx * d * 2)?,
+    ))
 }
 
 /// Bytes of one session of `ctx` positions.
@@ -609,7 +618,7 @@ pub(crate) fn session_bytes(cfg: &Config, ctx: usize) -> u64 {
         + (cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4) as u64;
     // K and V, and the indexer's key of 128; the MTP layer's cache is one more, and its verify snapshots are fixed
     let spec = (SPEC_ROWS as u64) * gdp * ((cfg.lin_nv * cfg.lin_dv * cfg.lin_dk) as u64 * 4 + per_gdp);
-    (mqa + 1) * (2 * cfg.head_dim + 128) as u64 * ctx as u64 * 4 + gdp * per_gdp + spec
+    (mqa + 1) * (2 * cfg.head_dim * 2 + 128 * 4) as u64 * (ctx as u64 + 32) + gdp * per_gdp + spec
 }
 
 /// The buffers of a forward of up to `cap` rows.
@@ -636,6 +645,9 @@ struct Step {
     // the indexer's selection and per-head weights
     ix_sel: DeviceBuffer,
     ix_wts: DeviceBuffer,
+    // the keys each query reads, and the list 0, 1, ... of the queries that read every earlier key
+    ix_cnt: DeviceBuffer,
+    ix_all: DeviceBuffer,
     s: DeviceBuffer,
     x: DeviceBuffer,
     sc: DeviceBuffer,
@@ -681,6 +693,12 @@ impl Step {
             hh: DeviceBuffer::alloc(p * eh * 2)?,
             ix_sel: DeviceBuffer::alloc(t * g.index_topk * 4)?,
             ix_wts: f32s(t * g.index_heads)?,
+            ix_cnt: DeviceBuffer::alloc(t * 4)?,
+            ix_all: {
+                let mut b = DeviceBuffer::alloc(g.index_topk * 4)?;
+                b.upload(&(0..g.index_topk as i32).collect::<Vec<_>>())?;
+                b
+            },
             s: f32s(t * 3 * g.hidden)?,
             x: f32s(t * g.hidden)?,
             sc: f32s(t * g.hidden)?,
@@ -985,6 +1003,10 @@ fn mqa(
 ) -> Result<()> {
     let (g, st, k) = (&w.g, &model.stream, &model.k);
     let (hd, nq, d) = (g.hidden, g.mqa_heads, g.mqa_dim);
+    ensure!(
+        d == 256 && nq <= 16,
+        "nemochonk: the gather attention takes 256-dim heads, at most 16 a K/V head"
+    );
     let (kc, vc, ikc) = cache;
     // The indexer: its keys are cached from the first position; its selection is needed only once a query
     // sees more than `topk` keys.
@@ -1064,23 +1086,25 @@ fn mqa(
     gemm(model, sp, &sp.a, &sp.x, &a.wq, t)?;
     gemm(model, sp, &sp.b, &sp.x, &a.wk, t)?;
     gemm(model, sp, &sp.c, &sp.x, &a.wv, t)?;
-    model.ew(
+    k.get("nc_kv_store").launch(
+        (t as u32, 1, 1),
+        (d as u32, 1, 1),
+        0,
         st,
-        "nc_kv_append",
-        t * d,
-        &[
-            kc.into(),
-            vc.into(),
-            (&sp.b).into(),
-            (&sp.c).into(),
-            t.into(),
-            d.into(),
-            pos0.into(),
-        ],
+        &[kc.into(), vc.into(), (&sp.b).into(), (&sp.c).into(), pos0.into()],
     )?;
-    k.get("nc_mqa").launch(
-        (t as u32, nq as u32, 1),
+    k.get("nc_gather_cnt").launch(
+        (t.div_ceil(256) as u32, 1, 1),
         (256, 1, 1),
+        0,
+        st,
+        &[(&sp.ix_cnt).into(), t.into(), pos0.into(), g.index_topk.into()],
+    )?;
+    // all 16 query heads of a row share its one K/V head: they are the rows of the WMMA tiles (#359)
+    let (list, stride) = sel.map_or((&sp.ix_all, 0), |s| (s, g.index_topk));
+    k.get("attention_gather_q1").launch(
+        (t as u32, 1, 1),
+        (128, 1, 1),
         0,
         st,
         &[
@@ -1088,11 +1112,16 @@ fn mqa(
             (&sp.a).into(),
             kc.into(),
             vc.into(),
-            nq.into(),
+            list.into(),
+            (&sp.ix_cnt).into(),
+            t.into(),
             pos0.into(),
+            (max_ctx.div_ceil(32) * 32).into(),
+            nq.into(),
+            1usize.into(),
+            stride.into(),
+            1usize.into(),
             (d as f32).powf(-0.5).into(),
-            sel.map_or(Arg::Ptr(0), |s| s.into()),
-            (if sel.is_some() { g.index_topk } else { 0 }).into(),
         ],
     )?;
     gemm(model, sp, &sp.u, &sp.d, &a.wo, t)?;

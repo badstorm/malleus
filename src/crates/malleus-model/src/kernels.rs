@@ -129,8 +129,8 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "nc_conv_silu",
             "nc_gdp",
             "nc_gated_norm",
-            "nc_kv_append",
-            "nc_mqa",
+            "nc_kv_store",
+            "nc_gather_cnt",
         ],
     ),
     (

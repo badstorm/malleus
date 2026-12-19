@@ -26,18 +26,6 @@ __device__ __forceinline__ float block_sum_nc(float v, float* sh) {
     return r;
 }
 
-template <int NT>
-__device__ __forceinline__ float block_max_nc(float v, float* sh) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
-    const int w = threadIdx.x / 32, l = threadIdx.x % 32;
-    __syncthreads();
-    if (l == 0) sh[w] = v;
-    __syncthreads();
-    float r = -INFINITY;
-    for (int i = 0; i < NT / 32; ++i) r = fmaxf(r, sh[i]);
-    return r;
-}
-
 // ---- the wide residual: three streams [T, 3, H] ----
 
 // out[t] = sum_s sigmoid(read[s]) * S[t, s], then RMSNorm with `w`: the input of a sublayer.
@@ -270,59 +258,20 @@ extern "C" __global__ void __launch_bounds__(64) nc_gated_norm(float* out, const
 
 // ---- sparse MQA ----
 
-// Appends rows to a layer's cache: K and V [ctx, D] f32 from the step's k [T, D] and v [T, D] at `pos0`.
-extern "C" __global__ void __launch_bounds__(256) nc_kv_append(float* K, float* V, const float* k, const float* v,
-                                                               int T, int D, int pos0) {
-    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
-    if (i >= (size_t)T * D) return;
-    K[(size_t)pos0 * D + i] = k[i];
-    V[(size_t)pos0 * D + i] = v[i];
+// K and V of each new row into the fp16 cache at pos0 in the layout the gather attention reads: K blocked
+// [ctx/32][dim/8][32 keys][8 dims], V row-major [pos][256]. One block per row, one thread per dimension.
+extern "C" __global__ void __launch_bounds__(256) nc_kv_store(_Float16* kc, _Float16* vr, const float* k,
+                                                              const float* v, int pos0) {
+    const int t = blockIdx.x, d = threadIdx.x, p = pos0 + t;
+    kc[(size_t)(p / 32) * 256 * 32 + (size_t)(d / 8) * 256 + (size_t)(p % 32) * 8 + (d % 8)] =
+        (_Float16)k[(size_t)t * 256 + d];
+    vr[(size_t)p * 256 + d] = (_Float16)v[(size_t)t * 256 + d];
 }
 
-// out[t, h] = softmax(q[t, h] . K[s] * scale) V over the keys of query t: positions 0..pos0 + t, or the `topk` the
-// indexer picked (`sel` [T, topk], -1 for none). One block per (t, h), one thread per dimension (D = 256), keys in
-// tiles of 256 with an online softmax.
-extern "C" __global__ void __launch_bounds__(256) nc_mqa(float* out, const float* q, const float* K, const float* V,
-                                                         int nq, int pos0, float scale, const int* sel, int topk) {
-    constexpr int D = 256;
-    __shared__ float qs[D];
-    __shared__ float ps[256];
-    __shared__ float sh[8];
-    const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
-    qs[i] = q[((size_t)t * nq + h) * D + i];
-    __syncthreads();
-    const int n = sel ? topk : pos0 + t + 1;
-    float m = -INFINITY, l = 0.f, acc = 0.f;
-    for (int base = 0; base < n; base += 256) {
-        const int j = base + i;
-        int key = -1;
-        if (j < n) key = sel ? sel[(size_t)t * topk + j] : j;
-        float sc = -INFINITY;
-        if (key >= 0) {
-            const float* kr = K + (size_t)key * D;
-            float d = 0.f;
-            for (int c = 0; c < D; ++c) d += qs[c] * kr[c];
-            sc = d * scale;
-        }
-        const float tm = block_max_nc<256>(sc, sh);
-        const float nm = fmaxf(m, tm);
-        if (nm == -INFINITY) continue;
-        const float p = key >= 0 ? __expf(sc - nm) : 0.f;
-        __syncthreads();
-        ps[i] = p;
-        const float ts = block_sum_nc<256>(p, sh);
-        const float corr = __expf(m - nm);
-        l = l * corr + ts;
-        acc *= corr;
-        __syncthreads();
-        const int cnt = min(256, n - base);
-        for (int jj = 0; jj < cnt; ++jj) {
-            const int kk = sel ? sel[(size_t)t * topk + base + jj] : base + jj;
-            if (kk >= 0) acc += ps[jj] * V[(size_t)kk * D + i];
-        }
-        m = nm;
-    }
-    out[((size_t)t * nq + h) * D + i] = l > 0.f ? acc / l : 0.f;
+// cnt[t] = the keys query t reads: every earlier one up to `topk`, then the indexer's `topk`.
+extern "C" __global__ void __launch_bounds__(256) nc_gather_cnt(int* cnt, int T, int pos0, int topk) {
+    const int t = blockIdx.x * 256 + threadIdx.x;
+    if (t < T) cnt[t] = min(pos0 + t + 1, topk);
 }
 
 // ---- the indexer of the sparse attention: which 2048 earlier keys each query reads ----
