@@ -236,6 +236,7 @@ pub(crate) fn config(cfg: &Value, generation_config: Option<&str>) -> Result<Con
         hy4: Some(hy4),
         inkling2: None,
         deepseek: None,
+        nemochonk: None,
     };
     c.validate()?;
     Ok(c)
@@ -2314,6 +2315,7 @@ pub(crate) fn new_session(model: &crate::engine::Model, max_ctx: usize) -> Resul
         ix_gk: Vec::new(),
         ix_pooled: Vec::new(),
         ix_pos: None,
+        nemochonk: None,
     };
     let n = crate::weights::kv_ctx(max_ctx);
     let w = model.hy4.as_ref().context("no hy4 weights")?;
@@ -3519,9 +3521,12 @@ pub(crate) fn draft_len(sess: &mut crate::session::Session, max: usize) -> usize
     let s = &mut sess.hy4_draft;
     s.rounds += 1;
     if s.accepted < 0.6 {
-        return if s.rounds.is_multiple_of(PROBE) { 2.min(max) } else { 0 };
+        s.last = if s.rounds.is_multiple_of(PROBE) { 2.min(max) } else { 0 };
+        return s.last;
     }
-    ((s.accepted + 1.0).ceil() as usize).clamp(1, max)
+    let n = ((s.accepted + 1.0).ceil() as usize).clamp(1, max);
+    s.last = n;
+    n
 }
 
 /// Rows of the last call the speculative state keeps: a verify is at most this wide.
@@ -3544,13 +3549,18 @@ pub(crate) fn rollback(model: &crate::engine::Model, sess: &mut crate::session::
         ensure!(n <= sp.src, "hy4 rollback past the verify");
         sp.src -= n;
     }
+    draft_fared(sess, n);
+    Ok(())
+}
+
+/// Folds the last block's outcome into the average: `n` of its drafts were rolled back.
+pub(crate) fn draft_fared(sess: &mut crate::session::Session, n: usize) {
     let d = &mut sess.hy4_draft;
     if d.last > 0 {
         let acc = d.last.saturating_sub(n) as f32;
         d.accepted = 0.7 * d.accepted + 0.3 * acc;
         d.last = 0;
     }
-    Ok(())
 }
 
 /// After a restore to `len`: nothing of the indexer past it counts, and the draft state is the target's to rebuild.
@@ -3630,7 +3640,6 @@ pub(crate) fn draft(
     if n == 0 {
         return Ok(vec![]);
     }
-    sess.hy4_draft.last = n;
     let wdt = n + 1;
     ensure!(wdt <= SPEC_ROWS + 2, "dfly block of {n} drafts");
     ensure!(sess.len + wdt <= sess.max_ctx, "context full for a draft block");

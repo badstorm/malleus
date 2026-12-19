@@ -45,6 +45,8 @@ engine behaves as if the variable were unset. Defaults that depend on the model 
 | `MALLEUS_MTP_INT8` | `0` (default on) | The MTP head decodes on the int8 copy: more accepted drafts, more bytes. `0` keeps it at 4 bits. |
 | `MALLEUS_MTP_HIDDEN` | `post` (default: last layer output) | Feed the MTP head the post-norm hidden state. |
 | `MALLEUS_MTP_CHAIN` | `pre` (default `post`) | Chained drafts start from the MTP output before its final norm. |
+| `MALLEUS_NC_MTP` | `1` (default off) | NemoChonk-Nano only: draft with its MTP head. Opt-in: it wins on code, not yet on prose ([model page](models/nemochonk-nano.md#speed)). |
+| `MALLEUS_NC_MTP_DEPTH` | drafts, default `3` | NemoChonk-Nano only: chained MTP drafts a round, the depth the head was trained to. |
 | `MALLEUS_DRAFT_HEAD` | `int8` (default: build it) | `int8` does not build the reduced int8 draft head from the `lm_head` rows. |
 | `MALLEUS_DRAFT_VOCAB` | N (default: full vocabulary, min 1024) | Score drafts on the first N token ids only. |
 | `MALLEUS_DRAFT_VOCAB_FILE` | path (off) | Token ids, one per line, that drafts are restricted to (`malleus draft-vocab` writes one). |

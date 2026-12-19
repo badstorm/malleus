@@ -67,6 +67,9 @@ pub struct Config {
     /// DeepSeek-V4.1 geometry: window + compressed KV, the two-level indexer, hyper-connections, Engram
     /// memories, 384 experts, the DSpark draft stages and the ViT tower. Issue #83.
     pub deepseek: Option<DeepseekConfig>,
+    /// NemoChonk-Nano (Mistral 5) geometry: the wide residual, Gated DeltaProduct, sparse MQA and the latent MoE in
+    /// MXFP4. Issue #359.
+    pub nemochonk: Option<crate::nemochonk::Geometry>,
 }
 
 /// DeepSeek-V4.1 (`deepseek_v41`, issue #83): every layer attends over a sliding window of raw KV and, when
@@ -387,6 +390,9 @@ pub enum Family {
     /// DeepSeek-V4.1 (`deepseek_v41`): window + compressed KV, a two-level indexer, hyper-connections, Engram
     /// memories, 384 experts, DSpark draft stages and a ViT tower. Issue #83.
     Deepseek41,
+    /// NemoChonk-Nano (Mistral 5, `params.json` tagged `nemochonk`): wide residual streams, Gated DeltaProduct,
+    /// sparse MQA and a latent MoE whose experts stay MXFP4. Issue #359.
+    Nemochonk,
 }
 
 impl Family {
@@ -398,6 +404,7 @@ impl Family {
             "hy_v4_flash" => Family::Hy4,
             "inkling2" | "inkling2_loop" | "inkling2_text" | "inkling2_loop_text" => Family::Inkling2,
             "deepseek_v41" => Family::Deepseek41,
+            "nemochonk" => Family::Nemochonk,
             _ => return None,
         })
     }
@@ -539,6 +546,9 @@ impl Config {
         if family == Family::Deepseek41 {
             return crate::deepseek::config(&cfg, generation_config);
         }
+        if family == Family::Nemochonk {
+            return crate::nemochonk::config(&cfg);
+        }
         let ling = family == Family::Ling3;
         let t = if ling { &cfg } else { &cfg["text_config"] };
         let u = |k: &str| {
@@ -666,6 +676,7 @@ impl Config {
             hy4: None,
             inkling2: None,
             deepseek: None,
+            nemochonk: None,
         };
         c.validate()?;
         Ok(c)
@@ -684,6 +695,9 @@ impl Config {
         }
         if self.family == Family::Deepseek41 {
             return crate::deepseek::validate(self);
+        }
+        if self.family == Family::Nemochonk {
+            return Ok(());
         }
         ensure!(self.conv_k == 4, "reference kernels require conv kernel 4");
         ensure!(

@@ -103,6 +103,8 @@ pub struct Model {
     /// DeepSeek-V4.1's device graph (`crate::deepseek_dev`), the alternate backend the engine serves when
     /// `MALLEUS_DEEPSEEK_DEVICE=1`: the whole backbone resident on the GPU. Mutex for the same reason.
     pub(crate) deepseek_dev: Option<std::sync::Mutex<DeepseekDev>>,
+    /// NemoChonk-Nano's graph (`crate::nemochonk`, #359): wide residual, GDP, sparse MQA, latent MoE in MXFP4.
+    pub(crate) nemochonk: Option<Box<crate::nemochonk::Weights>>,
 }
 
 /// DeepSeek-V4.1's host graph, as a served model holds it: the streamer (the backbone, the Engram tables, their
@@ -186,6 +188,9 @@ impl Model {
         let c = &cfg;
         if c.family == Family::Hy4 {
             return Self::load_hy4(cfg, src, opts, kernels, progress);
+        }
+        if c.family == Family::Nemochonk {
+            return Self::load_nemochonk(cfg, src, opts, kernels, progress);
         }
         // DeepSeek-V4.1 has its own graph (`crate::deepseek_text`), which streams the backbone from the file: it
         // owns its sources, so it opens them itself and none of the device loader below is involved.
@@ -502,6 +507,7 @@ impl Model {
             inkling2: None,
             deepseek: None,
             deepseek_dev: None,
+            nemochonk: None,
         })
     }
 
@@ -549,6 +555,7 @@ impl Model {
             inkling2: None,
             deepseek: None,
             deepseek_dev: None,
+            nemochonk: None,
         })
     }
 
@@ -679,6 +686,60 @@ impl Model {
             inkling2: None,
             deepseek: None,
             deepseek_dev: None,
+            nemochonk: None,
+        })
+    }
+
+    /// NemoChonk-Nano (#359): the embedding and the head here, the blocks in `crate::nemochonk::Weights`.
+    fn load_nemochonk(
+        cfg: Config,
+        src: &dyn TensorSource,
+        opts: &LoadOptions,
+        kernels: Kernels,
+        progress: &dyn Fn(usize, usize),
+    ) -> Result<Self> {
+        let c = &cfg;
+        let mut up = Uploader::new()?;
+        let geometry = c.nemochonk.clone().context("no nemochonk geometry")?;
+        let embed = up.tensor(src, "tok_embeddings.weight", &[c.vocab, c.hidden])?;
+        let lm_head = up.linear(src, "output", c.vocab, c.hidden)?;
+        let weights = crate::nemochonk::Weights::load(src, geometry, &mut up, progress)?;
+        Ok(Model {
+            weight_bytes: up.bytes,
+            expert_stage: None,
+            attn_mass: None,
+            prefill_copies: false,
+            cfg,
+            k: kernels,
+            embed,
+            layers: Vec::new(),
+            norm: None,
+            hc_final: None,
+            ngram: None,
+            lm_head,
+            mtp: None,
+            mtp_post_norm: false,
+            mtp_chain_post: false,
+            draft_head: None,
+            draft_map: None,
+            signs: DeviceBuffer::from_slice(&malleus_gguf::quant::hadamard_signs(opts.hadamard_seed))?,
+            d16p: DeviceBuffer::zeroed(D16_PART_BYTES)?,
+            d16q: std::sync::Mutex::new(HashMap::new()),
+            d16: d16_mode(),
+            scratch_cache: std::sync::Mutex::new(None),
+            stream: Stream::new()?,
+            quant_mode: std::sync::atomic::AtomicU8::new(0),
+            prefill_a8: false,
+            w4_max_t: 0,
+            moe_w4a4: 0,
+            moe_y_half: false,
+            vision: None,
+            hy4: None,
+            hy4_vision: None,
+            inkling2: None,
+            deepseek: None,
+            deepseek_dev: None,
+            nemochonk: Some(Box::new(weights)),
         })
     }
 
@@ -730,6 +791,9 @@ impl Model {
     pub fn new_session(&self, max_ctx: usize) -> Result<Session> {
         if self.hy4.is_some() {
             return crate::hy4::new_session(self, max_ctx);
+        }
+        if self.nemochonk.is_some() {
+            return crate::nemochonk::new_session(self, max_ctx);
         }
         // The DeepSeek-V4.1 graph (host or device) keeps its own state and serves one request at a time: there is
         // no session.
@@ -796,6 +860,7 @@ impl Model {
             ix_gk: vec![],
             ix_pooled: vec![],
             ix_pos: None,
+            nemochonk: None,
         };
         if let Some(ic) = &c.indexer {
             let idx_bufs = || -> Result<[DeviceBuffer; 3]> {
@@ -1468,6 +1533,30 @@ impl Model {
             ]
         };
         if let Weights::Bf16(b) = &w.w {
+            // NemoChonk's prompt chunks: its bf16 projections (the router, the GDP decay and beta) on WMMA, the input
+            // split in two f16 so it keeps ~21 bits; `NC_BF16_WMMA=0` keeps the scalar f32 GEMM (#359)
+            if self.nemochonk.is_some()
+                && !acc
+                && t >= 16
+                && self.k.has("gemm_bf16_wmma_h2")
+                && std::env::var("NC_BF16_WMMA").map_or(true, |v| v != "0")
+            {
+                let args = [
+                    out.into(),
+                    x.into(),
+                    b.into(),
+                    t.into(),
+                    w.n.into(),
+                    w.k.into(),
+                    w.k.into(),
+                    w.n.into(),
+                    0i32.into(),
+                    0i32.into(),
+                ];
+                let grid = (w.n.div_ceil(64) as u32, t.div_ceil(64) as u32, 1);
+                self.k.get("gemm_bf16_wmma_h2").launch(grid, (256, 1, 1), 0, s, &args)?;
+                return Ok(());
+            }
             let grid = (w.n.div_ceil(8) as u32, t.div_ceil(8) as u32, 1);
             let args = [
                 out.into(),
@@ -1950,6 +2039,11 @@ impl Model {
         self.inkling2.as_ref().and_then(|i| i.vision.as_ref())
     }
 
+    /// NemoChonk-Nano's vision tower (`crate::nemochonk_vision`), when the file carries one.
+    pub fn nemochonk_vision(&self) -> Option<&crate::nemochonk_vision::Vision> {
+        self.nemochonk.as_ref().and_then(|w| w.vision.as_ref())
+    }
+
     /// Inkling-2's standalone generation: the prompt in one forward, then a token at a time against a cache of its
     /// own. Returns the generated ids after `tokens`. `prefill` and `steps` are the diagnostics of
     /// [`crate::inkling2::generate_dump`]: the logits of the prompt's last position and of every decode step.
@@ -2178,14 +2272,19 @@ impl Model {
     /// returns its logits on the host already, the others keep their own state — so a greedy step for them keeps the
     /// host fold it always had.
     pub fn supports_step_argmax(&self) -> bool {
-        self.hy4.is_none() && self.inkling2.is_none() && self.deepseek.is_none() && self.deepseek_dev.is_none()
+        self.hy4.is_none()
+            && self.inkling2.is_none()
+            && self.deepseek.is_none()
+            && self.deepseek_dev.is_none()
+            && self.nemochonk.is_none()
     }
 
     /// Whether this model can run one token for several sessions in one pass over the weights: a flat model (no
     /// MoE, hyper-connections, PLE, indexer, KDA or MLA) and no MTP head, whose chain is per session.
     pub fn can_batch(&self) -> bool {
         let c = &self.cfg;
-        c.moe.is_none()
+        self.nemochonk.is_none()
+            && c.moe.is_none()
             && c.hc.is_none()
             && c.ple.is_none()
             && c.indexer.is_none()
@@ -2342,6 +2441,9 @@ impl Model {
         if self.hy4.is_some() {
             return crate::hy4::rollback(self, sess, n);
         }
+        if self.nemochonk.is_some() {
+            return crate::nemochonk::rollback(self, sess, n);
+        }
         if sess.inkling2.is_some() {
             let len = {
                 let k = sess.inkling2.as_deref_mut().expect("checked above");
@@ -2396,13 +2498,18 @@ impl Model {
     /// Hy4's DFly2 and Inkling-2's MTP head: the drafts of a block come in one call (`block_draft`), not one step at
     /// a time — the head is a block of proposals, and the block is what the verify then checks in one pass.
     pub fn has_block_draft(&self) -> bool {
-        crate::hy4::has_draft(self) || (self.inkling2.is_some() && crate::inkling2::draft_enabled())
+        crate::hy4::has_draft(self)
+            || crate::nemochonk::has_draft(self)
+            || (self.inkling2.is_some() && crate::inkling2::draft_enabled())
     }
 
     /// Up to `n` greedy drafts after `bonus`, the token the last call produced (DFly2, or the MTP block).
     pub fn block_draft(&self, sess: &mut Session, bonus: u32, n: usize) -> Result<Vec<u32>> {
         if let Some(k) = sess.inkling2.as_deref_mut() {
             return crate::inkling2::draft(self, k, bonus, n);
+        }
+        if self.nemochonk.is_some() {
+            return crate::nemochonk::draft(self, sess, bonus, n);
         }
         crate::hy4::draft(self, sess, bonus, n)
     }
@@ -2667,6 +2774,16 @@ impl Model {
         verify: bool,
         argmax_only: bool,
     ) -> Result<Vec<f32>> {
+        if self.nemochonk.is_some() {
+            ensure!(positions.is_none(), "nemochonk: no position ids");
+            let logits = crate::nemochonk::forward(self, sess, tokens, n_logits, verify, inserts)?;
+            if argmax_only {
+                let v = &logits[logits.len() - self.cfg.vocab..];
+                let best = (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b });
+                return Ok(vec![best as f32]);
+            }
+            return Ok(logits);
+        }
         if self.hy4.is_some() {
             let logits = crate::hy4::forward(self, sess, tokens, positions, n_logits, inserts)?;
             // `argmax_only` callers read the token id from the first element, not a row of logits.

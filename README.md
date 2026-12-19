@@ -16,7 +16,7 @@ depth. It runs on hardware people already own, with no data
 leaving the machine; it is the engine we run in production and public as proof of the work, and its host, kernels and
 weight formats come from public sources.
 
-**Models:** Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling-2-Mini, Hy4-flash and Ornith-1.5; files, sizes and numbers
+**Models:** NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling-2-Mini and Hy4-flash; files, sizes and numbers
 are in [docs/models](docs/models/README.md).
 
 **At 256K, the prefill is the difference.** On an APU the weights and the context share 96–128 GB with the CPU, so

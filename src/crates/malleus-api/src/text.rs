@@ -25,6 +25,9 @@ pub enum Dialect {
     #[default]
     Qwen,
     Hy4,
+    /// Mistral (NemoChonk, Tekken v15): the model opens its reasoning itself with `[THINK]` and writes its calls as
+    /// `[TOOL_CALLS]name[ARGS]{json}`, one after the other (#359).
+    Mistral,
 }
 
 impl Dialect {
@@ -32,6 +35,7 @@ impl Dialect {
         match self {
             Dialect::Qwen => "<think>",
             Dialect::Hy4 => HY_THINK_OPEN,
+            Dialect::Mistral => MI_THINK_OPEN,
         }
     }
 
@@ -39,6 +43,7 @@ impl Dialect {
         match self {
             Dialect::Qwen => THINK_END,
             Dialect::Hy4 => HY_THINK_END,
+            Dialect::Mistral => MI_THINK_END,
         }
     }
 
@@ -47,9 +52,21 @@ impl Dialect {
         match self {
             Dialect::Qwen => &[TOOL_START],
             Dialect::Hy4 => &[HY_CALLS_START, HY_CALL_START],
+            Dialect::Mistral => &[MI_CALL],
         }
     }
+
+    /// Whether the model opens the reasoning block in its own output (the template leaves the turn empty), so a
+    /// turn reasons only when it starts with `think_open`.
+    pub fn opens_thinking(self) -> bool {
+        self == Dialect::Mistral
+    }
 }
+
+pub const MI_THINK_OPEN: &str = "[THINK]";
+pub const MI_THINK_END: &str = "[/THINK]";
+pub const MI_CALL: &str = "[TOOL_CALLS]";
+pub const MI_ARGS: &str = "[ARGS]";
 
 /// The message-token format: an assistant turn is one or more segments, each opened by a role token and a content
 /// token and closed by `<|end_message|>`. Thinking, text and a tool call are three segments, so the same turn can
@@ -437,6 +454,15 @@ pub fn parse_output_with(out: &str, thinking: bool, tools: bool, schemas: &ToolS
 /// `parse_output_with` for the tags of `dialect`.
 pub fn parse_output_in(dialect: Dialect, out: &str, thinking: bool, tools: bool, schemas: &ToolSchemas) -> Parsed {
     let end = dialect.think_end();
+    // A model that opens its own block reasons exactly when the turn starts with the tag.
+    let (thinking, out) = if dialect.opens_thinking() {
+        match out.trim_start().strip_prefix(dialect.think_open()) {
+            Some(rest) => (true, rest),
+            None => (false, out),
+        }
+    } else {
+        (thinking, out)
+    };
     let (reasoning, content) = if thinking {
         match out.find(end) {
             Some(i) => (out[..i].trim().to_string(), out[i + end.len()..].to_string()),
@@ -449,6 +475,7 @@ pub fn parse_output_in(dialect: Dialect, out: &str, thinking: bool, tools: bool,
         match dialect {
             Dialect::Qwen => parse_tool_calls_with(&content, schemas),
             Dialect::Hy4 => parse_hy4_tool_calls(&content, schemas),
+            Dialect::Mistral => parse_mistral_tool_calls(&content, schemas),
         }
     } else {
         (content.trim().to_string(), vec![])
@@ -458,6 +485,34 @@ pub fn parse_output_in(dialect: Dialect, out: &str, thinking: bool, tools: bool,
         content,
         tool_calls,
     }
+}
+
+/// Mistral's calls: `[TOOL_CALLS]name[ARGS]{json}`, repeated. The text before the first call is the content; a call
+/// whose arguments do not parse as a JSON object keeps them as a string, the way a client would have sent them.
+fn parse_mistral_tool_calls(s: &str, _schemas: &ToolSchemas) -> (String, Vec<ToolCall>) {
+    let Some(first) = s.find(MI_CALL) else {
+        return (s.trim().to_string(), vec![]);
+    };
+    let content = s[..first].trim().to_string();
+    let mut calls = Vec::new();
+    for part in s[first..].split(MI_CALL).filter(|p| !p.trim().is_empty()) {
+        let (name, args) = match part.split_once(MI_ARGS) {
+            Some((n, a)) => (n.trim(), a.trim()),
+            None => (part.trim(), "{}"),
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let arguments = serde_json::from_str::<Value>(args)
+            .ok()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| Value::String(args.to_string()));
+        calls.push(ToolCall {
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    (content, calls)
 }
 
 /// Length of the longest suffix of `s` that is a proper prefix of one of `tags` (text that must be held back).
@@ -493,6 +548,23 @@ pub fn openai_tool_calls(calls: &[ToolCall], id_base: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mistral opens its own reasoning: a turn reasons only when it starts with `[THINK]`, and its calls follow
+    /// one another as `[TOOL_CALLS]name[ARGS]{json}` (#359).
+    #[test]
+    fn a_mistral_turn_splits_into_reasoning_text_and_calls() {
+        let s = ToolSchemas::default();
+        let out = "[THINK]check both[/THINK]Let me look.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Rome\"}";
+        let p = parse_output_in(Dialect::Mistral, out, true, true, &s);
+        assert_eq!(p.reasoning, "check both");
+        assert_eq!(p.content, "Let me look.");
+        assert_eq!(p.tool_calls.len(), 2);
+        assert_eq!(p.tool_calls[1].name, "get_weather");
+        assert_eq!(p.tool_calls[1].arguments, json!({"city": "Rome"}));
+        // Without the tag the whole turn is text, whatever the request asked.
+        let p = parse_output_in(Dialect::Mistral, "Paris.", true, false, &s);
+        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("", "Paris."));
+    }
 
     #[test]
     fn splits_reasoning_and_tools() {

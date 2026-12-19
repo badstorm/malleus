@@ -49,6 +49,8 @@ pub struct Session {
     /// block), then the scores of a group of queries and the selection bitsets of the last input (with the unions of
     /// 64 queries), grown on demand.
     pub(crate) idx_kb: Vec<DeviceBuffer>,
+    /// NemoChonk's MTP state: its cache, the rows waiting for the head and the verify snapshots (#359).
+    pub(crate) nemochonk: Option<Box<crate::nemochonk::Spec>>,
     pub(crate) idx_tk: Vec<DeviceBuffer>,
     pub(crate) idx_tp: Vec<DeviceBuffer>,
     pub(crate) idx_scores: Option<DeviceBuffer>,

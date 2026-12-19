@@ -21,7 +21,9 @@ pub use catalog::{Catalog, ModelSpec};
 
 use anyhow::{Context, Result};
 use malleus_device::DeviceBuffer;
-use malleus_model::image_pre::{PreConfig, decode, inkling2_fit, preprocess_inkling2, preprocess_rgb};
+use malleus_model::image_pre::{
+    PreConfig, decode, inkling2_fit, preprocess_inkling2, preprocess_nemochonk, preprocess_rgb,
+};
 use malleus_model::mrope;
 use malleus_model::{GEMV_MAX_T, Model, Session, Snapshot};
 use std::sync::Arc;
@@ -725,6 +727,17 @@ pub const DEFAULT_DRAFT_PMIN: f32 = 0.8;
 /// tower can afford more.
 const DEFAULT_VISION_MAX_PATCHES: usize = 2048;
 
+/// The prompt tokens of a NemoChonk image of `rows x cols` merged patches: each row its `[IMG]`s then `[IMG_BREAK]`,
+/// `[IMG_END]` closing the last (#359).
+fn nemochonk_rows(g: &malleus_model::nemochonk_vision::VisionGeometry, rows: usize, cols: usize) -> Vec<u32> {
+    let mut v = Vec::with_capacity(rows * (cols + 1));
+    for r in 0..rows {
+        v.extend(std::iter::repeat_n(g.image_token, cols));
+        v.push(if r + 1 == rows { g.end_token } else { g.break_token });
+    }
+    v
+}
+
 /// Seconds a single request may run before the watchdog ends the process (the unit restarts it). 0 disables it.
 /// Without this, any long or pathological request hangs the service until someone restarts it by hand.
 const DEFAULT_REQUEST_TIMEOUT: u64 = 600;
@@ -1081,8 +1094,12 @@ impl Worker {
             // expansion below is family-specific.
             let hy4_merge = self.model.hy4_vision_merge();
             let inkling2 = self.model.inkling2_vision().is_some();
+            // NemoChonk (#359): one row of merged patches per grid row, each closed by `[IMG_BREAK]`, the last by
+            // `[IMG_END]`; the tower returns the break and end embeddings with the image rows, so one insert covers it
+            let nemochonk = self.model.nemochonk_vision();
             let (merge, patch) = match hy4_merge {
                 Some(m) => (m, 16),
+                None if nemochonk.is_some() => (2, 14),
                 // Inside the tower: the placeholder expands one token per tile, and the 2x2 merge is patches.
                 None if inkling2 => (1, 40),
                 None => {
@@ -1117,7 +1134,11 @@ impl Worker {
                 hashes.push(hash);
                 let ikey = (hash, bytes.len(), max_patches);
                 if let Some(e) = self.images.get(ikey) {
-                    expanded.extend(std::iter::repeat_n(token, e.rows));
+                    if let Some(vis) = nemochonk {
+                        expanded.extend(nemochonk_rows(&vis.g, e.grid.0, e.grid.1));
+                    } else {
+                        expanded.extend(std::iter::repeat_n(token, e.rows));
+                    }
                     if hy4_merge.is_some() {
                         hgrids.push((1, e.grid.0, e.grid.1));
                     } else if !inkling2 {
@@ -1128,6 +1149,45 @@ impl Worker {
                     continue;
                 }
                 let (rgb, h, w) = decode(bytes, &PreConfig::default())?;
+                if let Some(vis) = nemochonk {
+                    let g = &vis.g;
+                    let pre = preprocess_nemochonk(
+                        &rgb,
+                        h,
+                        w,
+                        g.patch,
+                        g.merge,
+                        g.max_side,
+                        max_patches,
+                        malleus_model::nemochonk_vision::MEAN,
+                        malleus_model::nemochonk_vision::STD,
+                    )?;
+                    let (rows, cols) = (pre.grid_h / 2, pre.grid_w / 2);
+                    // smaller than the processor's own grid: the patch cap scaled it down
+                    let unit = g.patch * g.merge;
+                    if pre.grid_h * g.patch + unit <= h.min(g.max_side)
+                        || pre.grid_w * g.patch + unit <= w.min(g.max_side)
+                    {
+                        eprintln!(
+                            "image {w}x{h} -> {}x{} ({} patches, cap {max_patches}): the vision tower is quadratic \
+                             in the patches, MALLEUS_VISION_MAX_PATCHES raises the cap",
+                            pre.grid_w * g.patch,
+                            pre.grid_h * g.patch,
+                            pre.n_patches()
+                        );
+                    }
+                    expanded.extend(nemochonk_rows(g, rows, cols));
+                    starts.push(start);
+                    let (buf, n) = vis.encode(&self.model, &pre)?;
+                    let e = Encoded {
+                        rows: n,
+                        grid: (rows, cols),
+                        buf: Arc::new(buf),
+                    };
+                    self.images.put(ikey, e.clone());
+                    merged.push(e.buf);
+                    continue;
+                }
                 if let Some(vis) = self.model.inkling2_vision() {
                     // The processor pads to a multiple of 40 rather than resizing, so the budget is expressed in
                     // 20x20 patches — what the tower's quadratic attention actually costs — and bounds the padded
@@ -1245,7 +1305,7 @@ impl Worker {
             req.snapshot_at = snapshot_at;
             // Inkling-2 has no RoPE on the text (its positions are relative), so there is nothing to derive from the
             // grid: the graph reads the rows it is given.
-            let pos = if inkling2 {
+            let pos = if inkling2 || nemochonk.is_some() {
                 None
             } else {
                 Some(match hy4_merge {

@@ -308,6 +308,8 @@ fn image_pad_id(chat: &Chat) -> Option<u32> {
         "<|image_pad|>",
         "<\u{ff5c}hy_image\u{2581}pad:opensource\u{ff5c}>",
         "<|unused_200054|>",
+        // NemoChonk (Mistral's Tekken): one `[IMG]` per image, expanded into its rows by the scheduler
+        "[IMG]",
     ]
     .iter()
     .find_map(|t| chat.token_id(t))
@@ -973,6 +975,8 @@ fn budget_close(d: Dialect) -> String {
 fn dialect(chat: &Chat) -> Dialect {
     if chat.token_id(HY_THINK_END).is_some() {
         Dialect::Hy4
+    } else if chat.token_id(text::MI_THINK_END).is_some() && chat.token_id(text::MI_CALL).is_some() {
+        Dialect::Mistral
     } else {
         Dialect::Qwen
     }
@@ -1337,7 +1341,8 @@ impl Splitter {
     fn new(dialect: Dialect, thinking: bool, tools: bool) -> Self {
         Splitter {
             dialect,
-            in_reasoning: thinking,
+            // A model that opens its own block starts outside it: the tag decides (`push`).
+            in_reasoning: thinking && !dialect.opens_thinking(),
             tools,
             in_tool: false,
             content_started: false,
@@ -1377,6 +1382,18 @@ impl Splitter {
                 self.buf.drain(..self.buf.len() - t);
                 if self.buf.is_empty() {
                     return out;
+                }
+                let open = self.dialect.think_open();
+                if self.dialect.opens_thinking() {
+                    if let Some(rest) = self.buf.strip_prefix(open) {
+                        self.buf = rest.to_string();
+                        self.in_reasoning = true;
+                        continue;
+                    }
+                    // Not enough of the turn yet to tell the tag from text.
+                    if !last && open.starts_with(self.buf.as_str()) {
+                        return out;
+                    }
                 }
                 self.content_started = true;
             }
@@ -2052,6 +2069,43 @@ mod tests {
 
     /// Hy4's tags, fed byte by byte (#354): the reasoning ends at `</think:opensource>` and the text stops at the
     /// calls, whose wrapper never reaches the client as text.
+    #[test]
+    fn splitter_streams_a_mistral_turn() {
+        // The tag arrives in pieces, the reasoning and the text after it; nothing of the tag reaches the client.
+        let mut sp = Splitter::new(Dialect::Mistral, true, false);
+        let mut got = Vec::new();
+        for piece in ["[TH", "INK]", "plan", "[/THINK]", "Pa", "ris."] {
+            got.extend(sp.push(piece, false));
+        }
+        got.extend(sp.push("", true));
+        let reasoning: String = got
+            .iter()
+            .filter_map(|d| {
+                if let Delta::Reasoning(r) = d {
+                    Some(r.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let content: String = got
+            .iter()
+            .filter_map(|d| {
+                if let Delta::Content(c) = d {
+                    Some(c.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!((reasoning.as_str(), content.as_str()), ("plan", "Paris."));
+        // A turn that does not open the block is all text.
+        let mut sp = Splitter::new(Dialect::Mistral, true, false);
+        let mut got = sp.push("Paris.", false);
+        got.extend(sp.push("", true));
+        assert!(matches!(got.as_slice(), [Delta::Content(c)] if c == "Paris."));
+    }
+
     #[test]
     fn splitter_streams_a_hy4_turn() {
         let out = "17*23 is 391</think:opensource>391.<tool_calls:opensource><tool_call:opensource>bash\

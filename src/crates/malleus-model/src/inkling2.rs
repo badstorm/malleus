@@ -205,6 +205,7 @@ pub(crate) fn config(cfg: &Value, generation_config: Option<&str>) -> Result<Con
         hy4: None,
         inkling2: Some(inkling2),
         deepseek: None,
+        nemochonk: None,
     };
     c.validate()?;
     Ok(c)
@@ -1898,6 +1899,7 @@ pub(crate) fn new_session(model: &crate::engine::Model, max_ctx: usize) -> Resul
         ix_gk: Vec::new(),
         ix_pooled: Vec::new(),
         ix_pos: None,
+        nemochonk: None,
     })
 }
 
