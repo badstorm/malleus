@@ -862,11 +862,7 @@ fn load_model(path: &Path) -> Result<Model> {
         // graph has no vision span yet (issue #121).
         if matches!(
             m.cfg.family,
-            Family::Hy4
-                | Family::Inkling2
-                | Family::Deepseek41
-                | Family::Nemochonk
-                | Family::Muse
+            Family::Hy4 | Family::Inkling2 | Family::Deepseek41 | Family::Nemochonk | Family::Muse
         ) {
             return Ok(());
         }
