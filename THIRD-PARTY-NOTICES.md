@@ -82,6 +82,13 @@ the reference logits.
 Weights are not part of this repository and keep the license of their original model. `docs/models/` says which
 checkpoint each file was converted from; the conversion changes the storage format, not the terms.
 
+NemoChonk-Nano-95B-A7B (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) is under the **Mistral 5 Ecosystem Open-Weight
+License**, not Apache-2.0: every copy of the converted file carries that license and Mistral AI's attribution, and
+serving it as a model-as-a-service business, or using it above the license's revenue threshold, needs a separate
+commercial license from Mistral AI. Its image preprocessing (resize to a multiple of 28, CLIP mean and deviation)
+follows the published description of the release's `mistral-common` tokenizer (Apache-2.0); the engine code is
+written here.
+
 ## License of Malleus itself
 
 The **Apache License 2.0** ([LICENSE](LICENSE)), with the attribution notices in [NOTICE](NOTICE) and the names
