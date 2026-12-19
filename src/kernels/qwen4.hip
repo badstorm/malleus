@@ -1189,11 +1189,12 @@ typedef float f32x8 __attribute__((ext_vector_type(8)));
 // heads of Hy4's `kv_b_proj` V half, whose rows are a contiguous block per head.
 // H (`gemm_bf16_wmma_h`): f16 operands, three more mantissa bits for the activations, and any K, the columns past it
 // staged as zeros (the vision tower: bf16 activations cost it 1.8e-2 of relative error, and its fc2 has K = 4304).
-template <bool H>
+template <int H>
 __device__ __forceinline__ void gemm_bf16_wmma_body(float* out, const float* x, const bf16_t* W, int T, int N, int K,
                                                     int ldx, int ldo, int wld, int woff) {
     __shared__ __attribute__((aligned(16))) uint16_t xs[64][40];
     __shared__ __attribute__((aligned(16))) uint16_t ws[64][40];
+    __shared__ __attribute__((aligned(16))) uint16_t xl[H == 2 ? 64 : 1][40];
     const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
     const int t0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
     const float* xb = x + (size_t)blockIdx.z * K;
@@ -1209,8 +1210,10 @@ __device__ __forceinline__ void gemm_bf16_wmma_body(float* out, const float* x, 
                 const bool in = k0 + c < K;
                 const float xv = in ? xb[(size_t)min(t0 + r, T - 1) * ldx + k0 + c] : 0.f;
                 const float wv = in ? bf2f(Wb[(size_t)min(n0 + r, N - 1) * K + k0 + c]) : 0.f;
-                xs[r][c] = __builtin_bit_cast(uint16_t, (_Float16)xv);
+                const _Float16 hi = (_Float16)xv;
+                xs[r][c] = __builtin_bit_cast(uint16_t, hi);
                 ws[r][c] = __builtin_bit_cast(uint16_t, (_Float16)wv);
+                if (H == 2) xl[r][c] = __builtin_bit_cast(uint16_t, (_Float16)(xv - (float)hi));
             } else {
                 xs[r][c] = f2bf(xb[(size_t)min(t0 + r, T - 1) * ldx + k0 + c]);
                 ws[r][c] = Wb[(size_t)min(n0 + r, N - 1) * K + k0 + c];
@@ -1221,11 +1224,15 @@ __device__ __forceinline__ void gemm_bf16_wmma_body(float* out, const float* x, 
         for (int kk = 0; kk < 32; kk += 16) {
 #pragma unroll
             for (int f = 0; f < 2; ++f) {
-                if (H)
+                if (H) {
                     acc[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const f16x16*)&xs[wt + lane % 16][kk],
                                                                         *(const f16x16*)&ws[wn + f * 16 + lane % 16][kk],
                                                                         acc[f]);
-                else
+                    if (H == 2)
+                        acc[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                            *(const f16x16*)&xl[wt + lane % 16][kk], *(const f16x16*)&ws[wn + f * 16 + lane % 16][kk],
+                            acc[f]);
+                } else
                     acc[f] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(*(const bf16x16*)&xs[wt + lane % 16][kk],
                                                                          *(const bf16x16*)&ws[wn + f * 16 + lane % 16][kk],
                                                                          acc[f]);
@@ -1243,12 +1250,19 @@ __device__ __forceinline__ void gemm_bf16_wmma_body(float* out, const float* x, 
 
 extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma(float* out, const float* x, const bf16_t* W, int T,
                                                                 int N, int K, int ldx, int ldo, int wld, int woff) {
-    gemm_bf16_wmma_body<false>(out, x, W, T, N, K, ldx, ldo, wld, woff);
+    gemm_bf16_wmma_body<0>(out, x, W, T, N, K, ldx, ldo, wld, woff);
 }
 
 extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma_h(float* out, const float* x, const bf16_t* W, int T,
                                                                   int N, int K, int ldx, int ldo, int wld, int woff) {
-    gemm_bf16_wmma_body<true>(out, x, W, T, N, K, ldx, ldo, wld, woff);
+    gemm_bf16_wmma_body<1>(out, x, W, T, N, K, ldx, ldo, wld, woff);
+}
+
+// H2 (`gemm_bf16_wmma_h2`): the input as two f16, its value and the remainder, two WMMAs a fragment: the activation
+// keeps ~21 bits, for projections whose output selects something (NemoChonk's router, #359).
+extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma_h2(float* out, const float* x, const bf16_t* W, int T,
+                                                                   int N, int K, int ldx, int ldo, int wld, int woff) {
+    gemm_bf16_wmma_body<2>(out, x, W, T, N, K, ldx, ldo, wld, woff);
 }
 
 #endif

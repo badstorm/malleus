@@ -196,6 +196,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "hc_mix_inv",
             "gemm_bf16_wmma",
             "gemm_bf16_wmma_h",
+            "gemm_bf16_wmma_h2",
             "idx_compact",
             "attention_sel",
         ],

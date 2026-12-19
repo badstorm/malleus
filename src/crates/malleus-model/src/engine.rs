@@ -1533,6 +1533,30 @@ impl Model {
             ]
         };
         if let Weights::Bf16(b) = &w.w {
+            // NemoChonk's prompt chunks: its bf16 projections (the router, the GDP decay and beta) on WMMA, the input
+            // split in two f16 so it keeps ~21 bits; `NC_BF16_WMMA=0` keeps the scalar f32 GEMM (#359)
+            if self.nemochonk.is_some()
+                && !acc
+                && t >= 16
+                && self.k.has("gemm_bf16_wmma_h2")
+                && std::env::var("NC_BF16_WMMA").map_or(true, |v| v != "0")
+            {
+                let args = [
+                    out.into(),
+                    x.into(),
+                    b.into(),
+                    t.into(),
+                    w.n.into(),
+                    w.k.into(),
+                    w.k.into(),
+                    w.n.into(),
+                    0i32.into(),
+                    0i32.into(),
+                ];
+                let grid = (w.n.div_ceil(64) as u32, t.div_ceil(64) as u32, 1);
+                self.k.get("gemm_bf16_wmma_h2").launch(grid, (256, 1, 1), 0, s, &args)?;
+                return Ok(());
+            }
             let grid = (w.n.div_ceil(8) as u32, t.div_ceil(8) as u32, 1);
             let args = [
                 out.into(),
