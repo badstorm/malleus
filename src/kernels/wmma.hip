@@ -314,6 +314,23 @@ __device__ __forceinline__ void w2_to_s8(uint32_t w, uint32_t o[4]) {
     }
 }
 
+// Sixty-four 3-bit codes (six dwords, LSB-first, code i at bit 3i) -> sixty-four int8 levels -4..3 in sixteen u32.
+// MLS3 stores the level as value + 4, and its scale multiplies the integer level directly.
+__device__ __forceinline__ void w3_to_s8(const uint32_t w[6], uint32_t o[16]) {
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        uint32_t d = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int bit = 3 * (4 * j + i), idx = bit >> 5, sh = bit & 31;
+            const uint32_t hi = idx < 5 ? w[idx + 1] : 0u;
+            const int v = (int)(__funnelshift_r(w[idx], hi, sh) & 7u) - 4;
+            d |= ((uint32_t)v & 0xffu) << (8 * i);
+        }
+        o[j] = d;
+    }
+}
+
 // out[T, N] (+)= (xq[T, K] * xsc[T, K / 128]) . W[N, K]^T with int8 WMMA. W4: MLS4 nibbles + fp16 scale per 128-group;
 // otherwise MLS8 int8 + fp32 scale per row. One 128-wide K group per step: int32 partial sums are folded into fp32
 // with the group scale. 256 threads = 8 waves as WAVES_T x (8 / WAVES_T).
@@ -717,12 +734,16 @@ GEMM_A4(gemm_w4a4_m32, 32, 1)
 // e8m0 bytes). A 128-group widens to int8 as 2 * e2m1 shifted by its 32-block's exponent over the group's largest
 // minus 3 (|level| <= 96): exact while the four exponents of a group span at most four steps, and the group scale is
 // a power of two.
-template <int BM, int WAVES_T, bool GLU, bool A4, bool YB = false, bool W2 = false, bool MX4 = false>
+// W3: MLS3 weights, widened like MLS2. e_lo / e_hi: a band of experts stored in its own buffer (expert e_lo first);
+// tiles of other experts are left to the band that holds them.
+template <int BM, int WAVES_T, bool GLU, bool A4, bool YB = false, bool W2 = false, bool MX4 = false, bool W3 = false>
 __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const float* xsc, const uint8_t* q,
                                             const __half* sc, const int* offs, const int2* tiles, const int* ntiles,
-                                            int N, int K) {
-    static_assert(!(A4 && W2), "the int4 path is for MLS4 weights");
-    static_assert(!(MX4 && (A4 || W2 || GLU)), "the MXFP4 path is int8 activations without GLU");
+                                            int N, int K, int e_lo = 0, int e_hi = 1 << 30) {
+    static_assert(!(A4 && (W2 || W3)) && !(W2 && W3), "one weight width; the int4 path is for MLS4 weights");
+    static_assert(!(MX4 && (A4 || W2 || W3 || GLU)), "the MXFP4 path is int8 activations without GLU");
+    // Bytes of one weight row: 2, 3 or 4 bits per weight.
+    const size_t RB = W2 ? (size_t)K / 4 : W3 ? (size_t)K * 3 / 8 : (size_t)K / 2;
     constexpr int WAVES_N = 8 / WAVES_T, WT = BM / WAVES_T, WN = BN / WAVES_N, FA = WT / 16, FB = WN / 16;
     // Bytes of one 128-wide K group held in LDS per row: 128 with the activations widened to int8, 64 when both
     // operands stay nibbles (A4). The 72-byte A4 row stride keeps the fragment loads bank-conflict free but is only
@@ -731,7 +752,7 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
     constexpr int XP = 256 / BM, AB = A4 ? 64 : 128, STR = A4 ? 72 : 144, XBA = AB / XP;
     // Where the two threads of a weight row write: for MLS4 32 nibble bytes stay 32 bytes, widened to int8 they are
     // 64; MLS2 loads 16 packed bytes and widens them to 64 int8. The row is 128 int8 either way.
-    constexpr int WOB = A4 ? 32 : 64, WGB = W2 ? 16 : 32;
+    constexpr int WOB = A4 ? 32 : 64, WGB = W2 ? 16 : W3 ? 24 : 32;
     using VT = std::conditional_t<A4, uint2, uint4>;
     constexpr int VS = (int)sizeof(VT), XV = XBA / VS, XGS = AB / VS, WVN = WGB / VS, WGS = (2 * WGB) / VS;
     // Two LDS stages: group g + 1 writes into the other stage while the waves are still multiplying g, so one
@@ -747,10 +768,12 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
     const int nn_tiles = (N + BN - 1) / BN, tile = blockIdx.x / nn_tiles, nb = blockIdx.x % nn_tiles;
     if (tile >= *ntiles) return;
     const int2 td = tiles[tile];
-    const int e = td.x, r0 = offs[e] + td.y, T = min(BM, offs[e + 1] - r0);
+    const int e = td.x;
+    if (e < e_lo || e >= e_hi) return;
+    const int r0 = offs[e] + td.y, T = min(BM, offs[e + 1] - r0);
     const int G = K / 128, I = N / 2;
-    const uint8_t* qe = q + (size_t)e * N * (W2 ? K / 4 : K / 2);
-    const __half* se = sc + (size_t)e * N * G;
+    const uint8_t* qe = q + (size_t)(e - e_lo) * N * RB;
+    const __half* se = sc + (size_t)(e - e_lo) * N * G;
     const int n0 = nb * BN;
     const int wt = (wave / WAVES_N) * WT, wn = (wave % WAVES_N) * WN;
     float8 accf[FA][FB];
@@ -763,8 +786,11 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
     const int v = min(n0 + wrow, N - 1);
     const int n = GLU ? (v >> 5) * 16 + (v & 15) + ((v >> 4) & 1) * I : v;
     const VT* xp = (const VT*)(xq + (size_t)t * (A4 ? K / 2 : K) + xpart * XBA);
-    const VT* qp = (const VT*)(qe + (size_t)n * (W2 ? K / 4 : K / 2) + wpart * WGB);
-    VT xv[XV], wv[WVN];
+    const VT* qp = (const VT*)(qe + (size_t)n * RB + wpart * WGB);
+    // MLS3: 24 bytes per thread and 48 per group, 8-byte aligned, so they are read as three uint2.
+    const uint2* qp3 = (const uint2*)(qe + (size_t)n * RB + wpart * WGB);
+    VT xv[XV], wv[W3 ? 1 : WVN];
+    uint2 wv3[3];
     float wscv = 1.f, xscv = 0.f;
     uint32_t mxe = 0;  // MX4: the group's four e8m0 exponents
     // int8 activations: the activation scale is read with the group's operands, not after them (-8 % on the
@@ -772,8 +798,13 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
     auto load = [&](int g) {
 #pragma unroll
         for (int i = 0; i < XV; ++i) xv[i] = xp[g * XGS + i];
+        if constexpr (W3) {
 #pragma unroll
-        for (int i = 0; i < WVN; ++i) wv[i] = qp[g * WGS + i];
+            for (int i = 0; i < 3; ++i) wv3[i] = qp3[g * 6 + i];
+        } else {
+#pragma unroll
+            for (int i = 0; i < WVN; ++i) wv[i] = qp[g * WGS + i];
+        }
         if constexpr (MX4)
             mxe = *(const uint32_t*)((const uint8_t*)sc + ((size_t)e * N + n) * (K / 32) + 4 * g);
         else
@@ -811,6 +842,12 @@ __device__ __forceinline__ void moe_a4_impl(float* out, const int8_t* xq, const 
             for (int i = 0; i < 4; ++i) d[i] = ((const uint4*)o8)[i];
             // 2^(base - 127) / 2, built from its exponent bits (base - 1 >= 1 for every real expert scale)
             wscv = __uint_as_float((uint32_t)max(base - 1, 1) << 23);
+        } else if constexpr (W3) {
+            const uint32_t w3[6] = {wv3[0].x, wv3[0].y, wv3[1].x, wv3[1].y, wv3[2].x, wv3[2].y};
+            uint32_t o[16];
+            w3_to_s8(w3, o);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) d[i] = (uint4){o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]};
         } else if constexpr (W2) {
             const uint32_t* w2 = (const uint32_t*)wv;
             uint32_t o[16];
@@ -1115,6 +1152,26 @@ MOE_W2(moe_w2a8_m32, 32, 2, false, 8, false)
 MOE_W2(moe_w2a8_yh, 64, 2, false, MOE_WPE_DN, true)
 MOE_W2(moe_w2a8_m128_yh, 128, 4, false, 8, true)
 MOE_W2(moe_w2a8_m32_yh, 32, 2, false, 8, true)
+
+// One band of a layer's experts in its own buffer (#344): the same tiles, each kernel taking only the experts of its
+// band, so a layer can hold its most used experts at 4 bits and the rest at 3 or 2.
+#define MOE_BAND(NAME, BM, WT, WPE, W2, W3)                                                                        \
+    extern "C" __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE)))                    \
+        NAME(float* out, const int8_t* xq, const float* xsc, const uint8_t* q, const __half* sc, const int* offs,  \
+             const int2* tiles, const int* ntiles, int N, int K, int e_lo, int e_hi) {                             \
+        moe_a4_impl<BM, WT, false, false, false, W2, false, W3>(out, xq, xsc, q, sc, offs, tiles, ntiles, N, K, e_lo,     \
+                                                         e_hi);                                                    \
+    }
+
+MOE_BAND(moe_w4a8_band, 64, 2, MOE_WPE_DN, false, false)
+MOE_BAND(moe_w4a8_m128_band, 128, 4, 8, false, false)
+MOE_BAND(moe_w4a8_m32_band, 32, 2, 8, false, false)
+MOE_BAND(moe_w3a8_band, 64, 2, MOE_WPE_DN, false, true)
+MOE_BAND(moe_w3a8_m128_band, 128, 4, 8, false, true)
+MOE_BAND(moe_w3a8_m32_band, 32, 2, 8, false, true)
+MOE_BAND(moe_w2a8_band, 64, 2, MOE_WPE_DN, true, false)
+MOE_BAND(moe_w2a8_m128_band, 128, 4, 8, true, false)
+MOE_BAND(moe_w2a8_m32_band, 32, 2, 8, true, false)
 
 // xg[r] = xq[perm[r] / slots] (int4 rows of K / 2 bytes) with its K / 128 group scales.
 extern "C" __global__ void __launch_bounds__(128) moe_gather_g4(int8_t* xg, float* sg, const int8_t* xq,

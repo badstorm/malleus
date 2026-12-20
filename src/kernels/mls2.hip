@@ -181,3 +181,63 @@ extern "C" __global__ void __launch_bounds__(256) moe_down2(float* out, const fl
         *o = accumulate ? *o + acc[r] : acc[r];
     }
 }
+
+// Routed experts of a decode step or a verify over one band of MLS2 experts in its own buffer (#344): the
+// tiles and pairs of moe_grp_core (quant.hip), the input rows already rotated. Each output row is one dot product
+// summed in a fixed order whatever the tile's row count, so a verify row equals the serial step bit for bit.
+//   gate|up: out [P, N], input row of pair p = p / slots; down: out [P, N] in expert order, input row p.
+template <bool GU, int MAXT>
+__device__ __forceinline__ void moe_grp2_core(float* out, const float* x, const uint8_t* q, const __half* sc,
+                                               const int* offs, const int* perm, const int* tiles,
+                                               const int* ntiles, int slots, int N, int K, int e_lo, int e_hi) {
+    const int ti = blockIdx.y;
+    if (ti >= ntiles[0]) return;
+    const int e = tiles[2 * ti], r0 = tiles[2 * ti + 1];
+    if (e < e_lo || e >= e_hi) return;
+    const int rows = min(MAXT, offs[e + 1] - offs[e] - r0);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int n0 = (blockIdx.x * 8 + warp) * 4;
+    if (n0 >= N || rows <= 0) return;
+    const int G = K / 128;
+    const size_t row_bytes = (size_t)K * 2 / 8;
+    const uint8_t* qe = q + (size_t)(e - e_lo) * N * row_bytes;
+    const __half* se = sc + (size_t)(e - e_lo) * N * G;
+    for (int j = 0; j < rows; ++j) {
+        const int pr = perm[offs[e] + r0 + j];
+        const float* xp = x + (size_t)(GU ? pr / slots : pr) * K;
+        const size_t orow = GU ? (size_t)pr : (size_t)(offs[e] + r0 + j);
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int k = lane * 32; k < K; k += 1024) {
+            float wf[4][32];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) mls2_unpack(qe, se, row_bytes, G, n0 + r < N ? n0 + r : N - 1, k, wf[r]);
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const float4 xv = *(const float4*)(xp + k + 4 * c);
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    acc[r] += xv.x * wf[r][c * 4] + xv.y * wf[r][c * 4 + 1] + xv.z * wf[r][c * 4 + 2] +
+                              xv.w * wf[r][c * 4 + 3];
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float v = mls2_warp_sum(acc[r]);
+            if (lane == 0 && n0 + r < N) out[orow * N + n0 + r] = v;
+        }
+    }
+}
+#define MOE_GRP2_BAND(SUF, MAXT)                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256)                                                                 \
+        moe_gu_grp##SUF##_w2(float* out, const float* x, const uint8_t* q, const __half* sc, const int* offs,         \
+                             const int* perm, const int* tiles, const int* ntiles, int slots, int N, int K,            \
+                             int e_lo, int e_hi) {                                                                    \
+        moe_grp2_core<true, MAXT>(out, x, q, sc, offs, perm, tiles, ntiles, slots, N, K, e_lo, e_hi);              \
+    }                                                                                                                 \
+    extern "C" __global__ void __launch_bounds__(256)                                                                 \
+        moe_dn_grp##SUF##_w2(float* out, const float* x, const uint8_t* q, const __half* sc, const int* offs,         \
+                             const int* perm, const int* tiles, const int* ntiles, int N, int K, int e_lo, int e_hi) { \
+        moe_grp2_core<false, MAXT>(out, x, q, sc, offs, perm, tiles, ntiles, 1, N, K, e_lo, e_hi);                 \
+    }
+MOE_GRP2_BAND(1, 1)
+MOE_GRP2_BAND(, 6)

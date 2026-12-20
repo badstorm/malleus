@@ -357,12 +357,34 @@ pub(crate) struct Moe {
     pub(crate) bias: DeviceBuffer,
     pub(crate) pre: Linear,
     pub(crate) up: Linear,
-    /// MLS4 `[experts, 2 * inter, latent]` and its group scales.
-    pub(crate) gu: (DeviceBuffer, DeviceBuffer),
-    /// MLS4 `[experts, latent, inter]` and its group scales.
-    pub(crate) down: (DeviceBuffer, DeviceBuffer),
+    /// The routed experts, in bands of consecutive experts; one MLS4 band for a file without bands.
+    pub(crate) bands: Vec<ExpertBand>,
     pub(crate) shared: (Linear, Linear, Linear),
     pub(crate) norm: DeviceBuffer,
+}
+
+/// Experts `[lo, hi)` of a layer in one buffer each for gate|up and down (#344). The converter orders a layer's experts
+/// by use and the router rows with them, so a band is a range: the most used ones can stay at 4 bits and the rest go
+/// to 3 or 2. gate|up and down may differ in width (cold experts: gate|up at 2 bits, down at 3).
+pub(crate) struct ExpertBand {
+    pub(crate) lo: usize,
+    pub(crate) hi: usize,
+    /// Bits per weight of gate|up and of down: 4, 3 or 2.
+    pub(crate) bits: (usize, usize),
+    /// `[hi - lo, 2 * inter, latent]` and its group scales.
+    pub(crate) gu: (DeviceBuffer, DeviceBuffer),
+    /// `[hi - lo, latent, inter]` and its group scales.
+    pub(crate) down: (DeviceBuffer, DeviceBuffer),
+}
+
+impl Moe {
+    /// The whole layer as one MLS4 stack: the file without bands, which keeps the kernels it always ran.
+    pub(crate) fn whole_mls4(&self) -> Option<&ExpertBand> {
+        match self.bands.as_slice() {
+            [b] if b.bits == (4, 4) => Some(b),
+            _ => None,
+        }
+    }
 }
 
 #[allow(dead_code, clippy::large_enum_variant)]
@@ -611,7 +633,7 @@ fn load_layer(
     let ffn = if h.sparse[i] {
         let e = h_experts(src)?;
         let inter = moe_inter_width(src, &p("mlp"))?;
-        let (g, s) = stack_experts(src, up, &p("mlp"), e, h.latent, inter)?;
+        let bands = expert_bands(src, up, &p("mlp"), e, h.latent, inter)?;
         Ffn::Latent(Moe {
             router: Linear {
                 w: crate::weights::Weights::Bf16(up.tensor(src, &p("mlp.gate.weight"), &[e, c.hidden])?),
@@ -622,8 +644,7 @@ fn load_layer(
             bias: up.typed(src, &p("mlp.gate.e_score_correction_bias"), DType::F32, &[e])?,
             pre: up.linear(src, &p("mlp.routed_expert_down_proj"), h.latent, c.hidden)?,
             up: up.linear(src, &p("mlp.routed_expert_up_proj"), c.hidden, h.latent)?,
-            gu: g,
-            down: s,
+            bands,
             shared: (
                 up.linear(src, &p("mlp.shared_experts.gate_proj"), inter, c.hidden)?,
                 up.linear(src, &p("mlp.shared_experts.up_proj"), inter, c.hidden)?,
@@ -840,10 +861,12 @@ fn e4m3(x: f32) -> f32 {
     sign * ((a / step).round() * step).min(MAX)
 }
 
+/// The routed experts per layer: the router's rows, which a banded file (#344) keeps whole while its experts are
+/// split across `down_proj.bandN`.
 fn h_experts(src: &dyn TensorSource) -> Result<usize> {
     let info = src
-        .info("model.layers.1.mlp.experts.down_proj")
-        .context("hy4 experts")?;
+        .info("model.layers.1.mlp.gate.weight")
+        .context("hy4 experts: no router in layer 1")?;
     Ok(info.shape[0])
 }
 
@@ -854,33 +877,68 @@ fn moe_inter_width(src: &dyn TensorSource, base: &str) -> Result<usize> {
     info.shape.first().copied().context("hy4 shared expert shape")
 }
 
-/// The routed experts: one MLS4 matrix of `[experts, 2 * inter, latent]` and one of `[experts, latent, inter]`.
-fn stack_experts(
+/// The routed experts: `experts.gate_up_proj` `[experts, 2 * inter, latent]` and `experts.down_proj`
+/// `[experts, latent, inter]` as one MLS4 band, or the bands `.band0`, `.band1`, ... of a banded file, in expert order,
+/// each in MLS4, MLS3 or MLS2 (#344).
+fn expert_bands(
     src: &dyn TensorSource,
     up: &mut Uploader,
     base: &str,
     experts: usize,
     latent: usize,
     inter: usize,
-) -> Result<((DeviceBuffer, DeviceBuffer), (DeviceBuffer, DeviceBuffer))> {
-    let mut stack = |name: &str, n: usize, k: usize| -> Result<(DeviceBuffer, DeviceBuffer)> {
+) -> Result<Vec<ExpertBand>> {
+    let mut stack = |name: &str, count: usize, n: usize, k: usize| -> Result<((DeviceBuffer, DeviceBuffer), usize)> {
         let info = src.info(name).with_context(|| format!("missing tensor {name}"))?;
-        ensure!(
-            info.dtype == DType::Mls4,
-            "{name}: hy4 routed experts must be MLS4, got {:?}",
-            info.dtype
-        );
+        let (dtype, bits) = match info.dtype {
+            DType::Mls4 => (DType::Mls4, 4),
+            DType::Mls3 => (DType::Mls3, 3),
+            DType::Mls2 => (DType::Mls2, 2),
+            d => bail!("{name}: hy4 routed experts must be MLS4, MLS3 or MLS2, got {d:?}"),
+        };
         let g = k / malleus_gguf::quant::BLOCK;
-        let mut q = DeviceBuffer::alloc(experts * n * k / 2)?;
-        let mut sc = DeviceBuffer::alloc(experts * n * g * 2)?;
-        up.into(src, name, DType::Mls4, &[experts, n, k], &mut q, 0)?;
-        up.into(src, &format!("{name}.scales"), DType::F16, &[experts, n, g], &mut sc, 0)?;
-        Ok((q, sc))
+        let mut q = DeviceBuffer::alloc(count * n * k * bits / 8)?;
+        let mut sc = DeviceBuffer::alloc(count * n * g * 2)?;
+        up.into(src, name, dtype, &[count, n, k], &mut q, 0)?;
+        up.into(src, &format!("{name}.scales"), DType::F16, &[count, n, g], &mut sc, 0)?;
+        Ok(((q, sc), bits))
     };
-    Ok((
-        stack(&format!("{base}.experts.gate_up_proj"), 2 * inter, latent)?,
-        stack(&format!("{base}.experts.down_proj"), latent, inter)?,
-    ))
+    let (gu_name, dn_name) = (
+        format!("{base}.experts.gate_up_proj"),
+        format!("{base}.experts.down_proj"),
+    );
+    if src.info(&gu_name).is_some() {
+        let (gu, bg) = stack(&gu_name, experts, 2 * inter, latent)?;
+        let (down, bd) = stack(&dn_name, experts, latent, inter)?;
+        return Ok(vec![ExpertBand {
+            lo: 0,
+            hi: experts,
+            bits: (bg, bd),
+            gu,
+            down,
+        }]);
+    }
+    let mut bands = Vec::new();
+    let mut lo = 0;
+    while let Some(info) = src.info(&format!("{gu_name}.band{}", bands.len())) {
+        let count = *info.shape.first().context("hy4 expert band shape")?;
+        let i = bands.len();
+        let (gu, bg) = stack(&format!("{gu_name}.band{i}"), count, 2 * inter, latent)?;
+        let (down, bd) = stack(&format!("{dn_name}.band{i}"), count, latent, inter)?;
+        bands.push(ExpertBand {
+            lo,
+            hi: lo + count,
+            bits: (bg, bd),
+            gu,
+            down,
+        });
+        lo += count;
+    }
+    ensure!(
+        !bands.is_empty() && lo == experts,
+        "{base}: the expert bands cover {lo} of {experts} experts"
+    );
+    Ok(bands)
 }
 
 fn load_engram(
@@ -1086,8 +1144,10 @@ fn pair_experts(
     let st = &model.stream;
     let (latent, inter) = (h.latent, h.moe_inter);
     let slots = h.top_k;
-    let (gq, gs_) = &m.gu;
-    let (dq, ds) = &m.down;
+    let b = m
+        .whole_mls4()
+        .context("the per-pair expert path reads one MLS4 stack; banded experts take the grouped path")?;
+    let ((gq, gs_), (dq, ds)) = (&b.gu, &b.down);
     let gu = crate::session::f32s(t * slots * 2 * inter)?;
     let act = crate::session::f32s(t * slots * inter)?;
     let y = crate::session::f32s(t * slots * latent)?;
@@ -1266,6 +1326,7 @@ fn grouped_experts(
         ],
     )?;
     // Both lists of tiles: the full BM-row tiles, then the remainder of each expert on BM / 2 rows.
+    // `band`: the experts of one band in its own buffer (#344), which the band kernels take as a range.
     let grouped = |name: &str,
                    out: &DeviceBuffer,
                    x: &DeviceBuffer,
@@ -1273,42 +1334,62 @@ fn grouped_experts(
                    w: (&DeviceBuffer, &DeviceBuffer),
                    n: usize,
                    k: usize,
-                   second: bool|
+                   second: bool,
+                   band: Option<(usize, usize)>|
      -> Result<()> {
         let (tiles, cnt, nt) = if second {
             (ms.tiles.addr() + 8 * off2 as u64, ms.ntiles.addr() + 4, 2 * e1)
         } else {
             (ms.tiles.addr(), ms.ntiles.addr(), p / bm)
         };
-        model.k.get(name).launch(
-            ((nt * n.div_ceil(128)).max(1) as u32, 1, 1),
-            (256, 1, 1),
-            0,
-            st,
-            &[
-                out.into(),
-                x.into(),
-                xs.into(),
-                w.0.into(),
-                w.1.into(),
-                (&ms.offs).into(),
-                Arg::U64(tiles),
-                Arg::U64(cnt),
-                n.into(),
-                k.into(),
-            ],
-        )?;
+        let mut args: Vec<Arg> = vec![
+            out.into(),
+            x.into(),
+            xs.into(),
+            w.0.into(),
+            w.1.into(),
+            (&ms.offs).into(),
+            Arg::U64(tiles),
+            Arg::U64(cnt),
+            n.into(),
+            k.into(),
+        ];
+        if let Some((lo, hi)) = band {
+            args.push((lo as i32).into());
+            args.push((hi as i32).into());
+        }
+        model
+            .k
+            .get(name)
+            .launch(((nt * n.div_ceil(128)).max(1) as u32, 1, 1), (256, 1, 1), 0, st, &args)?;
         Ok(())
     };
-    let gu = (&m.gu.0, &m.gu.1);
     // The kernels follow the tile height `moe_sort` cut: a 64-row kernel on a 128-row tile computes half of it.
-    let (big, small) = if bm == 128 {
-        ("moe_w4a8_m128", "moe_w4a8")
-    } else {
-        ("moe_w4a8", "moe_w4a8_m32")
+    let heights = |bits: usize| -> (String, String) {
+        let (big, small) = if bm == 128 { ("_m128", "") } else { ("", "_m32") };
+        (format!("moe_w{bits}a8{big}_band"), format!("moe_w{bits}a8{small}_band"))
     };
-    grouped(big, &ms.gu, &ms.xg, &ms.xgs, gu, 2 * inter, latent, false)?;
-    grouped(small, &ms.gu, &ms.xg, &ms.xgs, gu, 2 * inter, latent, true)?;
+    // Both GEMMs of the step over every band; a file without bands keeps the kernels it always ran.
+    let run = |out: &DeviceBuffer, x: &DeviceBuffer, xs: &DeviceBuffer, n: usize, k: usize, down: bool| -> Result<()> {
+        if let Some(b) = m.whole_mls4() {
+            let w = if down { &b.down } else { &b.gu };
+            let (big, small) = if bm == 128 {
+                ("moe_w4a8_m128", "moe_w4a8")
+            } else {
+                ("moe_w4a8", "moe_w4a8_m32")
+            };
+            grouped(big, out, x, xs, (&w.0, &w.1), n, k, false, None)?;
+            return grouped(small, out, x, xs, (&w.0, &w.1), n, k, true, None);
+        }
+        for b in &m.bands {
+            let (w, bits) = if down { (&b.down, b.bits.1) } else { (&b.gu, b.bits.0) };
+            let (big, small) = heights(bits);
+            grouped(&big, out, x, xs, (&w.0, &w.1), n, k, false, Some((b.lo, b.hi)))?;
+            grouped(&small, out, x, xs, (&w.0, &w.1), n, k, true, Some((b.lo, b.hi)))?;
+        }
+        Ok(())
+    };
+    run(&ms.gu, &ms.xg, &ms.xgs, 2 * inter, latent, false)?;
     model.k.get("hy4_glu_rows").launch(
         (inter.div_ceil(256) as u32, p as u32, 1),
         (256, 1, 1),
@@ -1329,9 +1410,7 @@ fn grouped_experts(
             inter.into(),
         ],
     )?;
-    let dn = (&m.down.0, &m.down.1);
-    grouped(big, &ms.y, &ms.aq, &ms.aqs, dn, latent, inter, false)?;
-    grouped(small, &ms.y, &ms.aq, &ms.aqs, dn, latent, inter, true)?;
+    run(&ms.y, &ms.aq, &ms.aqs, latent, inter, true)?;
     model.k.get("moe_combine").launch(
         (t as u32, latent.div_ceil(1024) as u32, 1),
         (256, 1, 1),
@@ -1394,10 +1473,12 @@ fn moe(
     )?;
     // The pair path reads the choice in its launch arguments, so it needs it on the host (a short step: a few
     // hundred ints). The grouped path reads it from the scratch and never synchronizes.
-    let grouped = match std::env::var("MALLEUS_HY4_MOE_GROUPED") {
-        Ok(v) => v != "0",
-        Err(_) => t >= HY4_MOE_GROUPED_T,
-    };
+    // Banded experts (#344) have no per-pair path.
+    let grouped = m.whole_mls4().is_none()
+        || match std::env::var("MALLEUS_HY4_MOE_GROUPED") {
+            Ok(v) => v != "0",
+            Err(_) => t >= HY4_MOE_GROUPED_T,
+        };
     let (ids, ws) = if grouped {
         (Vec::new(), Vec::new())
     } else {
@@ -1459,7 +1540,8 @@ fn moe(
                    w: &(DeviceBuffer, DeviceBuffer),
                    n: usize,
                    k: usize,
-                   gu: bool|
+                   gu: bool,
+                   band: Option<(usize, usize)>|
          -> Result<()> {
             let mut a: Vec<malleus_device::Arg> = vec![
                 out.into(),
@@ -1476,7 +1558,11 @@ fn moe(
             }
             a.push(n.into());
             a.push(k.into());
-            if gu {
+            if let Some((lo, hi)) = band {
+                // The band kernels take rotated rows, as this path passes them, so they have no `rs`.
+                a.push((lo as i32).into());
+                a.push((hi as i32).into());
+            } else if gu {
                 a.push(malleus_device::Arg::U64(0));
             }
             model
@@ -1494,15 +1580,36 @@ fn moe(
             st,
             &[(&sc.xr).into(), (&rout_in).into(), (&model.signs).into(), latent.into()],
         )?;
-        grp(
-            &format!("moe_gate_up_grp{one}"),
-            &ms.gu,
-            &sc.xr,
-            &m.gu,
-            2 * inter,
-            latent,
-            true,
-        )?;
+        // Each band of experts on its own kernel (#344); a file without bands keeps the kernels it always ran.
+        let grp_all = |gu: bool, out: &DeviceBuffer, x: &DeviceBuffer, n: usize, k: usize| -> Result<()> {
+            if let Some(b) = m.whole_mls4() {
+                let (name, w) = if gu {
+                    (format!("moe_gate_up_grp{one}"), &b.gu)
+                } else {
+                    (format!("moe_down_grp{one}"), &b.down)
+                };
+                return grp(&name, out, x, w, n, k, gu, None);
+            }
+            for b in &m.bands {
+                let (kind, w, bits) = if gu {
+                    ("gu", &b.gu, b.bits.0)
+                } else {
+                    ("dn", &b.down, b.bits.1)
+                };
+                grp(
+                    &format!("moe_{kind}_grp{one}_w{bits}"),
+                    out,
+                    x,
+                    w,
+                    n,
+                    k,
+                    gu,
+                    Some((b.lo, b.hi)),
+                )?;
+            }
+            Ok(())
+        };
+        grp_all(true, &ms.gu, &sc.xr, 2 * inter, latent)?;
         model.k.get("moe_act").launch(
             ((p * inter / 128) as u32, 1, 1),
             (128, 1, 1),
@@ -1516,15 +1623,7 @@ fn moe(
                 h.swiglu_limit.into(),
             ],
         )?;
-        grp(
-            &format!("moe_down_grp{one}"),
-            &ms.y,
-            &ms.act,
-            &m.down,
-            latent,
-            inter,
-            false,
-        )?;
+        grp_all(false, &ms.y, &ms.act, latent, inter)?;
         model.k.get("moe_combine").launch(
             (t as u32, latent.div_ceil(1024) as u32, 1),
             (256, 1, 1),

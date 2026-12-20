@@ -947,11 +947,14 @@ extern "C" __global__ void __launch_bounds__(256) moe_combine_yh(float* x, const
 template <bool GU, int MAXT>
 __device__ __forceinline__ void moe_grp_core(float* out, const float* x, const uint8_t* q, const __half* sc,
                                              const int* offs, const int* perm, const int* tiles, const int* ntiles,
-                                             int slots, int N, int K, const int8_t* rs) {
+                                             int slots, int N, int K, const int8_t* rs, int e_lo = 0,
+                                             int e_hi = 1 << 30) {
     __shared__ int xrow[8], orow[8];
     const int ti = blockIdx.y;
     if (ti >= ntiles[0]) return;
     const int e = tiles[2 * ti], r0 = tiles[2 * ti + 1];
+    // A band of experts in its own buffer (#344): the other experts' tiles belong to another band's launch.
+    if (e < e_lo || e >= e_hi) return;
     const int rows = min(MAXT, offs[e + 1] - offs[e] - r0);
     if (threadIdx.x < 8) {
         const int pr = perm[offs[e] + r0 + min((int)threadIdx.x, rows - 1)];
@@ -964,8 +967,8 @@ __device__ __forceinline__ void moe_grp_core(float* out, const float* x, const u
     // for this expert's row count, staging in one shared buffer: the per-row sums depend on neither, so a verify row
     // equals the single-row step bit for bit, and an expert one token picked computes one row.
     __shared__ __attribute__((aligned(16))) q_u4 xbuf[MAXT][128];
-    const uint8_t* qe = q + (size_t)e * N * (K / 2);
-    const __half* se = sc + (size_t)e * N * (K / 128);
+    const uint8_t* qe = q + (size_t)(e - e_lo) * N * (K / 2);
+    const __half* se = sc + (size_t)(e - e_lo) * N * (K / 128);
     const int8_t* r = GU ? rs : nullptr;
 #define MOE_GRP(TT)                                                                                                   \
     gemv4_hl<TT, 4, true>(out, x, qe, se, rows, N, K, 0, nullptr, nullptr, nullptr, 0, 0, 0, r, xrow, orow, &xbuf[0][0])
@@ -998,6 +1001,21 @@ __device__ __forceinline__ void moe_grp_core(float* out, const float* x, const u
 // grp1: a decode step (every expert has one row); grp: a verify (up to 6 rows an expert). Same arithmetic per row.
 MOE_GRP_KERNELS(1, 1)
 MOE_GRP_KERNELS(, 6)
+// One band of MLS4 experts (#344); the input rows are already rotated, as the hy4 path passes them.
+#define MOE_GRP_BAND(SUF, MAXT)                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256)                                                                 \
+        moe_gu_grp##SUF##_w4(float* out, const float* x, const uint8_t* q, const __half* sc, const int* offs,         \
+                             const int* perm, const int* tiles, const int* ntiles, int slots, int N, int K,            \
+                             int e_lo, int e_hi) {                                                                    \
+        moe_grp_core<true, MAXT>(out, x, q, sc, offs, perm, tiles, ntiles, slots, N, K, nullptr, e_lo, e_hi);         \
+    }                                                                                                                 \
+    extern "C" __global__ void __launch_bounds__(256)                                                                 \
+        moe_dn_grp##SUF##_w4(float* out, const float* x, const uint8_t* q, const __half* sc, const int* offs,         \
+                             const int* perm, const int* tiles, const int* ntiles, int N, int K, int e_lo, int e_hi) { \
+        moe_grp_core<false, MAXT>(out, x, q, sc, offs, perm, tiles, ntiles, 1, N, K, nullptr, e_lo, e_hi);            \
+    }
+MOE_GRP_BAND(1, 1)
+MOE_GRP_BAND(, 6)
 
 // gfx11 matrix cores only: not emitted for a target without them (gfx90c), whose profile never selects it.
 #if __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
