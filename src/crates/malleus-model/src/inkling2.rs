@@ -4755,22 +4755,19 @@ mod tests {
             [0, 1, 2, 1, 2]
         );
         // A sliding slot is a ring of window + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1 rows, a full one the whole
-        // context; a
-        // context shorter than the ring makes the ring the whole context, and then it is not a ring at all.
-        let ring = 4 + PREFILL_CHUNK + DRAFT_ROWS + 1;
-        assert_eq!(slot_shape(i, false, 1024), (ring, ring));
-        assert_eq!(slot_shape(i, true, 1024), (1024, 0));
+        // context; a context shorter than the ring makes the ring the whole context, and then it is not a ring at all.
+        let ring = 4 + REWIND + PREFILL_CHUNK + DRAFT_ROWS + 1;
+        let ctx = 2 * ring;
+        assert_eq!(slot_shape(i, false, ctx), (ring, ring));
+        assert_eq!(slot_shape(i, true, ctx), (ctx, 0));
         assert_eq!(slot_shape(i, false, 128), (128, 0));
-        // Priced by hand: 3 rings and 2 whole contexts of keys and values (kvd = 4, fp16, K and V), the four
-        // three-row histories of each slot, the bias row, tau and the MTP rows.
+        // Priced by hand: 3 rings and 2 whole contexts of int8 keys and values (kvd = 4, one KV head, an fp32 scale
+        // each per row), the four fp32 three-row histories of each slot, the relative logits, tau and the MTP rows.
         let kvd = 4u64;
+        let rows = 3 * ring as u64 + 2 * ctx as u64;
         let hist = 2 * (3 * kvd * 4) + 2 * (3 * 128 * 4);
-        let want = 3 * ring as u64 * kvd * 2 * 2
-            + 2 * 1024 * kvd * 2 * 2
-            + 5 * hist
-            + 2 * 1024 * 4
-            + 4
-            + 4 * DRAFT_ROWS as u64 * 128 * 4;
-        assert_eq!(session_bytes(&c, 1024), want);
+        let feat = if draft_enabled() { FEAT_ROWS } else { DRAFT_ROWS } as u64;
+        let want = rows * kvd * 2 + rows * 8 + 5 * hist + 2 * 4 * 4 + 4 + 4 * feat * 128 * 4;
+        assert_eq!(session_bytes(&c, ctx), want);
     }
 }
