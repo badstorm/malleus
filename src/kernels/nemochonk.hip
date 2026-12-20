@@ -494,6 +494,147 @@ extern "C" __global__ void __launch_bounds__(1024) nc_ix_topk(int* sel, const fl
     }
 }
 
+// nc_ix_topk over many blocks for the few rows of a step or a verify, where one block a row leaves the other CUs idle
+// (#371). Same result, bit for bit: the same radix select of the threshold (8 bits a pass, every block adding its
+// slice to the row's histogram, the last block to finish picking the bucket) and the same ordered compaction, each
+// block placing its slice after the counts of the earlier ones. `ws` holds per row NC_TKW words: the histogram, the
+// prefix and the count still needed, the finished-block counter and the (greater, equal) counts of every block; the
+// passes leave the histogram and the counter at zero for the next call.
+#define NC_TKB 256
+#define NC_TKW (256 + 4 + 2 * NC_TKB)
+extern "C" __global__ void __launch_bounds__(256) nc_ix_topk_hist(uint32_t* ws, const float* score, int pos0,
+                                                                   int stride, int topk, int shift, int span) {
+    __shared__ uint32_t hist[256];
+    __shared__ bool last;
+    const int t = blockIdx.y, b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
+    const int n = pos0 + t + 1;
+    if (n <= topk) return;
+    uint32_t* w = ws + (size_t)t * NC_TKW;
+    const float* row = score + (size_t)t * stride;
+    const uint32_t prefix = shift == 24 ? 0u : w[256];
+    const uint32_t hi_mask = shift == 24 ? 0u : (0xFFFFFFFFu << (shift + 8));
+    hist[tid] = 0;
+    __syncthreads();
+    const int lo = b * span, hi = min(n, lo + span);
+    for (int s = lo + tid; s < hi; s += 256) {
+        const uint32_t k = ord_key(row[s]);
+        if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], 1u);
+    }
+    __syncthreads();
+    if (hist[tid]) atomicAdd(&w[tid], hist[tid]);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(&w[258], 1u) == (uint32_t)nb - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (tid == 0) {
+        uint32_t need = shift == 24 ? (uint32_t)topk : w[257], acc = 0;
+        int bk = 255;
+        for (; bk > 0; --bk) {
+            const uint32_t h = atomicAdd(&w[bk], 0u);
+            if (acc + h >= need) break;
+            acc += h;
+        }
+        w[257] = need - acc;
+        w[256] = prefix | ((uint32_t)bk << shift);
+        w[258] = 0;
+    }
+    __syncthreads();
+    w[tid] = 0;
+}
+
+// The (greater, equal) counts of each block's slice against the row's threshold.
+extern "C" __global__ void __launch_bounds__(256) nc_ix_topk_count(uint32_t* ws, const float* score, int pos0,
+                                                                    int stride, int topk, int span) {
+    __shared__ uint32_t red[8];
+    const int t = blockIdx.y, b = blockIdx.x, tid = threadIdx.x;
+    const int n = pos0 + t + 1;
+    if (n <= topk) return;
+    uint32_t* w = ws + (size_t)t * NC_TKW;
+    const float* row = score + (size_t)t * stride;
+    const uint32_t thr = w[256];
+    const int lo = b * span, hi = min(n, lo + span);
+    uint32_t c = 0;
+    for (int s = lo + tid; s < hi; s += 256) {
+        const uint32_t k = ord_key(row[s]);
+        c += (k > thr ? 1u : 0u) | (k == thr ? 0x10000u : 0u);
+    }
+    // a slice holds at most 65535 keys of each kind (span is bounded by the caller)
+    for (int o = 16; o > 0; o >>= 1) c += __shfl_xor(c, o, 32);
+    if (tid % 32 == 0) red[tid / 32] = c;
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t tot = 0;
+        for (int i = 0; i < 8; ++i) tot += red[i];
+        w[260 + 2 * b] = tot & 0xFFFFu;
+        w[260 + 2 * b + 1] = tot >> 16;
+    }
+}
+
+// The ordered compaction: a block starts after the greater and equal keys of the earlier blocks.
+extern "C" __global__ void __launch_bounds__(256) nc_ix_topk_write(int* sel, const uint32_t* ws, const float* score,
+                                                                    int pos0, int stride, int topk, int span) {
+    __shared__ uint32_t wsum[8];
+    __shared__ uint32_t s_base, s_eqbase;
+    const int t = blockIdx.y, b = blockIdx.x, tid = threadIdx.x;
+    const int n = pos0 + t + 1;
+    int* out = sel + (size_t)t * topk;
+    if (n <= topk) {
+        if (b == 0)
+            for (int j = tid; j < topk; j += 256) out[j] = j < n ? j : -1;
+        return;
+    }
+    const uint32_t* w = ws + (size_t)t * NC_TKW;
+    const uint32_t thr = w[256], need = w[257];
+    if (tid == 0) {
+        uint32_t g = 0, e = 0;
+        for (int i = 0; i < b; ++i) {
+            g += w[260 + 2 * i];
+            e += w[260 + 2 * i + 1];
+        }
+        s_base = g;
+        s_eqbase = e;
+    }
+    __syncthreads();
+    const int lane = tid % 32, wv = tid / 32;
+    const int lo = b * span, hi = min(n, lo + span);
+    for (int c0 = lo; c0 < hi; c0 += 256) {
+        const int s = c0 + tid;
+        const uint32_t k = s < hi ? ord_key(score[(size_t)t * stride + s]) : 0u;
+        const bool gt = s < hi && k > thr, eq = s < hi && k == thr;
+        const uint32_t v = (gt ? 1u : 0u) | (eq ? 0x10000u : 0u);
+        uint32_t x = v;
+        for (int o = 1; o < 32; o <<= 1) {
+            const uint32_t y = __shfl_up(x, o, 32);
+            if (lane >= o) x += y;
+        }
+        if (lane == 31) wsum[wv] = x;
+        __syncthreads();
+        if (wv == 0) {
+            uint32_t y = lane < 8 ? wsum[lane] : 0u;
+            for (int o = 1; o < 8; o <<= 1) {
+                const uint32_t z = __shfl_up(y, o, 32);
+                if (lane >= o) y += z;
+            }
+            if (lane < 8) wsum[lane] = y;
+        }
+        __syncthreads();
+        const uint32_t incl = x + (wv > 0 ? wsum[wv - 1] : 0u), excl = incl - v, tot = wsum[7];
+        const uint32_t base = s_base, eqbase = s_eqbase;
+        const uint32_t eq_rank = eqbase + (excl >> 16);
+        const uint32_t gt_before = base + (excl & 0xFFFFu);
+        if (gt) out[gt_before + min(eq_rank, need)] = s;
+        if (eq && eq_rank < need) out[gt_before + eq_rank] = s;
+        __syncthreads();
+        if (tid == 0) {
+            s_base = base + (tot & 0xFFFFu);
+            s_eqbase = eqbase + (tot >> 16);
+        }
+        __syncthreads();
+    }
+}
+
 // ---- routed experts without the host: routing, every (token, slot) in one launch, an ordered combine ----
 
 // The router of one token: sigmoid scores, the `topk` best of score + bias (ties to the lower expert), and their

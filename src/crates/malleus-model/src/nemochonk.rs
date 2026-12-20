@@ -637,6 +637,11 @@ pub(crate) fn session_bytes(cfg: &Config, ctx: usize) -> u64 {
 /// blocks of GATHER_SPLIT_KEYS: one query alone would otherwise run on one block of one CU (#371). The serial step
 /// and the verify rows take the same path, so `spec-exact` stays bit-identical.
 const GATHER_SPLIT_ROWS: usize = 16;
+/// Rows a top-k spreads over many blocks (a step or a verify), from this many keys, and the per-row workspace of
+/// `nc_ix_topk_hist` (NC_TKW in the kernel).
+const TOPK_SPLIT_ROWS: usize = 16;
+const TOPK_SPLIT_KEYS: usize = 16384;
+const TOPK_WS_WORDS: usize = 256 + 4 + 2 * 256;
 const GATHER_SPLIT_KEYS: usize = 64;
 
 /// How many splits a query's key list needs: it holds at most `index_topk` keys.
@@ -670,6 +675,7 @@ struct Step {
     ix_wts: DeviceBuffer,
     // the keys each query reads, and the list 0, 1, ... of the queries that read every earlier key
     ix_cnt: DeviceBuffer,
+    ix_tk: DeviceBuffer,
     ix_all: DeviceBuffer,
     // the sparse attention's per-split partials, for a forward of at most GATHER_SPLIT_ROWS rows
     attn_part: DeviceBuffer,
@@ -719,6 +725,8 @@ impl Step {
             ix_sel: DeviceBuffer::alloc(t * g.index_topk * 4)?,
             ix_wts: f32s(t * g.index_heads)?,
             ix_cnt: DeviceBuffer::alloc(t * 4)?,
+            // the passes leave it zeroed for the next call; it starts so
+            ix_tk: DeviceBuffer::zeroed(t.min(TOPK_SPLIT_ROWS) * TOPK_WS_WORDS * 4)?,
             ix_all: {
                 let mut b = DeviceBuffer::alloc(g.index_topk * 4)?;
                 b.upload(&(0..g.index_topk as i32).collect::<Vec<_>>())?;
@@ -1130,13 +1138,81 @@ fn mqa(
                 ],
             )?;
         }
-        k.get("nc_ix_topk").launch(
-            (t as u32, 1, 1),
-            (1024, 1, 1),
-            0,
-            st,
-            &[sel.into(), scores.into(), pos0.into(), n.into(), g.index_topk.into()],
-        )?;
+        if t <= TOPK_SPLIT_ROWS && n >= TOPK_SPLIT_KEYS && std::env::var("NC_IXTK").map_or(true, |v| v != "0") {
+            // a step or a verify: the select over many blocks a row, not one CU a row (#371)
+            let nb = n.div_ceil(2048).min(256);
+            let span = n.div_ceil(nb);
+            let grid = (nb as u32, t as u32, 1);
+            let topk = g.index_topk;
+            for shift in [24i32, 16, 8, 0] {
+                k.get("nc_ix_topk_hist").launch(
+                    grid,
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        (&sp.ix_tk).into(),
+                        scores.into(),
+                        pos0.into(),
+                        n.into(),
+                        topk.into(),
+                        shift.into(),
+                        span.into(),
+                    ],
+                )?;
+            }
+            k.get("nc_ix_topk_count").launch(
+                grid,
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    (&sp.ix_tk).into(),
+                    scores.into(),
+                    pos0.into(),
+                    n.into(),
+                    topk.into(),
+                    span.into(),
+                ],
+            )?;
+            k.get("nc_ix_topk_write").launch(
+                grid,
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    sel.into(),
+                    (&sp.ix_tk).into(),
+                    scores.into(),
+                    pos0.into(),
+                    n.into(),
+                    topk.into(),
+                    span.into(),
+                ],
+            )?;
+            if std::env::var_os("NC_IXTK_CHECK").is_some() {
+                // debug: the one-block select on the same scores must give the same list
+                let reference = DeviceBuffer::alloc(t * topk * 4)?;
+                k.get("nc_ix_topk").launch(
+                    (t as u32, 1, 1),
+                    (1024, 1, 1),
+                    0,
+                    st,
+                    &[(&reference).into(), scores.into(), pos0.into(), n.into(), topk.into()],
+                )?;
+                st.synchronize()?;
+                let (a, b) = (sel.download::<i32>(t * topk)?, reference.download::<i32>(t * topk)?);
+                ensure!(a == b, "nc_ix_topk_*: selection differs from nc_ix_topk at {n} keys");
+            }
+        } else {
+            k.get("nc_ix_topk").launch(
+                (t as u32, 1, 1),
+                (1024, 1, 1),
+                0,
+                st,
+                &[sel.into(), scores.into(), pos0.into(), n.into(), g.index_topk.into()],
+            )?;
+        }
         Some(sel)
     } else {
         None
