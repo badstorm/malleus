@@ -299,9 +299,11 @@ extern "C" __global__ void __launch_bounds__(256) nc_ix_prep(float* xn, float* w
     }
 }
 
-// The indexer key of each new row, LayerNorm(k) (weight, bias), appended to the cache at pos0. One block per row,
-// one thread per dimension (128).
-extern "C" __global__ void __launch_bounds__(128) nc_ix_key(float* cache, const float* k, const bf16_t* nw,
+// The indexer key of each new row, LayerNorm(k) (weight, bias), appended to the cache at pos0 in fp16: the decode
+// score reads every key of the context, so its width is the indexer's bandwidth (#371). One block per row, one
+// thread per dimension (128).
+typedef _Float16 nc_h8 __attribute__((ext_vector_type(8)));
+extern "C" __global__ void __launch_bounds__(128) nc_ix_key(_Float16* cache, const float* k, const bf16_t* nw,
                                                             const bf16_t* nb, int pos0, float eps) {
     constexpr int D = 128;
     __shared__ float sh[4];
@@ -310,29 +312,31 @@ extern "C" __global__ void __launch_bounds__(128) nc_ix_key(float* cache, const 
     const float mean = block_sum_nc<D>(v, sh) / D;
     const float c = v - mean;
     const float inv = rsqrtf(block_sum_nc<D>(c * c, sh) / D + eps);
-    cache[(size_t)(pos0 + t) * D + i] = c * inv * bf2f(nw[i]) + bf2f(nb[i]);
+    cache[(size_t)(pos0 + t) * D + i] = (_Float16)(c * inv * bf2f(nw[i]) + bf2f(nb[i]));
 }
 
 // score[t, s] = sum_h wts[t, h] * relu(q[t, h] . key[s]) for every key s <= pos0 + t (row stride `stride`). Grid
 // (T, keys / 64); a block stages 64 keys in shared memory, one thread per (key, head) pair-dot of 128.
 extern "C" __global__ void __launch_bounds__(256) nc_ix_score(float* score, const float* q, const float* wts,
-                                                              const float* keys, int nh, int pos0, int stride) {
+                                                              const _Float16* keys, int nh, int pos0, int stride) {
     constexpr int D = 128, KT = 64;
     __shared__ float qs[4 * D];
-    __shared__ float ks[KT][D + 1];
+    __shared__ _Float16 ks[KT][D + 2];  // a row of 65 words: the 64 keys of a dot fall on distinct banks
     __shared__ float part[4][KT];
     const int t = blockIdx.x, s0 = blockIdx.y * KT, n = pos0 + t + 1;
     if (s0 >= n) return;
     for (int i = threadIdx.x; i < nh * D; i += 256) qs[i] = q[(size_t)t * nh * D + i];
-    for (int i = threadIdx.x; i < KT * D; i += 256) {
-        const int r = i / D, c = i % D;
-        ks[r][c] = s0 + r < n ? keys[(size_t)(s0 + r) * D + c] : 0.f;
+    for (int i = threadIdx.x; i < KT * D / 8; i += 256) {
+        const int r = i / (D / 8), c = (i % (D / 8)) * 8;
+        nc_h8 v = (nc_h8)(_Float16)0;
+        if (s0 + r < n) v = *(const nc_h8*)(keys + (size_t)(s0 + r) * D + c);
+        for (int j = 0; j < 8; ++j) ks[r][c + j] = v[j];
     }
     __syncthreads();
     const int kk = threadIdx.x % KT, h = threadIdx.x / KT;  // 4 heads x 64 keys
     if (h < nh) {
         float d = 0.f;
-        for (int c = 0; c < D; ++c) d += qs[h * D + c] * ks[kk][c];
+        for (int c = 0; c < D; ++c) d += qs[h * D + c] * (float)ks[kk][c];
         part[h][kk] = fmaxf(d, 0.f) * wts[(size_t)t * nh + h];
     }
     __syncthreads();
@@ -349,11 +353,11 @@ extern "C" __global__ void __launch_bounds__(256) nc_ix_score(float* score, cons
 #define NC_IXQ 16
 #define NC_IXK 32
 extern "C" __global__ void __launch_bounds__(512) nc_ix_score_t(float* score, const float* q, const float* wts,
-                                                                const float* keys, int nh, int pos0, int stride,
+                                                                const _Float16* keys, int nh, int pos0, int stride,
                                                                 int T, int kt) {
     constexpr int D = 128;
     __shared__ float qs[NC_IXQ * 4 * D];
-    __shared__ float ks[NC_IXK][D + 1];
+    __shared__ _Float16 ks[NC_IXK][D + 2];
     __shared__ float ws[NC_IXQ * 4];
     const int tid = threadIdx.x, t0 = blockIdx.y * NC_IXQ;
     const int ql = tid / NC_IXK, kl = tid % NC_IXK, t = t0 + ql;
@@ -372,14 +376,11 @@ extern "C" __global__ void __launch_bounds__(512) nc_ix_score_t(float* score, co
     const float* qr = qs + ql * 4 * D;
     for (int s0 = k0; s0 < min(nmax, k0 + kt * NC_IXK); s0 += NC_IXK) {
         __syncthreads();
-        for (int i = tid; i < NC_IXK * D / 4; i += 512) {
-            const int r = i / (D / 4), c = (i % (D / 4)) * 4;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (s0 + r < nmax) v = *(const float4*)(keys + (size_t)(s0 + r) * D + c);
-            ks[r][c] = v.x;
-            ks[r][c + 1] = v.y;
-            ks[r][c + 2] = v.z;
-            ks[r][c + 3] = v.w;
+        for (int i = tid; i < NC_IXK * D / 8; i += 512) {
+            const int r = i / (D / 8), c = (i % (D / 8)) * 8;
+            nc_h8 v = (nc_h8)(_Float16)0;
+            if (s0 + r < nmax) v = *(const nc_h8*)(keys + (size_t)(s0 + r) * D + c);
+            for (int j = 0; j < 8; ++j) ks[r][c + j] = v[j];
         }
         __syncthreads();
         const int s = s0 + kl;
@@ -391,7 +392,7 @@ extern "C" __global__ void __launch_bounds__(512) nc_ix_score_t(float* score, co
             float sc = 0.f;
             for (int h = 0; h < nh; ++h) {
                 float d = 0.f;
-                for (int c = 0; c < D; ++c) d = __builtin_fmaf(qr[h * D + c], ks[kl][c], d);
+                for (int c = 0; c < D; ++c) d = __builtin_fmaf(qr[h * D + c], (float)ks[kl][c], d);
                 const float p = fmaxf(d, 0.f) * ws[ql * 4 + h];
                 sc = sc + p;
             }

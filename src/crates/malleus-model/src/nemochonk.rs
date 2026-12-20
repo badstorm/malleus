@@ -586,7 +586,7 @@ pub(crate) fn new_session(model: &Model, max_ctx: usize) -> Result<Session> {
         let state = g.gdp_heads * g.gdp_dv * g.gdp_dk;
         s.nemochonk = Some(Box::new(Spec {
             kv: kv_cache(max_ctx, g.mqa_dim)?,
-            ikb: f32s(max_ctx * g.index_dim)?,
+            ikb: DeviceBuffer::alloc(max_ctx * g.index_dim * 2)?,
             len: 0,
             h: f32s(SPEC_ROWS * g.hidden)?,
             pend: 0,
@@ -607,7 +607,8 @@ pub(crate) fn new_session(model: &Model, max_ctx: usize) -> Result<Session> {
             s.rec.push(DeviceBuffer::zeroed(g.gdp_heads * g.gdp_dv * g.gdp_dk * 4)?);
         } else {
             s.kv.push(kv_cache(max_ctx, g.mqa_dim)?);
-            s.idx_kb.push(f32s(max_ctx * g.index_dim)?);
+            // the indexer keys are fp16 (#371)
+            s.idx_kb.push(DeviceBuffer::alloc(max_ctx * g.index_dim * 2)?);
         }
     }
     Ok(s)
@@ -628,9 +629,9 @@ pub(crate) fn session_bytes(cfg: &Config, ctx: usize) -> u64 {
     let gdp = cfg.kind.len() as u64 - mqa;
     let per_gdp = (cfg.lin_nk * cfg.lin_dk * 4 + cfg.lin_nv * cfg.lin_dv * 3) as u64 * 3 * 4
         + (cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4) as u64;
-    // K and V, and the indexer's key of 128; the MTP layer's cache is one more, and its verify snapshots are fixed
+    // K and V, and the indexer's fp16 key of 128; the MTP layer's cache is one more, and its verify snapshots are fixed
     let spec = (SPEC_ROWS as u64) * gdp * ((cfg.lin_nv * cfg.lin_dv * cfg.lin_dk) as u64 * 4 + per_gdp);
-    (mqa + 1) * (2 * cfg.head_dim * 2 + 128 * 4) as u64 * (ctx as u64 + 32) + gdp * per_gdp + spec
+    (mqa + 1) * (2 * cfg.head_dim * 2 + 128 * 2) as u64 * (ctx as u64 + 32) + gdp * per_gdp + spec
 }
 
 /// Up to this many rows (a decode step, a speculative verify) the sparse attention splits each query's keys over
