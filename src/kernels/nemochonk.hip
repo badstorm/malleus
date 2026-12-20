@@ -274,6 +274,79 @@ extern "C" __global__ void __launch_bounds__(256) nc_gather_cnt(int* cnt, int T,
     if (t < T) cnt[t] = min(pos0 + t + 1, topk);
 }
 
+// nc_gdp with 4 threads a state row, each holding 32 of its 128 columns, the dots reduced over the 4 lanes; the keys
+// and the query of 16 tokens staged at once and normalized by a warp a row. The token loop is a chain of dependent
+// steps: this cuts each dot's chain from 128 to 32 and takes the norms off one thread (#371). nh <= 3.
+#define NC_GT 16
+extern "C" __global__ void __launch_bounds__(256) nc_gdp4(float* out, float* state, const float* qkv, int qkv_stride,
+                                                          const float* decay, const float* beta,
+                                                          const bf16_t* a_log, const bf16_t* dt_bias, int T, int H,
+                                                          int nh, float* snap) {
+    constexpr int DK = 128, DV = 64, P = 4, C = DK / P;
+    __shared__ float ks[NC_GT][4][DK];
+    __shared__ float nrm[NC_GT][4];
+    const int h = blockIdx.x, tid = threadIdx.x, r = tid / P, p = tid % P;
+    float S[C];
+    float* st = state + ((size_t)h * DV + r) * DK + p * C;
+    for (int i = 0; i < C; ++i) S[i] = st[i];
+    const float A = __expf(bf2f(a_log[h]));
+    const float dtb = bf2f(dt_bias[h]);
+    const int qoff = 0, koff = H * DK, voff = H * DK + H * nh * DK;
+    const int nr = nh + 1;  // the token's keys, then its query
+    for (int t0 = 0; t0 < T; t0 += NC_GT) {
+        const int nt = min(NC_GT, T - t0);
+        __syncthreads();
+        for (int i = tid; i < nt * nr * DK; i += 256) {
+            const int tt = i / (nr * DK), j = (i / DK) % nr, c = i % DK;
+            const float* row = qkv + (size_t)(t0 + tt) * qkv_stride;
+            ks[tt][j][c] = j < nh ? row[koff + (h * nh + j) * DK + c] : row[qoff + h * DK + c];
+        }
+        __syncthreads();
+        {
+            const int w = tid / 32, l = tid % 32;
+            for (int rr = w; rr < nt * nr; rr += 8) {
+                const int tt = rr / nr, j = rr % nr;
+                float ss = 0.f;
+                for (int c = l; c < DK; c += 32) ss += ks[tt][j][c] * ks[tt][j][c];
+                ss = warp_sum32(ss);
+                if (l == 0) nrm[tt][j] = j < nh ? rsqrtf(ss + 1e-6f) : rsqrtf(ss + 1e-6f) * rsqrtf((float)DK);
+            }
+        }
+        __syncthreads();
+        for (int tt = 0; tt < nt; ++tt) {
+            const int t = t0 + tt;
+            const float* row = qkv + (size_t)t * qkv_stride;
+            const float d = decay[(size_t)t * H + h] + dtb;
+            const float sp = d > 20.f ? d : log1pf(__expf(d));
+            const float g = __expf(-A * sp);
+            for (int i = 0; i < C; ++i) S[i] *= g;
+            for (int j = 0; j < nh; ++j) {
+                const float* kj = &ks[tt][j][p * C];
+                const float kn = nrm[tt][j];
+                float dot = 0.f;
+                for (int i = 0; i < C; ++i) dot += S[i] * kj[i];
+                dot += __shfl_xor(dot, 1, 32);
+                dot += __shfl_xor(dot, 2, 32);
+                const float vj = row[voff + (h * nh + j) * DV + r];
+                const float b = sigm(beta[((size_t)t * H + h) * nh + j]);
+                const float ek = b * (vj - dot * kn) * kn;
+                for (int i = 0; i < C; ++i) S[i] += ek * kj[i];
+            }
+            const float* q = &ks[tt][nh][p * C];
+            float o = 0.f;
+            for (int i = 0; i < C; ++i) o += S[i] * q[i];
+            o += __shfl_xor(o, 1, 32);
+            o += __shfl_xor(o, 2, 32);
+            if (p == 0) out[((size_t)t * H + h) * DV + r] = o * nrm[tt][nh];
+            if (snap) {
+                float* sn = snap + (((size_t)t * H + h) * DV + r) * DK + p * C;
+                for (int i = 0; i < C; ++i) sn[i] = S[i];
+            }
+        }
+    }
+    for (int i = 0; i < C; ++i) st[i] = S[i];
+}
+
 // ---- the indexer of the sparse attention: which 2048 earlier keys each query reads ----
 
 // The indexer's inputs of one row: `xn` = LayerNorm(x) (weight, bias) for its query projection, and the per-head

@@ -911,9 +911,12 @@ pub(crate) fn forward(
                 gemm(&sp.c, &sp.x, gate)?;
                 gemm(&sp.d, &sp.x, decay)?;
                 gemm(&sp.e, &sp.x, beta)?;
-                k.get("nc_gdp").launch(
+                // four lanes a state row and the norms off the token chain, where the geometry allows (#371)
+                let gdp4 =
+                    nh <= 3 && dv == 64 && g.gdp_dk == 128 && std::env::var("NC_GDP4").map_or(true, |v| v != "0");
+                k.get(if gdp4 { "nc_gdp4" } else { "nc_gdp" }).launch(
                     (h as u32, 1, 1),
-                    (dv as u32, 1, 1),
+                    (if gdp4 { 256 } else { dv as u32 }, 1, 1),
                     0,
                     st,
                     &[

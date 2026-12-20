@@ -148,6 +148,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "nc_mxfp4_gemv",
             "nc_conv_silu",
             "nc_gdp",
+            "nc_gdp4",
             "nc_gated_norm",
             "nc_kv_store",
             "nc_gather_cnt",
