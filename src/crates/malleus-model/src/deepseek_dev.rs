@@ -2838,7 +2838,7 @@ mod tests {
             )
             .unwrap();
         let sel: Vec<i32> = sel_dev.download::<i32>(topk).unwrap();
-        assert_eq!(sel, vec![cap as i32 + 0, cap as i32 + 1, -1], "sel with cand");
+        assert_eq!(sel, vec![cap, cap + 1, -1], "sel with cand");
 
         // Without a mask the same scores pick the three highest-scoring rows: 7 (2.0), 0 (1.0), 1 (0.0).
         // Sorted ascending and filtered: [cap+0, cap+1, cap+7].
@@ -2867,7 +2867,7 @@ mod tests {
         let sel2: Vec<i32> = sel2_dev.download::<i32>(topk).unwrap();
         // Without a mask the three best rows are 7 (2.0), 0 (1.0), 1 (ties at 0.0, ascending).  Sorted and
         // filtered by reach=2: rows 0 and 1 are reachable, row 7 is not, so it keeps its slot as -1.
-        assert_eq!(sel2, vec![cap as i32 + 0, cap as i32 + 1, -1], "sel without cand");
+        assert_eq!(sel2, vec![cap, cap + 1, -1], "sel without cand");
 
         // The case that matters at long context: a block whose rows are all unreachable has a higher max than
         // the reachable ones, and must stay at -INF in level one.  n_ix=12, block_size=4: block 0 holds rows

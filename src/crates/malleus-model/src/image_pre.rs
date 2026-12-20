@@ -278,42 +278,6 @@ pub fn inkling2_fit(h: usize, w: usize, p: usize, max_pixels: usize) -> Result<(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn smart_resize_matches_reference_cases() {
-        assert_eq!(smart_resize(512, 512, 32, 65536, 1 << 30).unwrap(), (512, 512));
-        assert_eq!(smart_resize(96, 96, 32, 65536, 1 << 30).unwrap(), (256, 256));
-        assert_eq!(smart_resize(517, 333, 32, 65536, 1 << 30).unwrap(), (512, 320));
-    }
-
-    #[test]
-    fn inkling2_fit_keeps_images_in_budget_and_shrinks_the_others() {
-        let budget = 2048 * 20 * 20;
-        // Within the budget: untouched, whatever the padding.
-        assert_eq!(inkling2_fit(880, 880, 40, budget).unwrap(), (880, 880));
-        assert_eq!(inkling2_fit(1, 1, 40, budget).unwrap(), (1, 1));
-        // A 1440x900 screenshot (828 patches of 40x40) is scaled down, aspect ratio kept, to a grid that fits.
-        let (h, w) = inkling2_fit(900, 1440, 40, budget).unwrap();
-        assert!(h.div_ceil(40) * w.div_ceil(40) * 1600 <= budget);
-        assert!(h < 900 && w < 1440 && h > 600);
-        assert!(((w as f64 / h as f64) - 1.6).abs() < 0.01);
-        // Extreme shapes and a one-patch budget still end in a single patch.
-        assert_eq!(inkling2_fit(5000, 5000, 40, 1600).unwrap(), (40, 40));
-        let (h, w) = inkling2_fit(10, 20000, 40, budget).unwrap();
-        assert!(h >= 1 && h.div_ceil(40) * w.div_ceil(40) * 1600 <= budget);
-        assert!(inkling2_fit(10, 10, 40, 1599).is_err());
-    }
-
-    #[test]
-    fn identity_resize_keeps_pixels() {
-        let img: Vec<u8> = (0..4 * 4 * 3).map(|i| (i * 7 % 256) as u8).collect();
-        assert_eq!(resize_bicubic(&img, 4, 4, 4, 4), img);
-    }
-}
-
 /// NemoChonk's processor (Mistral's, #359): an image whose longer side is over `max_side` is scaled to it (aspect
 /// kept), then each side is rounded *up* to a multiple of `patch * merge` and the image resized there (bicubic), so
 /// the merged grid covers it; mean/std normalisation, one patch of `[c][y][x]` per row in raster order over the
@@ -376,4 +340,40 @@ pub fn preprocess_nemochonk(
         grid_h: gh,
         grid_w: gw,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_resize_matches_reference_cases() {
+        assert_eq!(smart_resize(512, 512, 32, 65536, 1 << 30).unwrap(), (512, 512));
+        assert_eq!(smart_resize(96, 96, 32, 65536, 1 << 30).unwrap(), (256, 256));
+        assert_eq!(smart_resize(517, 333, 32, 65536, 1 << 30).unwrap(), (512, 320));
+    }
+
+    #[test]
+    fn inkling2_fit_keeps_images_in_budget_and_shrinks_the_others() {
+        let budget = 2048 * 20 * 20;
+        // Within the budget: untouched, whatever the padding.
+        assert_eq!(inkling2_fit(880, 880, 40, budget).unwrap(), (880, 880));
+        assert_eq!(inkling2_fit(1, 1, 40, budget).unwrap(), (1, 1));
+        // A 1440x900 screenshot (828 patches of 40x40) is scaled down, aspect ratio kept, to a grid that fits.
+        let (h, w) = inkling2_fit(900, 1440, 40, budget).unwrap();
+        assert!(h.div_ceil(40) * w.div_ceil(40) * 1600 <= budget);
+        assert!(h < 900 && w < 1440 && h > 600);
+        assert!(((w as f64 / h as f64) - 1.6).abs() < 0.01);
+        // Extreme shapes and a one-patch budget still end in a single patch.
+        assert_eq!(inkling2_fit(5000, 5000, 40, 1600).unwrap(), (40, 40));
+        let (h, w) = inkling2_fit(10, 20000, 40, budget).unwrap();
+        assert!(h >= 1 && h.div_ceil(40) * w.div_ceil(40) * 1600 <= budget);
+        assert!(inkling2_fit(10, 10, 40, 1599).is_err());
+    }
+
+    #[test]
+    fn identity_resize_keeps_pixels() {
+        let img: Vec<u8> = (0..4 * 4 * 3).map(|i| (i * 7 % 256) as u8).collect();
+        assert_eq!(resize_bicubic(&img, 4, 4, 4, 4), img);
+    }
 }
