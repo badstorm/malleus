@@ -337,12 +337,13 @@ pub(crate) fn has_draft(model: &Model) -> bool {
     model.nemochonk.as_ref().is_some_and(|w| w.mtp.is_some()) && std::env::var("MALLEUS_NC_MTP").is_ok_and(|v| v == "1")
 }
 
-/// Chained drafts per block: the head was trained to depth 3 (`MALLEUS_NC_MTP_DEPTH`).
+/// Chained drafts per block (`MALLEUS_NC_MTP_DEPTH`): the head was trained to depth 3, but a third draft is rarely
+/// taken and widens a verify that reads more experts per row; 2 served fastest on gfx1151 (#371).
 fn mtp_depth() -> usize {
     std::env::var("MALLEUS_NC_MTP_DEPTH")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(3)
+        .unwrap_or(2)
 }
 
 fn conn(src: &dyn TensorSource, up: &mut Uploader, prefix: &str, writes: bool) -> Result<Conn> {
@@ -1470,16 +1471,15 @@ fn mtp_rows(
             ],
         ));
     }
-    let [_, lg, xr, xh, xsc] = &head.as_ref().context("nemochonk head")?.1;
-    model.gemm(st, xr, xh, xsc, lg, Act::X(&spec.out), &model.lm_head, 1, false)?;
+    let [top, lg, xr, xh, xsc] = &head.as_ref().context("nemochonk head")?.1;
+    // the argmax on the device: one word back instead of a vocabulary row
+    let lm = &model.lm_head;
+    model.gemm(st, xr, xh, xsc, lg, Act::X(&spec.out), lm, 1, false)?;
+    kk.get("logits_top1")
+        .launch((1, 1, 1), (1024, 1, 1), 0, st, &[top.into(), lg.into(), lm.n.into()])?;
     st.synchronize()?;
-    let row: Vec<f32> = lg.download(g.vocab)?;
-    let best = row
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(0, |(i, _)| i);
-    Ok(Some(best as u32))
+    let t: Vec<f32> = top.download(1)?;
+    Ok(Some(t[0].to_bits()))
 }
 
 /// Up to `n` greedy drafts after `bonus`, the token the target just produced: the pending rows go through the head

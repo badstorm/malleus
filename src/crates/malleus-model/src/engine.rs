@@ -2511,6 +2511,12 @@ impl Model {
             || (self.inkling2.is_some() && crate::inkling2::draft_enabled())
     }
 
+    /// Whether a prompt-lookup continuation may replace the block of drafts: NemoChonk's verify and rollback take any
+    /// tokens, and its MTP rows follow the verified ones whatever proposed them.
+    pub fn block_draft_takes_lookup(&self) -> bool {
+        crate::nemochonk::has_draft(self)
+    }
+
     /// Up to `n` greedy drafts after `bonus`, the token the last call produced (DFly2, or the MTP block).
     pub fn block_draft(&self, sess: &mut Session, bonus: u32, n: usize) -> Result<Vec<u32>> {
         if let Some(k) = sess.inkling2.as_deref_mut() {
