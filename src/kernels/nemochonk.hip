@@ -148,14 +148,24 @@ extern "C" __global__ void __launch_bounds__(256) nc_mxfp4_gemv(float* out, cons
 // Causal depthwise convolution (kernel 4) with SiLU over `T` rows of `C` channels; `state` [C, 3] holds the three
 // previous rows of each channel and is advanced. `x` and `y` may be the same buffer only for T == 1. `snap` (a verify,
 // may be null): the state after each row, [T, C, 3] at channel offset `soff` of rows `sstride` channels wide.
+// gridDim.y > 1 (prefill, no snap, chunks of >= 3 rows): a row needs only the three inputs before it, so the rows
+// split into chunks; the first chunk alone reads and then advances `state`, the others read x (#371).
 extern "C" __global__ void __launch_bounds__(256) nc_conv_silu(float* y, const float* x, float* state, const bf16_t* w,
                                                                int T, int C, int xstride, int ystride, float* snap,
                                                                int soff, int sstride) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= C) return;
-    float p0 = state[c * 3], p1 = state[c * 3 + 1], p2 = state[c * 3 + 2];
+    const int tc = (T + gridDim.y - 1) / gridDim.y, t0 = blockIdx.y * tc, t1 = min(T, t0 + tc);
+    if (t0 >= T) return;
+    float p0, p1, p2;
+    if (t0 == 0) {
+        p0 = state[c * 3], p1 = state[c * 3 + 1], p2 = state[c * 3 + 2];
+    } else {
+        p0 = x[(size_t)(t0 - 3) * xstride + c], p1 = x[(size_t)(t0 - 2) * xstride + c],
+        p2 = x[(size_t)(t0 - 1) * xstride + c];
+    }
     const float w0 = bf2f(w[c * 4]), w1 = bf2f(w[c * 4 + 1]), w2 = bf2f(w[c * 4 + 2]), w3 = bf2f(w[c * 4 + 3]);
-    for (int t = 0; t < T; ++t) {
+    for (int t = t0; t < t1; ++t) {
         const float v = x[(size_t)t * xstride + c];
         const float o = w0 * p0 + w1 * p1 + w2 * p2 + w3 * v;
         y[(size_t)t * ystride + c] = silu_f(o);
@@ -168,6 +178,11 @@ extern "C" __global__ void __launch_bounds__(256) nc_conv_silu(float* y, const f
             sp[1] = p1;
             sp[2] = p2;
         }
+    }
+    if (blockIdx.y) return;
+    if (gridDim.y > 1) {
+        p0 = x[(size_t)(T - 3) * xstride + c], p1 = x[(size_t)(T - 2) * xstride + c],
+        p2 = x[(size_t)(T - 1) * xstride + c];
     }
     state[c * 3] = p0;
     state[c * 3 + 1] = p1;

@@ -888,8 +888,10 @@ pub(crate) fn forward(
                 let mut off = 0;
                 for (lin, (cw, wd)) in [wq, wk, wv].into_iter().zip(conv.iter().zip(widths)) {
                     gemm(&sp.b, &sp.x, lin)?;
+                    // a prefill splits its rows into chunks of 64; a verify keeps one chunk for its snapshots
+                    let chunks = if verify { 1 } else { (t / 64).max(1) };
                     k.get("nc_conv_silu").launch(
-                        (wd.div_ceil(256) as u32, 1, 1),
+                        (wd.div_ceil(256) as u32, chunks as u32, 1),
                         (256, 1, 1),
                         0,
                         st,
