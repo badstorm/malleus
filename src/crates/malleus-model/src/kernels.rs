@@ -120,7 +120,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
         "nemochonk",
         &[
             "nc_quant_i8_g",
-            "nc_to_half",
+            "nc_relu2_half",
             "nc_cat2",
             "nc_add",
             "nc_route",

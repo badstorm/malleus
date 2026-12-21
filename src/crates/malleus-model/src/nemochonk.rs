@@ -1764,14 +1764,13 @@ fn grouped(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Res
     };
     let (hidden, hh, y) = (&sp.hidden, &sp.hh, &sp.yout);
     gemm(hidden, xg, xgs, &m.w1, eh, l)?;
+    // the second projection reads the hidden rows in fp16: int8 per 128-group cannot carry the squared ReLU
     model.ew(
         st,
-        "nc_relu2",
+        "nc_relu2_half",
         p * eh,
-        &[hidden.into(), g.clamp.into(), (p * eh).into()],
+        &[hh.into(), hidden.into(), g.clamp.into(), (p * eh).into()],
     )?;
-    // the second projection reads the hidden rows in fp16: int8 per 128-group cannot carry the squared ReLU
-    model.ew(st, "nc_to_half", p * eh, &[hh.into(), hidden.into(), (p * eh).into()])?;
     for (name, tl, cnt, nt) in [
         ("moe_mx4h", tiles.addr(), ntiles.addr(), p / bm),
         ("moe_mx4h_m32", tiles.addr() + 8 * off2 as u64, ntiles.addr() + 4, 2 * e),

@@ -908,10 +908,17 @@ extern "C" __global__ void __launch_bounds__(32) nc_quant_i8_g(int8_t* q, float*
     if (lane == 0) xsc[blockIdx.x] = sc;
 }
 
-// x as fp16, the input of the second expert projection's grouped GEMM.
-extern "C" __global__ void __launch_bounds__(256) nc_to_half(_Float16* y, const float* x, int n) {
+// The clamped squared ReLU of the expert hidden rows, written as fp16 for the second projection's grouped GEMM: one
+// pass, the fp32 rows are read once and never written back (#371).
+extern "C" __global__ void __launch_bounds__(256) nc_relu2_half(_Float16* y, const float* x, float clamp, int n) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) y[i] = (_Float16)x[i];
+    if (i >= n) return;
+    const float c = clamp * tanhf(x[i] / clamp);
+    const float r = c > 0.f ? c : 0.f;
+    // the square stays an fp32 value before the cast, as when the two kernels ran apart: the golden is bit-exact
+    float v = r * r;
+    __asm__ volatile("" : "+v"(v));
+    y[i] = (_Float16)v;
 }
 
 // ---- the MTP head ----
