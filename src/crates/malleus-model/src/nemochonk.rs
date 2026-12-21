@@ -1474,8 +1474,8 @@ fn mtp_rows(
         ));
     }
     let [top, lg, xr, xh, xsc] = &head.as_ref().context("nemochonk head")?.1;
-    // the argmax on the device: one word back instead of a vocabulary row
-    let lm = &model.lm_head;
+    // the argmax on the device, one word back, on the drafts' own head when there is one
+    let lm = model.draft_head.as_ref().unwrap_or(&model.lm_head);
     model.gemm(st, xr, xh, xsc, lg, Act::X(&spec.out), lm, 1, false)?;
     kk.get("logits_top1")
         .launch((1, 1, 1), (1024, 1, 1), 0, st, &[top.into(), lg.into(), lm.n.into()])?;

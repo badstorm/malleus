@@ -703,6 +703,15 @@ impl Model {
         let geometry = c.nemochonk.clone().context("no nemochonk geometry")?;
         let embed = up.tensor(src, "tok_embeddings.weight", &[c.vocab, c.hidden])?;
         let lm_head = up.linear(src, "output", c.vocab, c.hidden)?;
+        // With the MTP on, the drafts take their argmax on a 4-bit copy of the head, half its bytes; the verify still
+        // decides with the MLS8 one, so the text does not change (`NC_DRAFT_W4=0` turns it off, #371).
+        let mtp_on = std::env::var("MALLEUS_NC_MTP").is_ok_and(|v| v == "1");
+        let draft_head = match &lm_head.w {
+            Weights::Mls8 { q, sc } if mtp_on && std::env::var("NC_DRAFT_W4").map_or(true, |v| v != "0") => {
+                Some(mls8_to_mls4(q, sc, c.vocab, c.hidden)?)
+            }
+            _ => None,
+        };
         let weights = crate::nemochonk::Weights::load(src, geometry, &mut up, progress)?;
         Ok(Model {
             weight_bytes: up.bytes,
@@ -720,7 +729,7 @@ impl Model {
             mtp: None,
             mtp_post_norm: false,
             mtp_chain_post: false,
-            draft_head: None,
+            draft_head,
             draft_map: None,
             signs: DeviceBuffer::from_slice(&malleus_gguf::quant::hadamard_signs(opts.hadamard_seed))?,
             d16p: DeviceBuffer::zeroed(D16_PART_BYTES)?,
