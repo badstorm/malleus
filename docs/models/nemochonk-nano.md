@@ -50,19 +50,16 @@ computed in bf16 (11.2 %, 0.995). Through the API it reads printed text and name
 
 ## Speed
 
-`malleus bench --prompt 8192 --decode 32`, branch `perf/nemochonk-gfx1151` (fp16 indexer keys, four-lane
-DeltaProduct), 2026-12-20, two interleaved runs each:
+`malleus bench --prompt 8192 --chunk 8192 --decode 32`, branch `perf/nemochonk-gfx1151`, 2026-12-21, two interleaved
+runs each:
 
-| machine | chunk | prefill 8K | prefill 128K | decode 8K | decode 128K |
-|---|---|---|---|---|---|
-| gfx1151 (Radeon 8060S, 128 GB) | 2048 | 1035 tok/s | 669 tok/s (65 %) | 39.3 tok/s | 37.0 tok/s (94 %) |
-| gfx1151 | 8192 | 1211 tok/s | 753 tok/s (62 %) | 38.6 tok/s | 36.9 tok/s (96 %) |
-| gfx1150 (Radeon 890M, 96 GB) | 2048 | 366 tok/s | 218 tok/s (60 %) | 18.0 tok/s | 16.5 tok/s (92 %) |
-| gfx1150 | 8192 | 375 tok/s | 232 tok/s (62 %) | 17.7 tok/s | 16.5 tok/s (93 %) |
+| machine | prefill 8K | prefill 128K | prefill 384K | decode 8K | decode 128K | decode 384K |
+|---|---|---|---|---|---|---|
+| gfx1151 (Radeon 8060S, 128 GB) | 1304 tok/s | 788 tok/s (60 %) | 419 tok/s (32 %) | 38.6 tok/s | 37.0 tok/s (96 %) | 33.9 tok/s (88 %) |
+| gfx1150 (Radeon 890M, 96 GB) | 405 tok/s | 246 tok/s (61 %) | not measured | 17.3 tok/s | 16.4 tok/s (95 %) | not measured |
 
-`MALLEUS_PREFILL_CHUNK=8192` is the faster setting on both machines and fits: 67.3 GiB live on the device at 409 600
-tokens of context. Deeper on gfx1151 (same branch before the DeltaProduct change, chunk 2048): 384K decodes at
-33.5 tok/s, 86 % of 8K.
+`MALLEUS_PREFILL_CHUNK=8192` is the faster setting on both machines (gfx1151 at chunk 2048: 1035 tok/s at 8K) and
+fits: 67.3 GiB live on the device at 409 600 tokens of context.
 
 Recall at depth (`bench/needle.py --neutral`, a fact at 10/50/90 % of the text, served at `MALLEUS_CTX=409600`): 6/6
 at 9K and 135K tokens on gfx1150; 9/9 at 9K, 135K and 297K on gfx1151 (the 297K case at 90 % answers with
@@ -72,22 +69,23 @@ An image costs 1.6 s in the tower at 1944 patches (900×600, 486 prompt rows plu
 quadratic in the patches, capped at 2048 by `MALLEUS_VISION_MAX_PATCHES`.
 
 **MTP** (`MALLEUS_NC_MTP=1`, off by default; two drafts a round, `MALLEUS_NC_MTP_DEPTH`): every verified token is
-bit-identical to the serial step (`malleus spec-exact`). Served greedy decode on the ten prompts of
-`bench/spec-prompts.txt` plus two code prompts, with prompt lookup:
+bit-identical to the serial step (`malleus spec-exact`). The drafts take their argmax on a 4-bit copy of the head
+(~0.4 GB more on the device, `NC_DRAFT_W4=0` turns it off); the verify decides with the MLS8 head. Served greedy decode
+on the ten prompts of `bench/spec-prompts.txt` plus two code prompts, with prompt lookup:
 
 | machine | without MTP | depth 1 | depth 2 | depth 3 |
 |---|---|---|---|---|
-| gfx1151 | 40.6 tok/s | 43.8 | **45.9** | 44.6 |
-| gfx1150 | 18.2 tok/s | **18.7** | 18.2 | 17.3 |
+| gfx1151 | 40.6 tok/s | 42.9 | **46.4** | 46.4 |
+| gfx1150 | 18.2 tok/s | 18.7 | **18.9** | 18.2 |
 
-A verify reads more experts per row: four rows cost 1.7 steps on gfx1151 and 2 on gfx1150, so the head pays on
-gfx1151 and barely on gfx1150 (`MALLEUS_NC_MTP_DEPTH=1` there).
+A verify reads more experts per row: four rows cost 1.7 steps on gfx1151 and 2 on gfx1150, so the head pays more on
+gfx1151.
 
 ## Platforms
 
 | platform | status |
 |---|---|
-| gfx1150 | runs: text, images, the numbers above; MTP barely pays (depth 1) |
+| gfx1150 | runs: text, images, the numbers above; MTP +4 % |
 | gfx1151 | runs: text, the numbers above, MTP at depth 2; images not measured |
 | gfx90c | does not fit: ~57 GB of weights against 61 GB of memory, and the MXFP4 experts and the sparse attention have no SIMD kernels |
 | CPU | not supported: no CPU kernel for the MXFP4 experts or the Gated DeltaProduct |
